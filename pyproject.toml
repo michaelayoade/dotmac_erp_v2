@@ -18,7 +18,7 @@ requires-python = ">=3.12,<3.14"
 # a3 has no migration change vs legacy ERP's a2.
 dependencies = [
     "alembic==1.13.2",
-    "dotmac-kernel==0.1.0a107",
+    "dotmac-kernel==0.1.0a111",
     "dotmac-ui==0.1.0a9",
     "dotmac-files==0.1.0a7",  # wave 1
     "dotmac-imports==0.2.0a1",  # wave 1

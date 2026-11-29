@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
+
 from dotmac_kernel.planes import ModulePlane
+from route_support import ROOT, subprocess_env
 
 from erp_v2 import readiness
 from erp_v2.assembly import assembly
@@ -111,3 +115,43 @@ def test_readiness_probe_fails_when_dsn_declared_but_runtime_missing(monkeypatch
     monkeypatch.setattr(readiness, "resolve_database_runtime", _raise)
     ok, _ = readiness.readiness_probe()
     assert ok is False
+
+
+def test_htmx_browser_capability_is_provisioned() -> None:
+    """A packaged module surface that needs htmx 2 must not fail the boot."""
+    provided = {(c.code, c.contract_version) for c in assembly.browser_capabilities}
+    assert ("htmx", 2) in provided
+
+
+def test_surface_selection_is_an_explicit_literal() -> None:
+    """Selection is stated, not derived from the manifests (R0 F1): no packaged
+    module surface or API router yet, ERP-local routers and legacy web routers
+    named one by one."""
+    selection = assembly.surface_selection
+    assert selection is not None and not selection.select_all
+    assert set(selection.api_routers) == {"erp_shell.readiness", "erp_academy_sync"}
+    legacy = {code for code, surface in selection.surfaces if surface == "legacy"}
+    assert len(legacy) == 17 and len(selection.surfaces) == 17
+    assert {"erp_web", "erp_journals", "erp_payroll_payouts"} <= legacy
+
+
+def test_production_refuses_an_assembly_without_surface_selection() -> None:
+    """Regression guard for #1171: an unset `surface_selection` must not boot in production."""
+
+    code = (
+        "from dataclasses import replace\n"
+        "from dotmac_kernel import create_app\n"
+        "from erp_v2.assembly import assembly\n"
+        "create_app(replace(assembly, surface_selection=None))\n"
+    )
+    done = subprocess.run(  # noqa: S603 - fixed interpreter and fixed source
+        [sys.executable, "-c", code],
+        cwd=ROOT,
+        env=subprocess_env(ENVIRONMENT="production"),
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    assert done.returncode != 0
+    assert "sets no surface_selection" in done.stderr

@@ -40,7 +40,9 @@ from dotmac_kernel import (
 )
 from dotmac_kernel.messaging import models as messaging_models  # noqa: F401
 from dotmac_kernel.migrations.configuration import set_alembic_database_url
+from dotmac_kernel.migrations.verify import require_runtime_prerequisites_at_heads
 from dotmac_kernel.models import Base
+from dotmac_kernel.modules import ModuleRegistry
 from dotmac_kernel.planes import install_module_plane_selections
 from dotmac_kernel.prerequisites import install_prerequisite_bindings
 from dotmac_numbering import models as numbering_models  # noqa: F401
@@ -61,9 +63,11 @@ from erp_v2 import fleet as fleet_models  # noqa: F401
 from erp_v2 import leases as lease_models  # noqa: F401
 from erp_v2 import public_sector as public_sector_models  # noqa: F401
 from erp_v2.academy_sync import models as academy_sync_models  # noqa: F401
+from erp_v2.assembly_modules import PACKAGED_MODULES
 from erp_v2.banking import models as banking_models_e2  # noqa: F401
 from erp_v2.cash_gl import models as cash_gl_models  # noqa: F401
 from erp_v2.disbursement import models as disbursement_models  # noqa: F401
+from erp_v2.features import ERP_FEATURES
 from erp_v2.governance import models as governance_models  # noqa: F401
 from erp_v2.hr import appraisals as hr_appraisal_models  # noqa: F401
 from erp_v2.hr import attendance as hr_attendance_models  # noqa: F401
@@ -121,6 +125,17 @@ def run_migrations_online() -> None:
         context.configure(connection=connection, target_metadata=target_metadata)
         with context.begin_transaction():
             context.run_migrations()
+            # W-A2-2 adopter rule: prove each enabled module's `runtime_requires`
+            # against the live database, only once it is at every head. The set is
+            # the assembly's own (`ERP_FEATURES` + `PACKAGED_MODULES`, the assembly
+            # disables none), so it cannot drift from what `create_app` binds. A
+            # no-op until a module declares one; fail-closed from then on.
+            require_runtime_prerequisites_at_heads(
+                connection,
+                ModuleRegistry((*ERP_FEATURES, *PACKAGED_MODULES)).enabled_order(set()),
+                current_heads=context.get_context().get_current_heads(),
+                script_heads=context.get_head_revisions(),
+            )
 
 
 if context.is_offline_mode():
