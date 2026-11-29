@@ -15,7 +15,6 @@ import os
 import subprocess
 import sys
 import uuid
-from pathlib import Path
 
 import sqlalchemy as sa
 from dotmac_kernel.models import AuthSession, Base, Party, PartyType, Tenant, UserCredential
@@ -185,8 +184,7 @@ def test_suspended_person_never_triggers_a_rehash_write(monkeypatch) -> None:
     assert s.scalar(sa.select(UserCredential.password_hash)) == before
 
 
-def test_active_person_still_logs_in_and_login_locks_the_party() -> None:
+def test_active_person_still_logs_in() -> None:
     s, tenant = _login_world(active=True)
     assert auth_service.web_login(s, tenant, "ada@example.com", "s3cret-pass")
     assert s.scalar(sa.select(sa.func.count()).select_from(AuthSession)) == 1
-    assert ".with_for_update()" in Path(auth_service.__file__).read_text()

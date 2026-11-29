@@ -680,6 +680,28 @@ def test_suspended_finance_approver_is_refused_in_plan_and_apply(engine, setup):
     assert counts(engine, env.tenant_id)["historical_settlements"] == 0
 
 
+def test_apply_reaches_the_locked_holder_check(engine, setup):
+    """The unlocked pre-check passes while a suspension holds the party lock; the helper's FOR SHARE then blocks."""
+    from sqlalchemy.exc import OperationalError
+
+    env, scene, iid = one(engine, setup)
+    approver = env.party_ids[1]
+    holder = Session(engine)
+    holder.execute(sa.select(Party.id).where(Party.id == approver).with_for_update()).all()
+
+    def short_lock_timeout(connection):
+        connection.exec_driver_sql("SET LOCAL lock_timeout = '300ms'")
+
+    sa.event.listen(engine, "begin", short_lock_timeout)
+    try:
+        with pytest.raises(OperationalError, match=r"lock timeout|LockNotAvailable"):
+            scene.run([iid], apply=True, actor=approver, digest="0" * 64)
+    finally:
+        sa.event.remove(engine, "begin", short_lock_timeout)
+        holder.rollback()
+        holder.close()
+
+
 def test_rerun_is_a_no_op_even_though_historical_settlements_is_no_longer_empty(engine, setup):
     env, scene, iid = one(engine, setup)
     _plan, _ = scene.plan_then_apply([iid])

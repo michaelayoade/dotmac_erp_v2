@@ -342,6 +342,30 @@ def test_suspended_finance_approver_is_refused_in_plan_and_apply(engine, setup):
             legacy.run(engine, ids, apply=apply, actor=approver, digest="0" * 64 if apply else None)
 
 
+def test_apply_reaches_the_locked_holder_check(engine, setup):
+    """The unlocked pre-check passes while a suspension holds the party lock; the helper's FOR SHARE then blocks."""
+    from sqlalchemy.exc import OperationalError
+
+    env, legacy = setup
+    ids = (imported(engine, env),)
+    legacy.build(ids)
+    approver = env.party_ids[1]
+    holder = Session(engine)
+    holder.execute(sa.select(Party.id).where(Party.id == approver).with_for_update()).all()
+
+    def short_lock_timeout(connection):
+        connection.exec_driver_sql("SET LOCAL lock_timeout = '300ms'")
+
+    sa.event.listen(engine, "begin", short_lock_timeout)
+    try:
+        with pytest.raises(OperationalError, match=r"lock timeout|LockNotAvailable"):
+            legacy.run(engine, ids, apply=True, actor=approver, digest="0" * 64)
+    finally:
+        sa.event.remove(engine, "begin", short_lock_timeout)
+        holder.rollback()
+        holder.close()
+
+
 def test_apply_by_unknown_approver_is_refused(engine, setup):
     env, legacy = setup
     ids = (imported(engine, env),)

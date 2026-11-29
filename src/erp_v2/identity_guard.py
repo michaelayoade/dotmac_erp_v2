@@ -16,6 +16,9 @@ Locking: with ``lock=True`` the party row is read ``FOR SHARE``. The kernel's ``
 ``FOR UPDATE``, so a concurrent suspension either completes before this read (we see ``is_active = False``) or waits
 until our transaction ends. PostgreSQL refuses ``FOR SHARE`` inside a READ ONLY transaction, so plan mode passes
 ``lock=False`` and apply re-checks with ``lock=True``.
+
+Operational note: the share lock is held until the caller's transaction ends, so a long CLI apply makes that
+approver's web login (FOR UPDATE) and any suspension of them wait until the apply commits. This is intended.
 """
 
 from __future__ import annotations
