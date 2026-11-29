@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
+
 from dotmac_kernel.planes import ModulePlane
+from route_support import ROOT, subprocess_env
 
 from erp_v2 import readiness
 from erp_v2.assembly import assembly
@@ -129,3 +133,25 @@ def test_surface_selection_is_an_explicit_literal() -> None:
     legacy = {code for code, surface in selection.surfaces if surface == "legacy"}
     assert len(legacy) == 17 and len(selection.surfaces) == 17
     assert {"erp_web", "erp_journals", "erp_payroll_payouts"} <= legacy
+
+
+def test_production_refuses_an_assembly_without_surface_selection() -> None:
+    """Regression guard for #1171: an unset `surface_selection` must not boot in production."""
+
+    code = (
+        "from dataclasses import replace\n"
+        "from dotmac_kernel import create_app\n"
+        "from erp_v2.assembly import assembly\n"
+        "create_app(replace(assembly, surface_selection=None))\n"
+    )
+    done = subprocess.run(  # noqa: S603 - fixed interpreter and fixed source
+        [sys.executable, "-c", code],
+        cwd=ROOT,
+        env=subprocess_env(ENVIRONMENT="production"),
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    assert done.returncode != 0
+    assert "surface_selection" in done.stderr
