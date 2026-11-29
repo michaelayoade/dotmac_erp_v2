@@ -59,13 +59,17 @@ def subprocess_env(**overrides: str) -> dict[str, str]:
 
 
 @functools.cache
-def effective_route_rows() -> tuple[tuple[str, str, str], ...]:
-    """Every effective `(method, path, name)` in mount order, duplicates KEPT."""
+def effective_route_rows(environment: str = "test") -> tuple[tuple[str, str, str], ...]:
+    """Every effective `(method, path, name)` in mount order, duplicates KEPT.
+
+    `environment` selects the kernel docs policy (and any production-only mount):
+    `test` is the committed snapshot, `production` is checked against it.
+    """
 
     done = subprocess.run(  # noqa: S603 - fixed interpreter and fixed source
         [sys.executable, "-c", _WALK],
         cwd=ROOT,
-        env=subprocess_env(),
+        env=subprocess_env(ENVIRONMENT=environment),
         capture_output=True,
         text=True,
         timeout=300,
@@ -76,7 +80,7 @@ def effective_route_rows() -> tuple[tuple[str, str, str], ...]:
     return tuple((m, p, n) for m, p, n in json.loads(line[len("ROWS:") :]))
 
 
-def route_inventory_rows() -> list[tuple[str, str, str]]:
+def route_inventory_rows(environment: str = "test") -> list[tuple[str, str, str]]:
     """Sorted, deduplicated `(method, path, name)`, the snapshot's shape."""
 
-    return sorted(set(effective_route_rows()))
+    return sorted(set(effective_route_rows(environment)))

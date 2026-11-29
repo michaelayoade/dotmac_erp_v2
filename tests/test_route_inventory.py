@@ -46,3 +46,24 @@ def test_mounted_routes_match_the_committed_snapshot() -> None:
             f"ADDED: {json.dumps(added)}\nREMOVED: {json.dumps(removed)}\n"
             f"FULL:{json.dumps(actual)}"
         )
+
+
+DOCS_ROWS = {
+    ("GET", "/docs", "swagger_ui_html"),
+    ("GET", "/docs/oauth2-redirect", "swagger_ui_redirect"),
+    ("GET", "/openapi.json", "openapi"),
+    ("GET", "/redoc", "redoc_html"),
+    ("HEAD", "/docs", "swagger_ui_html"),
+    ("HEAD", "/docs/oauth2-redirect", "swagger_ui_redirect"),
+    ("HEAD", "/openapi.json", "openapi"),
+    ("HEAD", "/redoc", "redoc_html"),
+}
+
+
+def test_production_routes_are_the_snapshot_without_docs() -> None:
+    """Production is not left unsnapshotted: it differs from the committed (test) set only by the
+    docs policy. The 8 docs GET/HEAD rows go; the kernel's `platform_openapi_document` stays."""
+    expected = {tuple(row) for row in json.loads(SNAPSHOT.read_text())}
+    assert DOCS_ROWS <= expected
+    expected = (expected - DOCS_ROWS) | {("GET", "/openapi.json", "platform_openapi_document")}
+    assert set(route_inventory_rows("production")) == expected

@@ -154,4 +154,4 @@ def test_production_refuses_an_assembly_without_surface_selection() -> None:
         check=False,
     )
     assert done.returncode != 0
-    assert "surface_selection" in done.stderr
+    assert "sets no surface_selection" in done.stderr
