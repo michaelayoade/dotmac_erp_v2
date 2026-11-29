@@ -30,6 +30,7 @@ from dotmac_kernel.models import (
 from dotmac_kernel.security import hash_password
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
+from test_payee_bulk_cli import row
 
 from erp_v2.identity_guard import active_holder
 from erp_v2.web import auth_service
@@ -222,7 +223,7 @@ def test_bulk_cli_proposer_check_takes_the_lock_on_apply(scene) -> None:
             db.add(PartyRoleGrant(tenant_id=tenant_id, party_id=party_id, role_id=role.id))
         db.commit()
     raw = json.dumps(
-        dict(version=1, tenant_id=str(tenant_id), proposer_party_id=str(party_id), file_ref="b", rows=[])
+        dict(version=1, tenant_id=str(tenant_id), proposer_party_id=str(party_id), file_ref="b", rows=[row()])
     ).encode()
     file = bulk_cli.parse_file(raw, hashlib.sha256(raw).hexdigest())
     a = _suspender(owner_engine, party_id)
