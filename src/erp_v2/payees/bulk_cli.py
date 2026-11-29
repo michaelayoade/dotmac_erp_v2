@@ -389,26 +389,20 @@ def receipt_of(
     )
 
 
-def check_proposer(db, file: PayeeFile, *, approve: bool) -> None:
+def check_proposer(db, file: PayeeFile, *, approve: bool, lock: bool = True) -> None:
     """The proposer must be an active person of THIS tenant holding the B8 propose permission (and the approve
-    permission when --approve makes them the approver). Roles come from the declared permission specs."""
-    import sqlalchemy as sa
-    from dotmac_kernel.models import Party, PartyRoleGrant, Role
-
+    permission when --approve makes them the approver). Roles come from the declared permission specs. The
+    party lock and the grant read live in ``erp_v2.identity_guard.active_holder``; plan mode (READ ONLY) passes
+    ``lock=False`` and apply re-checks under the lock."""
     from erp_v2.access import PAYEE_BANK_APPROVE, PAYEE_BANK_PROPOSE, PERMISSION_SPECS
+    from erp_v2.identity_guard import active_holder
 
-    party = db.scalar(sa.select(Party).where(Party.tenant_id == file.tenant_id, Party.id == file.proposer_party_id))
-    _require(party is not None and party.is_active, "proposer_not_authorised")
-    held = set(
-        db.scalars(
-            sa.select(Role.slug)
-            .join(PartyRoleGrant, (PartyRoleGrant.role_id == Role.id) & (PartyRoleGrant.tenant_id == Role.tenant_id))
-            .where(PartyRoleGrant.tenant_id == file.tenant_id, PartyRoleGrant.party_id == file.proposer_party_id)
-        )
-    )
     roles_for = {spec.code: set(spec.default_roles) for spec in PERMISSION_SPECS}
     needed = [PAYEE_BANK_PROPOSE] + ([PAYEE_BANK_APPROVE] if approve else [])
-    _require(all(held & roles_for[code] for code in needed), "proposer_not_authorised")
+    _require(
+        all(active_holder(db, file.tenant_id, file.proposer_party_id, roles_for[code], lock=lock) for code in needed),
+        "proposer_not_authorised",
+    )
 
 
 def run(
@@ -441,7 +435,7 @@ def run(
         _require(bool(operator_ref), "operator_ref_required")
         _require(expect is not None, "expect_required")
         _require(not dual, "approve_refused_dual_control_on")
-    check_proposer(db, file, approve=approve)
+    check_proposer(db, file, approve=approve, lock=apply)
     outcomes = classify(db, file, banks)
     common = dict(banks=banks, dual=dual, approve=approve, expect=expect)
     if not apply:

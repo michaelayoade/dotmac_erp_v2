@@ -132,3 +132,59 @@ def test_login_logout_against_kernel_identity_tables() -> None:
         assert stored is not None and stored.token_hash == hash_token(token)
         auth_service.web_logout(s, tenant, token)
         assert s.scalar(sa.select(AuthSession)) is None
+
+
+def _login_world(*, active: bool):
+    engine = sa.create_engine("sqlite://")
+    Base.metadata.create_all(
+        engine, tables=[Tenant.__table__, Party.__table__, UserCredential.__table__, AuthSession.__table__]
+    )
+    tenant_id, party_id = uuid.uuid4(), uuid.uuid4()
+    s = Session(engine)
+    tenant = Tenant(id=tenant_id, slug="acme", name="Acme")
+    s.add(tenant)
+    s.add(
+        Party(
+            id=party_id,
+            tenant_id=tenant_id,
+            party_type=PartyType.person,
+            display_name="Ada",
+            email="ada@example.com",
+            is_active=active,
+        )
+    )
+    s.add(UserCredential(tenant_id=tenant_id, party_id=party_id, password_hash=hash_password("s3cret-pass")))
+    s.flush()
+    return s, tenant
+
+
+def test_suspended_person_with_correct_password_is_a_plain_miss(monkeypatch) -> None:
+    s, tenant = _login_world(active=False)
+    before = s.scalar(sa.select(UserCredential.password_hash))
+    calls: list[str] = []
+    real = auth_service.verify_password
+    monkeypatch.setattr(auth_service, "verify_password", lambda p, h: calls.append(h) or real(p, h))
+    # Same response as a wrong password and as an unknown address: None.
+    assert auth_service.web_login(s, tenant, "ada@example.com", "s3cret-pass") is None
+    assert auth_service.web_login(s, tenant, "ada@example.com", "wrong") is None
+    assert s.scalar(sa.select(sa.func.count()).select_from(AuthSession)) == 0
+    assert s.scalar(sa.select(UserCredential.password_hash)) == before
+    # Work is constant: the suspended arm verifies against the dummy hash exactly once, like an unknown address.
+    assert calls == [auth_service._DUMMY_HASH, auth_service._DUMMY_HASH]
+    calls.clear()
+    assert auth_service.web_login(s, tenant, "nobody@example.com", "s3cret-pass") is None
+    assert calls == [auth_service._DUMMY_HASH]
+
+
+def test_suspended_person_never_triggers_a_rehash_write(monkeypatch) -> None:
+    s, tenant = _login_world(active=False)
+    monkeypatch.setattr(auth_service, "password_needs_rehash", lambda h: True)
+    before = s.scalar(sa.select(UserCredential.password_hash))
+    assert auth_service.web_login(s, tenant, "ada@example.com", "s3cret-pass") is None
+    assert s.scalar(sa.select(UserCredential.password_hash)) == before
+
+
+def test_active_person_still_logs_in() -> None:
+    s, tenant = _login_world(active=True)
+    assert auth_service.web_login(s, tenant, "ada@example.com", "s3cret-pass")
+    assert s.scalar(sa.select(sa.func.count()).select_from(AuthSession)) == 1
