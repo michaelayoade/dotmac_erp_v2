@@ -511,3 +511,19 @@ def test_cli_refuses_approve_without_expect_before_any_database_work(tmp_path, m
          "--operator-ref", "op-1"]
     )  # fmt: skip
     assert code == 2 and json.loads(receipt.read_text())["refusal"] == "expect_required"
+
+
+def test_suspended_holder_is_refused_in_plan_and_apply_mode(env):
+    db, tenant = env
+    holder = uuid4()
+    grant(db, tenant, holder, "finance_preparer", "finance_approver")
+    raw = json.dumps(
+        dict(version=1, tenant_id=str(tenant), proposer_party_id=str(holder), file_ref="b", rows=[row()])
+    ).encode()
+    f = bulk_cli.parse_file(raw, hashlib.sha256(raw).hexdigest())
+    for lock in (False, True):
+        bulk_cli.check_proposer(db, f, approve=True, lock=lock)  # active: passes
+    db.execute(sa.update(Party).where(Party.id == holder).values(is_active=False))  # suspended after the grant
+    for lock in (False, True):
+        with pytest.raises(bulk_cli.BulkRefusal, match="proposer_not_authorised"):
+            bulk_cli.check_proposer(db, f, approve=False, lock=lock)

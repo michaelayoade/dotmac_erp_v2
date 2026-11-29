@@ -413,7 +413,7 @@ def run_cohort(
 ) -> dict:
     """Core of both modes; caller owns the transaction and (for plan) its READ ONLY setting."""
     from dotmac_kernel.cache import TenantScope
-    from dotmac_kernel.models import Party, PartyRoleGrant, Role
+    from dotmac_kernel.models import Party
     from dotmac_payables.models import HistoricalInvoiceReceipt, HistoricalSettlementRecord
 
     from erp_v2.legacy_ap.settled_verifier import SettledInvoiceVerifier
@@ -426,19 +426,15 @@ def run_cohort(
             all(re.fullmatch(r"[0-9a-f]{64}", str((bindings or {}).get(key) or "")) for key in PREREQUISITES),
             "prerequisite_receipt_missing",
         )
+    from erp_v2.identity_guard import active_holder
+
+    # Plan runs READ ONLY (no FOR SHARE there); apply re-checks under the party lock.
     party = session.scalar(sa.select(Party).where(Party.tenant_id == tenant, Party.id == actor_party_id))
     _require(party is not None and party.is_active, "approver_unknown")
-    held = session.scalar(
-        sa.select(PartyRoleGrant.id)
-        .join(Role, sa.and_(Role.tenant_id == PartyRoleGrant.tenant_id, Role.id == PartyRoleGrant.role_id))
-        .where(
-            PartyRoleGrant.tenant_id == tenant,
-            PartyRoleGrant.party_id == actor_party_id,
-            Role.slug == FINANCE_APPROVER,
-        )
-        .limit(1)
+    _require(
+        active_holder(session, tenant, actor_party_id, (FINANCE_APPROVER,), lock=apply),
+        "approver_lacks_finance_approver",
     )
-    _require(held is not None, "approver_lacks_finance_approver")
     verifier = SettledInvoiceVerifier(
         source, manifest, transform_manifest=transform_manifest, fallback_expense_account=fallback_expense_account
     )

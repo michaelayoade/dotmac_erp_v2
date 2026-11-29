@@ -14,6 +14,7 @@ import pytest
 import sqlalchemy as sa
 import test_posting_bridge_pg as bridge_pg
 from dotmac_accounting.models import Account, JournalEntry, PostedLedgerLine
+from dotmac_kernel.models import Party
 from dotmac_payables import service as payables
 from dotmac_payables.contracts import InvoiceStatus
 from dotmac_payables.models import (
@@ -326,6 +327,19 @@ def test_apply_requires_the_reviewed_plan_digest(engine, setup):
     with pytest.raises(cli.RecognizeRefusal, match="reviewed_plan_changed"):
         legacy.run(engine, ids, apply=True, digest="0" * 64)
     assert counts(engine, env.tenant_id) == before
+
+
+def test_suspended_finance_approver_is_refused_in_plan_and_apply(engine, setup):
+    env, legacy = setup
+    ids = (imported(engine, env),)
+    legacy.build(ids)
+    approver = env.party_ids[1]  # holds finance_approver (granted by the setup fixture)
+    with Session(engine) as db:
+        db.execute(sa.update(Party).where(Party.id == approver).values(is_active=False))
+        db.commit()
+    for apply in (False, True):
+        with pytest.raises(cli.RecognizeRefusal, match=r"approver_unknown|approver_lacks_finance_approver"):
+            legacy.run(engine, ids, apply=apply, actor=approver, digest="0" * 64 if apply else None)
 
 
 def test_apply_by_unknown_approver_is_refused(engine, setup):
