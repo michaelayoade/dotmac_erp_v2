@@ -17,6 +17,7 @@ import test_posting_bridge_pg as bridge_pg
 from dotmac_accounting.contracts import JournalKind, JournalStatus
 from dotmac_accounting.models import JournalEntry, JournalLine, PostedLedgerLine
 from dotmac_kernel.audit import AuditEvent
+from dotmac_kernel.models import Party
 from dotmac_payables import service as payables
 from dotmac_payables.contracts import PayablesError
 from dotmac_payables.models import (
@@ -664,6 +665,41 @@ def test_unknown_or_unprivileged_approver_is_refused(engine, setup):
         scene.run([iid], apply=False, actor=uuid4())
     with pytest.raises(cli.SettledRefusal, match="approver_lacks_finance_approver"):
         scene.run([iid], apply=False, actor=env.party_ids[0])
+
+
+def test_suspended_finance_approver_is_refused_in_plan_and_apply(engine, setup):
+    env, scene, iid = one(engine, setup)
+    approver = env.party_ids[1]  # holds finance_approver (granted by the setup fixture)
+    scene.run([iid], apply=False, actor=approver)
+    with Session(engine) as db:
+        db.execute(sa.update(Party).where(Party.id == approver).values(is_active=False))
+        db.commit()
+    for apply in (False, True):
+        with pytest.raises(cli.SettledRefusal, match=r"approver_unknown|approver_lacks_finance_approver"):
+            scene.run([iid], apply=apply, actor=approver, digest="0" * 64 if apply else None)
+    assert counts(engine, env.tenant_id)["historical_settlements"] == 0
+
+
+def test_apply_reaches_the_locked_holder_check(engine, setup):
+    """The unlocked pre-check passes while a suspension holds the party lock; the helper's FOR SHARE then blocks."""
+    from sqlalchemy.exc import OperationalError
+
+    env, scene, iid = one(engine, setup)
+    approver = env.party_ids[1]
+    holder = Session(engine)
+    holder.execute(sa.select(Party.id).where(Party.id == approver).with_for_update()).all()
+
+    def short_lock_timeout(connection):
+        connection.exec_driver_sql("SET LOCAL lock_timeout = '300ms'")
+
+    sa.event.listen(engine, "begin", short_lock_timeout)
+    try:
+        with pytest.raises(OperationalError, match=r"lock timeout|LockNotAvailable"):
+            scene.run([iid], apply=True, actor=approver, digest="0" * 64)
+    finally:
+        sa.event.remove(engine, "begin", short_lock_timeout)
+        holder.rollback()
+        holder.close()
 
 
 def test_rerun_is_a_no_op_even_though_historical_settlements_is_no_longer_empty(engine, setup):

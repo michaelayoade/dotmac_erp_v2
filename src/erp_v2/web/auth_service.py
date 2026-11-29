@@ -33,7 +33,14 @@ def web_login(db: Session, tenant: Tenant, email: str, password: str) -> str | N
         .where(Party.tenant_id == tenant.id)
         .where(Party.party_type == PartyType.person)
         .where(func.lower(Party.email) == normalized)
+        .with_for_update()
+        .execution_options(populate_existing=True)
     ).first()
+    # A suspended person takes the same constant-work miss path as an unknown one: no token, no AuthSession row,
+    # no rehash write, and no distinguishable response (no valid-password oracle). The party row is locked so a
+    # concurrent suspension (kernel set_party_active takes the same lock) is serialised against this login.
+    if party is not None and not party.is_active:
+        party = None
     credential = (
         db.scalars(
             select(UserCredential)
