@@ -100,6 +100,12 @@ DISPATCH: Final = MappingProxyType(
         (6, "opening_variance_voided"): Rule(REFUSE, "v6_ledger_lane_unmapped", needs_fact=False),
         (6, "opening_variance_recognised"): Rule(REFUSE, "v6_ledger_lane_unmapped", needs_fact=False),
         (6, "opening_variance_position_corrected"): Rule(REFUSE, "v6_ledger_lane_unmapped", needs_fact=False),
+        # V7 opening late items (billing a15, R8): BLOCKED by name and never decoded. No ERP command records a late item
+        # yet (the 1400 adapter refuses), so none can exist; if one ever appears it must stop the mapper, not post.
+        # The mapping and its migration land with the R8 activation PR.
+        (7, "opening_late_debit_recorded"): Rule(BLOCK, "v7_mapping_not_built", needs_fact=False),
+        (7, "opening_late_credit_applied"): Rule(BLOCK, "v7_mapping_not_built", needs_fact=False),
+        (7, "opening_late_item_reversed"): Rule(BLOCK, "v7_mapping_not_built", needs_fact=False),
     }
 )
 

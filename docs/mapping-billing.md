@@ -82,9 +82,26 @@ reports `verifier_unavailable` and `importable=False`; adoption alone
 does not qualify rehearsal or activate imports. The 2026-10-12 Billing
 freeze and no repair/backfill rule remain in force.
 
-## AR opening admission (AS-IS rework of #72): billing a13 pinned (S9 composition)
+## Billing a14 and a15 (pin `dotmac-billing==0.1.0a15`, head `bi_0021_opening_late_items`)
 
-Pin `dotmac-billing==0.1.0a13` (R1 + `bi_0018` + `bi_0019`, head `bi_0019_opening_dual_control`). The earlier a12
+- **a14 withholding release** (`bi_0020`, `release_withholding_component`, permission `billing.withholding.release`,
+  default role `admin`): ERP never calls it (R9 owns Tax correction). Existing components read `released = 0`, so the
+  cash requirement ERP sees does not change. No posting group or fact, so no GL mapping.
+- **a15 opening late items** (`bi_0021`, fact V7, permission `billing.opening_late_item.record`, default role `admin`):
+  the three V7 kinds `opening_late_debit_recorded`, `opening_late_credit_applied` and `opening_late_item_reversed` are
+  BLOCKED by name (`v7_mapping_not_built`) in the GL dispatch, and the 1400 holding adapter still refuses
+  (`ar_release_requires_r8`), so nothing records or posts a late item. Activation (reader, empty `holding_release` role,
+  `e2_0036`, VAT C1-C5) is a later PR. A late item also needs a window with `dual_control = 'off'`.
+- `reverse_opening_account_import` (and `_v2`) refuse `opening_import_has_late_items` once an account has any late
+  item. The refusal is terminal: ERP never retries it (and calls neither function today).
+- The prepayment holding refuses `prepayment_release_unavailable`: a late credit targets one open invoice.
+- `get_open_item_tax_snapshots` now serves `imported_open_item` and `opening_late_item` documents; ERP does not call it
+  yet. `vat_plan` blocks `opening_late_item` documents `vat_position_missing`, like imported ones.
+- The restricted `erp_billing_opening_writer` gains no grant from a14/a15 (PG-tested).
+
+## AR opening admission (AS-IS rework of #72): billing a13 contract (S9 composition)
+
+Introduced at `dotmac-billing==0.1.0a13` (R1 + `bi_0018` + `bi_0019`, head `bi_0019_opening_dual_control`). The earlier a12
 fallbacks are gone: every window provision passes `dual_control` explicitly.
 
 a12/a13 bind ONE window to ONE complete `OpeningManifestV2`; every command carries the whole manifest and its

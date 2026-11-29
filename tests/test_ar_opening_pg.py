@@ -819,3 +819,19 @@ def test_the_gl_attribution_sha_is_bound_into_the_plan_sha(engine):
     with pytest.raises(OperatorRefusal, match="plan_sha_not_self_consistent"):
         _apply(engine, w, other, oid, approved=plan["plan_sha256"])
     assert plan["gl_attribution_sha256"] == GL_SHA
+
+
+def test_writer_gains_no_a14_or_a15_grant(engine):
+    """billing a14 (`withholding_releases`) and a15 (`opening_late_items`) add tables the opening principal never
+    touches: the exact R5 set is unchanged and the writer holds nothing on them."""
+    with engine.connect() as c:
+        for table in ("withholding_releases", "opening_late_items"):
+            assert c.scalar(sa.text("SELECT to_regclass(:t) IS NOT NULL"), {"t": f"mod_billing.{table}"}), table
+            for priv in ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"):
+                assert not c.scalar(
+                    sa.text("SELECT has_table_privilege(:r, :t, :p)"),
+                    {"r": WRITER_ROLE, "t": f"mod_billing.{table}", "p": priv},
+                ), (table, priv)
+        from erp_v2.importer import ar_opening_role as rg
+
+        rg.assert_exact_privileges(c, WRITER_ROLE)
