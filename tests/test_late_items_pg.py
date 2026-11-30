@@ -30,7 +30,7 @@ from test_ar_opening_pg import (  # noqa: F401  (hosted-Postgres fixtures)
 )
 from test_billing_gl_pg import _registries, configure  # noqa: F401  (setting registries)
 from test_billing_gl_pg import runtime_session as _runtime_session
-from test_holdings_a13_opening_pg import _chart
+from test_holdings_a13_opening_pg import _chart, _post
 from test_holdings_late_permission import _debit, _encode, _typed_credit
 from test_posting_bridge_pg import engine as _bridge_engine  # noqa: F401  (hosted-Postgres fixture)
 
@@ -681,3 +681,63 @@ def test_the_restricted_opening_writer_is_revoked_after_the_seal_and_reaches_non
                     is False
                 ), (table, privilege)
     assert late.holder is not None
+
+
+def test_the_deferral_tie_holds_through_every_late_item_and_fails_on_a_perturbation(engine):
+    from erp_v2.billing_gl import vat_tie
+    from erp_v2.migration_ledger import register
+
+    late = Late(engine)
+    late.bases(
+        ("late_invoice", "late-inv-t", "VAT7.5", "107.50", "7.50", "7.50", None),
+        ("credit_note", "cn-t", "VAT7.5", "107.50", "5.00", "5.00", None),
+    )
+    _post(engine, late.tenant, late.accounts, "1455", D("-2.50"))  # the legacy GL: 7.50 of invoice less 5.00 of note
+
+    def tie():
+        with Session(engine) as db:
+            out = vat_tie.parts(db, late.tenant)
+            reasons = vat_tie.check(db, late.tenant)
+            db.rollback()
+        return out, reasons
+
+    parts, reasons = tie()
+    assert parts["ok"] and reasons == [] and parts["late_invoices_not_admitted"] == D("7.50")
+    assert "vat_deferral_tie" in register.AS_IS_V1_CHECKS and callable(register.AS_IS_V1_CHECKS["vat_deferral_tie"])
+    late.item("gap-t-d", late.w.k("cust-1"), "107.50")
+    late.release("gap-t-d", late.debit("cust-1", "late-inv-t"))
+    parts, reasons = tie()
+    assert parts["ok"] and parts["positions_r"] == D("7.50") and parts["late_invoices_not_admitted"] == 0
+    late.item("gap-t-c", late.w.k("cust-1"), "-50.00")
+    target = late.evidence()[0].document_id
+    late.release("gap-t-c", late.credit("cn-t", target, "50.00", "107.50"))
+    parts, _ = tie()
+    assert parts["ok"] and parts["credit_note_absorbed"] == D("2.33")  # 50 x 5.00 / 107.50, half-even
+    late.item("gap-t-c2", late.w.k("cust-1"), "-57.50")
+    late.release(
+        "gap-t-c2", late.credit("cn-t", target, "57.50", "107.50")
+    )  # closes the document: the close-out journal
+    parts, reasons = tie()
+    assert parts["ok"] and reasons == [] and parts["positions_r"] == 0 and parts["gl_net_credit"] == 0
+    _post(engine, late.tenant, late.accounts, "1455", D("-0.01"))  # a stray cent on the deferral account
+    parts, reasons = tie()
+    assert not parts["ok"] and reasons == ["vat_deferral_tie_failed"]
+    assert vat_tie.main is not None
+
+
+def test_a_tenant_with_no_vat_history_has_nothing_to_tie(engine):
+    from erp_v2.billing_gl import vat_tie
+
+    late = Late(engine)
+    with Session(engine) as db:
+        assert vat_tie.check(db, late.tenant) == [] and vat_tie.report(db, late.tenant) == {
+            "applicable": False,
+            "ok": True,
+        }
+        db.rollback()
+    late.bases(("late_invoice", "x", "VAT7.5", "107.50", "7.50", "7.50", None))
+    with Session(engine) as db:
+        assert vat_tie.check(db, late.tenant) == [
+            "vat_deferral_tie_failed"
+        ]  # loaded, GL empty: the base has no GL behind it
+        db.rollback()

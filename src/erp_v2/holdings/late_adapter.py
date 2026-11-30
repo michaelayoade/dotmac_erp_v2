@@ -223,11 +223,17 @@ class OpeningLateItemAdapter:
             refuse("late_party_unresolved", "the account is not exactly one admitted opening customer")
         return Party(CENSUS_PARTY_KIND, keys[0])
 
+    @staticmethod
+    def _bind_tenant(db: Session, tenant: UUID) -> None:
+        """Billing's tenant-plane reads require the session tenant to equal the scope's (transaction-local)."""
+        db.execute(sa.text("SELECT set_config('app.current_tenant', :t, true)"), {"t": str(tenant)})
+
     # -- HoldingOwnerAdapter ----------------------------------------------------------------------------
     def preview(
         self, db: Session, tenant: UUID, *, command: Mapping[str, Any], context: ReleaseContext | None = None
     ) -> OwnerPreview:
         cmd = parse_command(tenant, command)
+        self._bind_tenant(db, tenant)
         account = self._precheck(db, tenant, cmd)
         if cmd.kind == "debit":
             late_vat.preview_debit(db, tenant, cmd.typed)
@@ -249,6 +255,7 @@ class OpeningLateItemAdapter:
         if context is None:
             refuse("release_context_required")
         cmd = parse_command(tenant, command)
+        self._bind_tenant(db, tenant)
         self._precheck(db, tenant, cmd)
         reader = HoldingReleaseReader(db)
         if cmd.kind == "debit":
