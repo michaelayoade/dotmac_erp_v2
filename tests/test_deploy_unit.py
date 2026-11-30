@@ -1179,3 +1179,23 @@ def test_restore_rehearsal_job_is_gated_and_never_claims_the_bundle_rehearsal() 
     assert "set -euo pipefail" in script
     assert "AGE-SECRET-KEY-" in script  # the recipients file is checked to hold no private key
     assert not re.search(r"bao://|hvs\.", script)
+
+
+def test_compose_topology_derives_its_compose_asset() -> None:
+    # AB5-E: the only accepted value is "derived"; without it every v3 deploy with a
+    # compose topology refuses (no production caller supplies a retained asset).
+    topology = _spec()["compose_topology"]
+    assert topology["compose_asset"] == "derived"
+    # The superseded retained-asset sketch is not built: no asset file in the tree.
+    assert not list((ROOT / "deploy").glob("*retained*"))
+
+
+def test_foundation_render_job_is_gated_until_an_a2_wheel_with_ab5f_is_pinned() -> None:
+    workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    job = workflow[workflow.index("  foundation-render:") :].split("\n  restore-rehearsal:")[0]
+    assert "vars.ERP_V2_FOUNDATION_A2_VERSION != ''" in job
+    assert "vars.ERP_V2_FOUNDATION_A2_SHA256 != ''" in job
+    assert "--require-hashes" in job
+    assert "docker compose" in job and "config -q" in job
+    # Once pinned, a skip is a failure: the check must not be importorskip-able.
+    assert "ERP_V2_REQUIRE_FOUNDATION" in job

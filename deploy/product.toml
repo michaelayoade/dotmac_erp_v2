@@ -278,6 +278,12 @@ rollback_images_retained = 2
 # separate approved host step (companion packet W6); this file does not
 # create that attachment.
 [compose_topology]
+# AB5-E (design 7d29690f, Q-AB5-1 and W-AB5-1): the Compose bytes are derived by the
+# installed Foundation from the Control-bound descriptor; no retained asset is
+# supplied, fetched or read. Needs Foundation AB5-F (not yet released): an older
+# Foundation refuses the unknown key, which fails closed. Removing this line makes
+# every deploy refuse in the effects constructor.
+compose_asset = "derived"
 roles_depend_on_migrate = false
 
 [[compose_topology.networks]]

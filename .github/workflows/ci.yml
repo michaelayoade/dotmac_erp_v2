@@ -49,6 +49,59 @@ jobs:
           ERP_TEST_POSTGRES_URL: postgresql+psycopg://postgres@127.0.0.1:5432/postgres
         run: uv run pytest -q
 
+  # AB5-E (design 7d29690f): validate the descriptor with Foundation a2, render the
+  # derived Compose document from a CI-only loopback-form candidate and run
+  # `docker compose config -q` on it. GATED: skipped until the repository variables
+  # ERP_V2_FOUNDATION_A2_VERSION and ERP_V2_FOUNDATION_A2_SHA256 name an a2 wheel
+  # that contains AB5-F (compose_asset = "derived"). Once pinned, a skip fails.
+  # Depends on Starter AB5-F being merged and a2 published.
+  foundation-render:
+    if: ${{ vars.ERP_V2_FOUNDATION_A2_VERSION != '' && vars.ERP_V2_FOUNDATION_A2_SHA256 != '' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    runs-on: ubuntu-latest
+    env:
+      ERP_V2_REQUIRE_FOUNDATION: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+
+      - name: Install the pinned Foundation wheel (hash-checked)
+        env:
+          UV_INDEX_FORGEJO_USERNAME: ci-reader
+          UV_INDEX_FORGEJO_PASSWORD: ${{ secrets.FORGEJO_READ_TOKEN }}
+          A2_VERSION: ${{ vars.ERP_V2_FOUNDATION_A2_VERSION }}
+          A2_SHA256: ${{ vars.ERP_V2_FOUNDATION_A2_SHA256 }}
+        run: |
+          set -euo pipefail
+          printf 'dotmac-deployment-foundation==%s --hash=sha256:%s\n' "$A2_VERSION" "$A2_SHA256" > "$RUNNER_TEMP/foundation.txt"
+          uv venv "$RUNNER_TEMP/f"
+          uv pip install --python "$RUNNER_TEMP/f/bin/python" --require-hashes -r "$RUNNER_TEMP/foundation.txt" \
+            --index "https://${UV_INDEX_FORGEJO_USERNAME}:${UV_INDEX_FORGEJO_PASSWORD}@registry.dotmac.io/api/packages/dotmac/pypi/simple/"
+          test -x "$RUNNER_TEMP/f/bin/dotmac-deploy"
+
+      - name: Validate the descriptor
+        run: |
+          "$RUNNER_TEMP/f/bin/dotmac-deploy" -f deploy/product.toml validate
+
+      - name: Render the derived Compose document and check it with docker compose
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/f/bin/python" - <<'PY'
+          import os, pathlib, re
+          from dotmac_deployment_foundation.spec import ProductDeploymentSpec
+          from dotmac_deployment_foundation.render.compose import render_compose
+          text = pathlib.Path("deploy/product.toml").read_text()
+          # CI-only loopback-form candidate: sentinels replaced by test values.
+          text = text.replace("ghcr.io/michaelayoade/dotmac_erp_v2@sha256:" + "0" * 64,
+                              "127.0.0.1:5000/dotmac/erp_v2@sha256:" + "1" * 64)
+          text = text.replace("0" * 40, "2" * 40, 1)
+          spec = ProductDeploymentSpec.loads(text, source="ci")
+          pathlib.Path(os.environ["RUNNER_TEMP"], "compose.yml").write_text(render_compose(spec))
+          PY
+          # Dummy materials: names only come from the rendered file, values are throwaway.
+          for n in $(grep -oE '\$\{[A-Z_]+\}' "$RUNNER_TEMP/compose.yml" | tr -d '${}' | sort -u); do export "$n=ci-dummy"; done
+          docker compose -f "$RUNNER_TEMP/compose.yml" config -q
+
   # Restore rehearsal against the REAL ERP v2 image (S5, designs 145dca24 and
   # dfdc9d40). GATED: skipped unless the repository variable
   # ERP_V2_RESTORE_REHEARSAL is "enabled", so the default PR check set is
