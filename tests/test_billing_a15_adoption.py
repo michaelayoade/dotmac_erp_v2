@@ -7,6 +7,7 @@ Non-PG. The restricted-writer grant check is in test_ar_opening_pg.py (hosted CI
 from __future__ import annotations
 
 import ast
+import dataclasses
 import json
 import subprocess
 import sys
@@ -65,21 +66,44 @@ def _source_trees():
 # ---------------------------------------------------------------- V7 dispatch
 
 
-def test_the_v7_literal_is_exactly_the_three_blocked_kinds() -> None:
+def test_the_v7_literal_is_exactly_the_three_dispatched_kinds() -> None:
     hints = typing.get_type_hints(AccountingFactV7)
     assert set(typing.get_args(hints["effect_kind"])) == set(V7_KINDS)
     assert {key for key in rules.DISPATCH if key[0] == 7} == {(7, kind) for kind in V7_KINDS}
 
 
-@pytest.mark.parametrize("kind", V7_KINDS)
-def test_each_v7_kind_is_refused_by_name_and_never_posts(kind: str) -> None:
-    rule = rules.rule_for(7, kind)
+def test_the_reversal_stays_blocked_by_name_and_is_never_decoded() -> None:
+    rule = rules.rule_for(7, "opening_late_item_reversed")
     assert rule.action == rules.BLOCK and rule.needs_fact is False
-    decision = rules.decide(rule, _view(kind), _env())
-    assert (decision.disposition, decision.reason) == (Disp.BLOCKED, "v7_mapping_not_built")
+    decision = rules.decide(rule, _view("opening_late_item_reversed"), _env())
+    assert (decision.disposition, decision.reason) == (Disp.BLOCKED, "v7_reversal_unsupported")
     assert decision.lines == ()
-    # not the unknown-kind fallthrough: the refusal is by name
-    assert rule is not rules.UNKNOWN
+
+
+@pytest.mark.parametrize("kind", ("opening_late_debit_recorded", "opening_late_credit_applied"))
+def test_a_late_debit_or_credit_never_posts_it_skips_only_behind_its_evidence(kind: str) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    rule = rules.rule_for(7, kind)
+    assert rule.action == rules.SKIP_LATE and rule.needs_fact is True
+    sealed = datetime(2026, 1, 1, tzinfo=UTC)
+
+    def view(moment):
+        return dataclasses.replace(_view(kind), committed_at=moment)
+
+    def env(**kw):
+        return dataclasses.replace(_env(), seal_at=kw.pop("seal_at", sealed), **kw)
+
+    after = sealed + timedelta(days=1)
+    ok = rules.decide(rule, view(after), env(late_evidence=True))
+    assert (ok.disposition, ok.reason, ok.lines) == (Disp.SKIP, "late_item_vat_at_release", ())
+    for decision, reason in (
+        (rules.decide(rule, view(after), env()), "late_vat_evidence_missing"),
+        (rules.decide(rule, view(sealed), env(late_evidence=True)), "v7_before_seal"),
+        (rules.decide(rule, view(None), env(late_evidence=True)), "opening_seal_unavailable"),
+        (rules.decide(rule, view(after), env(late_evidence=True, seal_at=None)), "opening_seal_unavailable"),
+    ):
+        assert (decision.disposition, decision.reason) == (Disp.BLOCKED, reason)
 
 
 def test_an_invented_v7_kind_still_blocks_as_unknown() -> None:
@@ -101,18 +125,20 @@ def test_opening_late_item_documents_are_carried_not_waiting() -> None:
 # --------------------------------------------------------- holdings adapters
 
 
-def test_1400_still_refuses_and_prepayment_refuses_under_the_accurate_code() -> None:
+def test_prepayment_refuses_under_the_accurate_code_and_1400_is_the_late_item_owner() -> None:
+    from erp_v2.holdings.late_adapter import OpeningLateItemAdapter
+
     adapters = release.default_adapters()
-    for code, refusal in (("1400", "ar_release_requires_r8_vat"), ("prepayment", "prepayment_release_unavailable")):
-        for call in (
-            lambda a: a.preview(None, None, command={}),
-            lambda a: a.execute(None, None, command={}, preview={}),
-            lambda a: a.party_subledger(None, None, None),
-            lambda a: a.subledger_total(None, None),
-        ):
-            with pytest.raises(HoldingRefused) as e:
-                call(adapters[code])
-            assert e.value.code == refusal
+    assert isinstance(adapters["1400"], OpeningLateItemAdapter)
+    for call in (
+        lambda a: a.preview(None, None, command={}),
+        lambda a: a.execute(None, None, command={}, preview={}),
+        lambda a: a.party_subledger(None, None, None),
+        lambda a: a.subledger_total(None, None),
+    ):
+        with pytest.raises(HoldingRefused) as e:
+            call(adapters["prepayment"])
+        assert e.value.code == "prepayment_release_unavailable"
 
 
 # --------------------------------------------------------- terminal refusal
@@ -193,12 +219,14 @@ def test_only_the_late_adapter_references_the_record_functions() -> None:
     assert [p for p, tree in _source_trees() if record & _referenced_names(tree)] == [LATE_ADAPTER]
 
 
-def test_nothing_constructs_the_late_adapter_so_no_late_item_can_be_recorded() -> None:
-    # PR-4a: the adapter is unwired. No src module other than its own may reference it, and no default adapter is it.
-    users = [p for p, tree in _source_trees() if {"OpeningLateItemAdapter", "late_adapter"} & _referenced_names(tree)]
-    assert users == [LATE_ADAPTER] or users == []
-    assert not any(type(a).__name__ == "OpeningLateItemAdapter" for a in release.default_adapters().values())
-    assert not any(getattr(a, "uses_actor", False) for a in release.default_adapters().values())
+def test_only_the_release_defaults_construct_the_late_adapter() -> None:
+    # R8 PR-4b: the adapter is wired as the default 1400 owner, and nowhere else constructs it.
+    users = [
+        str(p.relative_to(SRC))
+        for p, tree in _source_trees()
+        if "OpeningLateItemAdapter" in _referenced_names(tree) and p != LATE_ADAPTER
+    ]
+    assert users == ["holdings/release.py"]
 
 
 def test_src_names_none_of_the_a14_a15_permission_codes() -> None:

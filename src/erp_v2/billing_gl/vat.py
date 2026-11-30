@@ -181,6 +181,74 @@ def credit(doc: DocVat, taxes: dict[str, Decimal], total: Decimal, tag: str, min
     return tuple(moves)
 
 
+def shares(
+    deferred: dict[str, Decimal],
+    amount: Decimal,
+    source_total: Decimal,
+    prior_amount: Decimal,
+    prior_shares: dict[str, Decimal],
+    minor_units: int = 2,
+) -> dict[str, Decimal]:
+    """R8 C2: the part of a legacy credit note's 1455 (``deferred`` per treatment) a late credit of ``amount`` absorbs.
+
+    CUMULATIVE rounding: the share is ``HALF_EVEN(cumulative amount x deferred / note total)`` less what earlier credits
+    already absorbed, so it is monotone in the cumulative amount, never exceeds the note's deferred 1455, and does not
+    depend on how the note was split (per-increment rounding refused a legitimate third credit of 0.30 against a
+    0.05 deferral). The credit that brings the cumulative amount to ``source_total`` takes exactly what is left. The
+    cumulative amount never exceeds the note (``late_credit_exceeds_note``); a negative share (a prior absorbed more
+    than the cumulative formula allows) is refused ``late_credit_exceeds_deferral``. Nothing is clamped.
+    """
+    if amount <= 0 or source_total <= 0 or prior_amount < 0:
+        raise VatRefused("late_credit_exceeds_note")
+    cumulative = prior_amount + amount
+    if cumulative > source_total:
+        raise VatRefused("late_credit_exceeds_note")
+    out: dict[str, Decimal] = {}
+    for treatment, total in sorted(deferred.items()):
+        prior = prior_shares.get(treatment, ZERO)
+        share = (
+            total - prior
+            if cumulative == source_total
+            else quantize(cumulative * total / source_total, minor_units) - prior
+        )
+        if share < 0 or prior + share > total:
+            raise VatRefused("late_credit_exceeds_deferral")
+        out[treatment] = share
+    return out
+
+
+def absorb(doc: DocVat, taken: dict[str, Decimal], amount: Decimal, ref: str, closeout_tag: str) -> tuple[Move, ...]:
+    """R8 C2: a late credit of ``amount`` against ``doc``, absorbing ``taken`` (treatment -> the credit note's 1455
+    share) into R_k as a SUBLEDGER-ONLY movement (the legacy GL already holds the note's 1455 debit under its own id).
+
+    One ``credit_reduce`` per position: deferral ``-share``, current 0, carrier open ``-amount``. When open reaches
+    0 every position's leftover R_k is closed out (``closeout``: Dr deferral, Cr current, which the caller posts as a
+    journal), exactly as a native credit does. A taxed treatment the target lacks is refused, as is a share above R_k.
+    """
+    for treatment, share in taken.items():
+        if share != 0 and treatment not in doc.positions:
+            raise VatRefused("late_credit_treatment_not_on_target")
+    if amount <= 0 or doc.open - amount < 0:
+        raise VatRefused("vat_invariant")
+    carrier = doc.carrier() if doc.positions else None
+    moves: list[Move] = []
+    remaining: dict[str, Decimal] = {}
+    for treatment in sorted(doc.positions):
+        share = taken.get(treatment, ZERO)
+        if share > doc.positions[treatment].remaining:
+            raise VatRefused("late_credit_exceeds_deferral")
+        remaining[treatment] = doc.positions[treatment].remaining - share
+        is_carrier = treatment == carrier
+        moves.append(Move(treatment, "credit_reduce", -share, ZERO, -amount if is_carrier else ZERO, is_carrier, ref))
+    if doc.positions and doc.open - amount == 0:
+        for treatment in sorted(doc.positions):
+            if remaining[treatment] > 0:
+                moves.append(
+                    Move(treatment, "closeout", -remaining[treatment], remaining[treatment], ZERO, False, closeout_tag)
+                )
+    return tuple(moves)
+
+
 def negate(moves: tuple[Move, ...]) -> tuple[Move, ...]:
     """The mirror of a predecessor's stored movements (a void, or the reversal of an allocation)."""
     return tuple(

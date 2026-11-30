@@ -116,6 +116,7 @@ def derive(
     *,
     v2_opening_net_credit: Decimal,
     ap_positions: Decimal,
+    late_out: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """The sealed input body and the counts-only report. Pure: refuses rather than guesses.
 
@@ -206,12 +207,7 @@ def derive(
         invoice = data.invoices.get(c.invoice_key)
         if invoice is None:
             refuse("carried_invoice_not_in_legacy")
-        tax_by: dict[str, tuple[Decimal, TaxInfo]] = {}
-        for tax_id, tax_amount in invoice.lines:
-            info = data.tax.get(tax_id) if tax_id else None
-            if tax_amount != 0 and info is not None and info.deferrable:
-                key = treatment(tax_id)
-                tax_by[key] = (tax_by.get(key, (ZERO, info))[0] + tax_amount, info)
+        tax_by = _tax_by(invoice, data, treatment)
         credit = invoice_credit.get(c.invoice_key, ZERO)
         consistent = credit == sum((t for t, _ in tax_by.values()), ZERO)
         if not consistent:
@@ -276,6 +272,12 @@ def derive(
         "credit_note_applied_invoices": len(credit_applied & carried_keys),
     }
     residue_sha = canonical_sha(residue)
+    if late_out is not None:
+        late_out.update(
+            _late_body(
+                tenant_id, data, treatment, non_carried, credit_note_lines, invoice_credit, derived_by, unattributable
+            )
+        )
 
     body = {"version": 1, "tenant_id": str(tenant_id), "items": items}
     loadable = sum(1 for i in items if _loadable(i))
@@ -302,6 +304,113 @@ def derive(
         "residue_sha256": residue_sha,
     }
     return body, report
+
+
+LATE_VERSION = 1
+
+
+def _late_body(
+    tenant_id: UUID,
+    data: Legacy,
+    treatment,
+    non_carried: dict[str, Decimal],
+    credit_note_lines: dict[str, Decimal],
+    invoice_credit: dict[str, Decimal],
+    derived_by: dict[tuple[str, str], list[Decimal]],
+    unattributable: set[str],
+) -> dict[str, Any]:
+    """R8 C1: the late-item basis items (plan 6A.3): one row per (legacy key, treatment).
+
+    * ``late_invoice``: every NON-carried invoice that still holds a 1455 remainder, built by the same per-treatment
+      path, attributability and ``consistent`` rule as a carried item; ``remainder`` is the GL 1455 the row stands for
+      (consistent: tax less the derived legacy reclass; otherwise the whole remainder on its first row).
+    * ``credit_note``: every legacy credit note with a 1455 line, keyed by its legacy ``ar.invoice`` id (the key a late
+      credit's ``source_identity.key`` carries). ``journal_1455`` is its 1455 DEBIT as a positive number. A note whose
+      net equals the sum of its deferrable tax takes ``deferred = tax`` per treatment; otherwise it is E38
+      (``credit_note_1455_inconsistent``), never pro-rated by guess.
+    """
+    items: list[dict[str, Any]] = []
+
+    def row(kind: str, key: str, invoice: Invoice, name: str, tax: Decimal, info: TaxInfo, **extra) -> dict[str, Any]:
+        return {
+            "basis_kind": kind,
+            "legacy_key": key,
+            "legacy_ref": key,
+            "treatment": name,
+            "total": fmt(invoice.total),
+            "tax": fmt(tax),
+            "deferral_account": info.deferral if tax != 0 else None,
+            "current_account": info.current if tax != 0 else None,
+            "finance_override": None,
+            "e38_reason": None,
+            **extra,
+        }
+
+    for key in sorted(non_carried):
+        invoice = data.invoices.get(key)
+        if invoice is None:
+            refuse("late_invoice_not_in_legacy")
+        tax_by = _tax_by(invoice, data, treatment)
+        credit = invoice_credit.get(key, ZERO)
+        consistent = credit == sum((t for t, _ in tax_by.values()), ZERO)
+        if not tax_by:
+            tax_by = {NO_TREATMENT: (ZERO, TaxInfo("", None, None))}
+        attributable = consistent and key not in unattributable
+        names = sorted(tax_by)
+        for index, name in enumerate(names):
+            tax, info = tax_by[name]
+            derived = derived_by.get((key, name), [])
+            remainder = tax - sum(derived, ZERO) if consistent else (non_carried[key] if index == 0 else ZERO)
+            items.append(
+                row(
+                    "late_invoice",
+                    key,
+                    invoice,
+                    name,
+                    tax,
+                    info,
+                    journal_1455=fmt(tax if consistent else credit),
+                    reclass=[fmt(x) for x in derived] if attributable else None,
+                    remainder=fmt(remainder),
+                )
+            )
+    for key in sorted(credit_note_lines):
+        invoice = data.invoices.get(key)
+        if invoice is None:
+            refuse("credit_note_not_in_legacy")
+        debit = -credit_note_lines[key]
+        tax_by = _tax_by(invoice, data, treatment)
+        consistent = debit == sum((t for t, _ in tax_by.values()), ZERO)
+        if not tax_by:
+            tax_by = {NO_TREATMENT: (ZERO, TaxInfo("", None, None))}
+        for index, name in enumerate(sorted(tax_by)):
+            tax, info = tax_by[name]
+            items.append(
+                row(
+                    "credit_note",
+                    key,
+                    invoice,
+                    name,
+                    tax,
+                    info,
+                    journal_1455=fmt(tax if consistent else (debit if index == 0 else ZERO)),
+                    reclass=None,
+                    remainder=None,
+                )
+                | ({} if consistent else {"e38_reason": "credit_note_1455_inconsistent"})
+            )
+    return {"version": LATE_VERSION, "tenant_id": str(tenant_id), "items": items}
+
+
+def _tax_by(invoice: Invoice, data: Legacy, treatment) -> dict[str, tuple[Decimal, TaxInfo]]:
+    """The deferrable tax of an invoice per treatment (the one code path for carried, late and credit-note items)."""
+    tax_by: dict[str, tuple[Decimal, TaxInfo]] = {}
+    for tax_id, tax_amount in invoice.lines:
+        info = data.tax.get(tax_id) if tax_id else None
+        if tax_amount != 0 and info is not None and info.deferrable:
+            key = treatment(tax_id)
+            tax_by[key] = (tax_by.get(key, (ZERO, info))[0] + tax_amount, info)
+    return tax_by
 
 
 def _loadable(item: dict[str, Any]) -> bool:
@@ -392,6 +501,46 @@ def read_carried(db, tenant_id: UUID, snapshot_sha256: str) -> list[Carried]:
     if imported != len(bases):
         refuse("carried_count_mismatch")  # the #72 imported_open_item invoices and the receipt's bases must agree
     return [Carried(b.source_invoice_key, b.document_id, Decimal(b.initial_receivable), b.currency) for b in bases]
+
+
+def read_capture(db, tenant_id: UUID) -> tuple[str, str]:
+    """The sealed capture namespace (installation id, source system) the #72 receipts' bases carry; exactly one."""
+    import sqlalchemy as sa
+    from dotmac_billing.models import OpeningReceivableBasis
+
+    found = {
+        (row[0], row[1])
+        for row in db.execute(
+            sa.select(OpeningReceivableBasis.installation_id, OpeningReceivableBasis.source_system).where(
+                OpeningReceivableBasis.tenant_id == tenant_id
+            )
+        )
+    }
+    if len(found) != 1:
+        refuse("capture_namespace_unresolved")
+    return next(iter(found))
+
+
+def late_report(body: dict[str, Any], residue: dict[str, Any]) -> dict[str, Any]:
+    """Counts and totals of the late file, and the two bindings the loader re-checks against the residue (C1)."""
+    notes = [i for i in body["items"] if i["basis_kind"] == "credit_note"]
+    invoices = [i for i in body["items"] if i["basis_kind"] == "late_invoice"]
+    cn_total = sum((Decimal(i["journal_1455"]) for i in notes), ZERO)
+    inv_total = sum((Decimal(i["remainder"]) for i in invoices), ZERO)
+    return {
+        "credit_notes": len({i["legacy_key"] for i in notes}),
+        "credit_note_1455_debit_total": fmt(cn_total),
+        "late_invoices": len({i["legacy_key"] for i in invoices}),
+        "late_invoice_remainder_total": fmt(inv_total),
+        "ties_residue_credit_notes": (
+            len({i["legacy_key"] for i in notes}) == residue["credit_notes"]["count"]
+            and -cn_total == Decimal(residue["credit_notes"]["amount"])
+        ),
+        "ties_residue_invoice_remainders": (
+            len({i["legacy_key"] for i in invoices}) == residue["non_carried_invoice_remainders"]["count"]
+            and inv_total == Decimal(residue["non_carried_invoice_remainders"]["amount"])
+        ),
+    }
 
 
 def read_v2_opening(db, tenant_id: UUID, accounts: list[str]) -> Decimal:
@@ -596,6 +745,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--overrides", type=Path)
     parser.add_argument("--treatment-map", type=Path)
     parser.add_argument(
+        "--late-out",
+        type=Path,
+        help="R8: also write the sealed late-item basis file (LATE.json) for ``vat-late-bases`` (0600, exclusive)",
+    )
+    parser.add_argument(
         "--acknowledge-residue",
         help="the residue_sha256 of a previous receipt: Finance's acknowledgement of the named E38 residue",
     )
@@ -606,6 +760,7 @@ def main(argv: list[str] | None = None) -> int:
         cutoff = date.fromisoformat(args.cutoff)
         sha_text(args.snapshot_sha256, "invalid_snapshot_sha")
         fd_out, fd_receipt = _create(args.out), _create(args.receipt)  # reserved before any read
+        fd_late = _create(args.late_out) if args.late_out else None
     except Exception:
         print("vat-extract refused: arguments or output paths")
         return 2
@@ -620,6 +775,7 @@ def main(argv: list[str] | None = None) -> int:
             db.execute(sa.text("SET TRANSACTION READ ONLY"))
             db.execute(sa.text("SELECT set_config('app.current_tenant', :t, true)"), {"t": str(tenant)})
             carried = read_carried(db, tenant, args.snapshot_sha256)
+            capture = read_capture(db, tenant) if fd_late is not None else None
             db.rollback()
         with legacy_engine.connect() as conn:
             conn.execute(sa.text("SET TRANSACTION READ ONLY"))
@@ -638,8 +794,15 @@ def main(argv: list[str] | None = None) -> int:
             v2_opening = read_v2_opening(db, tenant, data.deferral_accounts)
             ap_positions = read_ap_positions(db, tenant, data.deferral_accounts)
             db.rollback()
+        late_body: dict[str, Any] = {}
         body, report = derive(
-            tenant, carried, data, mapping, v2_opening_net_credit=v2_opening, ap_positions=ap_positions
+            tenant,
+            carried,
+            data,
+            mapping,
+            v2_opening_net_credit=v2_opening,
+            ap_positions=ap_positions,
+            late_out=late_body if fd_late is not None else None,
         )
         base = {
             "cutoff": cutoff.isoformat(),
@@ -668,6 +831,12 @@ def main(argv: list[str] | None = None) -> int:
             )["counts"]
             db.rollback()
         os.write(fd_out, data_bytes)
+        late = None
+        if fd_late is not None:
+            late_body = {**late_body, "installation_id": capture[0], "source_system": capture[1]}
+            late_bytes, late_sha = seal(late_body)
+            os.write(fd_late, late_bytes)
+            late = {"late_file_sha256": late_sha, **late_report(late_body, report["residue"])}
         payload = {
             "ready": True,
             **base,
@@ -676,6 +845,7 @@ def main(argv: list[str] | None = None) -> int:
             "items_sha256": sha,
             "overrides": overrides,
             "plan_preview": preview,
+            **({"late": late} if late is not None else {}),
         }
     except _Acknowledge:
         pass  # the receipt (with the residue and its sha) is already set; no items file is written
@@ -685,6 +855,8 @@ def main(argv: list[str] | None = None) -> int:
         payload, code = {"ready": False, "refusal": "vat_extract_command_refused", "error_type": type(exc).__name__}, 2
     finally:
         os.close(fd_out)
+        if fd_late is not None:
+            os.close(fd_late)
     with os.fdopen(fd_receipt, "w") as stream:
         json.dump(payload, stream, indent=2, sort_keys=True)
         stream.write("\n")

@@ -717,8 +717,9 @@ SPEC_SECTION_4_CHECKS = {
     "e15_subkobo_posted",
     "post_flip_tools_unused",
     "claims_reclass_matches_admissions",
+    "vat_deferral_tie",  # R8 PR-4b C5: added by the late-item VAT work (plan 6A.6), built
 }
-BUILT_CHECKS = {"post_flip_tools_unused", "claims_reclass_matches_admissions"}
+BUILT_CHECKS = {"post_flip_tools_unused", "claims_reclass_matches_admissions", "vat_deferral_tie"}
 
 
 def test_the_profile_check_names_are_pinned_to_spec_section_4():

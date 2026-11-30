@@ -120,13 +120,17 @@ def test_billing_refuses_an_admin_without_the_role_with_the_billing_code(world) 
 # --------------------------------------------------------- unwired adapter
 
 
-def test_1400_and_prepayment_still_refuse_and_the_late_adapter_is_not_default() -> None:
+def test_prepayment_still_refuses_and_1400_binds_the_late_adapter_without_a_reader_parameter() -> None:
+    import inspect
+
     adapters = release.default_adapters()
-    for code, refusal in (("1400", "ar_release_requires_r8_vat"), ("prepayment", "prepayment_release_unavailable")):
-        with pytest.raises(HoldingRefused) as e:
-            adapters[code].execute(None, None, command={}, preview=None)  # type: ignore[arg-type]
-        assert e.value.code == refusal
-    assert not any(isinstance(a, late_adapter.OpeningLateItemAdapter) for a in adapters.values())
+    with pytest.raises(HoldingRefused) as e:
+        adapters["prepayment"].execute(None, None, command={}, preview=None)  # type: ignore[arg-type]
+    assert e.value.code == "prepayment_release_unavailable"
+    assert isinstance(adapters["1400"], late_adapter.OpeningLateItemAdapter)
+    assert "__init__" not in vars(late_adapter.OpeningLateItemAdapter)  # L5: no constructor, so nothing is injected
+    source = inspect.getsource(late_adapter)
+    assert "HoldingReleaseReader(db)" in source and "reader_factory" not in source
 
 
 def test_the_command_parser_is_strict_and_supplies_scope_and_actor_itself() -> None:
@@ -427,7 +431,9 @@ class _KeysDb:
         self.keys = keys
 
     def scalars(self, statement):
-        return iter(self.keys)
+        from types import SimpleNamespace
+
+        return iter(SimpleNamespace(source_account_key=k, billing_account_id=uuid4()) for k in self.keys)
 
 
 def test_party_resolution_needs_exactly_one_admission() -> None:

@@ -741,8 +741,9 @@ def test_migration_revision_chain_and_head():
     assert migration.revision == "e2_0032_ar_producer"
     assert migration.down_revision == "e2_0031_billing_fact_postings"
     assert "e2_0032_ar_producer" not in EXPECTED_HEADS  # e2_0033 (B-15 rev 2 VAT) chains after it
-    assert "e2_0035_customer_finance" in EXPECTED_HEADS  # the customer screen is the one e2 head
-    assert not any(h.startswith("e2_003") and h != "e2_0035_customer_finance" for h in EXPECTED_HEADS)  # one e2 head
+    assert "e2_0037_billing_v7_dispositions" in EXPECTED_HEADS  # R8 late-item VAT is the one e2 head
+    heads = {h for h in EXPECTED_HEADS if h.startswith("e2_003")}
+    assert heads == {"e2_0037_billing_v7_dispositions"}  # one e2 head
 
 
 def test_the_gate_check_module_is_read_only():
