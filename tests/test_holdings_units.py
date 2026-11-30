@@ -233,7 +233,7 @@ def test_default_owner_adapters_refuse_with_the_specified_codes():
     expectations = {
         "2000": "release_owner_unbound:2000", "1410": "release_owner_unbound:1410",
         "2040": "release_owner_unavailable", "2045": "release_owner_unavailable",
-        "1400": "ar_release_requires_r8", "prepayment": "prepayment_release_unavailable",
+        "1400": "ar_release_requires_r8_vat", "prepayment": "prepayment_release_unavailable",
     }  # fmt: skip
     assert set(adapters) == set(expectations)
     for code, refusal in expectations.items():
@@ -283,6 +283,8 @@ def test_only_the_holdings_package_builds_the_four_migration_kinds():
         src / "posting" / "rules.py",
         src / "migrations",
         src / "claims_opening" / "reclass.py",
+        # R8 PR-4a: ``holding_release`` is also the name of the empty ERP ROLE (F1), declared in access.py.
+        src / "access.py",
     }
     literal = re.compile(r"""["'](%s)["']""" % "|".join(POSTING_KINDS))
     owner = re.compile(r"""["']erp\.migration["']""")

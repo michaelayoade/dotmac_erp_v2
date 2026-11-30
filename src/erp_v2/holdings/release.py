@@ -111,7 +111,8 @@ class RefusingAdapter:
 def default_adapters() -> dict[str, HoldingOwnerAdapter]:
     """2000 (#67 reviewed admission) and 1410 (#63 opening) bind through ``register``; until bound they refuse
     ``release_owner_unbound``. Claims and payroll refuse ``release_owner_unavailable`` until S9 pins them; 1400 refuses
-    ``ar_release_requires_r8`` until the R8 activation. Prepayment refuses ``prepayment_release_unavailable``: billing
+    ``ar_release_requires_r8_vat`` until PR-4b wires
+    ``late_adapter.OpeningLateItemAdapter`` together with its VAT evidence (plan §6A). Prepayment refuses ``prepayment_release_unavailable``: billing
     a15's late-item commands each target one open invoice, so no command can release a prepayment holding (F-F).
 
     Billing refusals are terminal: ``with_retry`` retries SQLSTATE 40001 only, so a ``BillingError`` (for example
@@ -121,7 +122,7 @@ def default_adapters() -> dict[str, HoldingOwnerAdapter]:
         "1410": RefusingAdapter("1410", "release_owner_unbound:1410"),
         "2040": RefusingAdapter("2040", "release_owner_unavailable"),
         "2045": RefusingAdapter("2045", "release_owner_unavailable"),
-        "1400": RefusingAdapter("1400", "ar_release_requires_r8"),
+        "1400": RefusingAdapter("1400", "ar_release_requires_r8_vat"),
         PREPAYMENT: RefusingAdapter(PREPAYMENT, "prepayment_release_unavailable"),
     }
 
@@ -205,6 +206,7 @@ def release_once(
     operator: str,
     on_date: date,
     now: datetime | None = None,
+    actor_party_id: UUID | None = None,
 ) -> dict[str, Any]:
     """One attempt, inside a transaction the caller opened at REPEATABLE READ and will commit or roll back."""
     operator = text(operator, "operator_ref_required")
@@ -216,6 +218,13 @@ def release_once(
     item = lock_item(db, tenant, key)
     code = item.reclass.control_code
     adapter = adapters.get(code) or refuse("release_owner_unavailable")
+    if getattr(adapter, "uses_actor", False):
+        # The actor is ERP-supplied (the CLI's --actor-party-id), never read from the owner command file.
+        if actor_party_id is None:
+            refuse("actor_party_required", "this owner records on behalf of a named party")
+        if "actor_ref" in command:
+            refuse("invalid_owner_command", "actor_ref is not part of the owner command file")
+        command = {**command, "actor_ref": str(actor_party_id)}
     preview = adapter.preview(db, tenant, command=command)
     if item.party is None or preview.party != item.party:
         refuse("release_amount_invalid", "the owner command does not name the item's party")
@@ -318,6 +327,7 @@ def release(
     adapters: Mapping[str, HoldingOwnerAdapter] | None = None,
     operator: str,
     on_date: date | None = None,
+    actor_party_id: UUID | None = None,
 ) -> dict[str, Any]:
     adapters = adapters or default_adapters()
     day = on_date or datetime.now(UTC).date()
@@ -326,7 +336,16 @@ def release(
         with Session(engine) as db:
             db.execute(sa.text(RR))
             try:
-                out = release_once(db, tenant, key, command, adapters=adapters, operator=operator, on_date=day)
+                out = release_once(
+                    db,
+                    tenant,
+                    key,
+                    command,
+                    adapters=adapters,
+                    operator=operator,
+                    on_date=day,
+                    actor_party_id=actor_party_id,
+                )
                 db.commit()
                 return out
             except BaseException:

@@ -285,7 +285,7 @@ def test_the_manage_permission_is_finance_preparer_only_and_the_profile_is_v7():
     declared = {spec.code: set(spec.default_roles) for spec in access.PERMISSION_SPECS}
     assert declared[routes.MANAGE] == {"finance_preparer"}
     assert routes.MANAGE == "erp.finance.customers.manage"
-    assert access.PROFILE_VERSION == 7
+    assert access.PROFILE_VERSION == 8
     grants = {(g.role_code, g.permission_code) for p in access.ROLE_GRANT_PROFILES for g in p.grants}
     assert ("finance_preparer", routes.MANAGE) in grants
     assert not {r for r, c in grants if c == routes.MANAGE} - {"finance_preparer"}

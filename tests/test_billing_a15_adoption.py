@@ -103,7 +103,7 @@ def test_opening_late_item_documents_are_carried_not_waiting() -> None:
 
 def test_1400_still_refuses_and_prepayment_refuses_under_the_accurate_code() -> None:
     adapters = release.default_adapters()
-    for code, refusal in (("1400", "ar_release_requires_r8"), ("prepayment", "prepayment_release_unavailable")):
+    for code, refusal in (("1400", "ar_release_requires_r8_vat"), ("prepayment", "prepayment_release_unavailable")):
         for call in (
             lambda a: a.preview(None, None, command={}),
             lambda a: a.execute(None, None, command={}, preview={}),
@@ -166,17 +166,16 @@ def test_src_never_calls_the_opening_import_reversal() -> None:
     assert [str(p) for p, tree in _source_trees() if banned & _referenced_names(tree)] == []
 
 
-def test_src_never_records_or_reverses_a_late_item() -> None:
-    # R8 is not activated: no ERP code records, applies or reverses an opening late item.
+LATE_ADAPTER = SRC / "holdings" / "late_adapter.py"
+
+
+def test_src_never_reverses_or_releases_withholding_and_never_wires_the_reader_protocol() -> None:
+    # Reversal of a late item is unsupported in ERP (plan 6A.6); a14 withholding is untouched.
     banned = {
-        "record_opening_late_debit",
-        "record_opening_late_credit",
         "reverse_opening_late_item",
+        "ReverseOpeningLateItemV1",
         "release_withholding_component",
         "reverse_withholding_release",
-        "RecordOpeningLateDebitV1",
-        "RecordOpeningLateCreditV1",
-        "ReverseOpeningLateItemV1",
         "ReleaseWithholdingComponent",
         "ReverseWithholdingRelease",
         "ActorPermissionReader",
@@ -184,8 +183,26 @@ def test_src_never_records_or_reverses_a_late_item() -> None:
     assert [str(p) for p, tree in _source_trees() if banned & _referenced_names(tree)] == []
 
 
+def test_only_the_late_adapter_references_the_record_functions() -> None:
+    record = {
+        "record_opening_late_debit",
+        "record_opening_late_credit",
+        "RecordOpeningLateDebitV1",
+        "RecordOpeningLateCreditV1",
+    }
+    assert [p for p, tree in _source_trees() if record & _referenced_names(tree)] == [LATE_ADAPTER]
+
+
+def test_nothing_constructs_the_late_adapter_so_no_late_item_can_be_recorded() -> None:
+    # PR-4a: the adapter is unwired. No src module other than its own may reference it, and no default adapter is it.
+    users = [p for p, tree in _source_trees() if {"OpeningLateItemAdapter", "late_adapter"} & _referenced_names(tree)]
+    assert users == [LATE_ADAPTER] or users == []
+    assert not any(type(a).__name__ == "OpeningLateItemAdapter" for a in release.default_adapters().values())
+    assert not any(getattr(a, "uses_actor", False) for a in release.default_adapters().values())
+
+
 def test_src_names_none_of_the_a14_a15_permission_codes() -> None:
-    for path, tree in _source_trees():
+    for path, tree in _source_trees():  # the reader imports billing's constant; no literal is spelled in src
         for node in ast.walk(tree):
             if isinstance(node, ast.Constant) and isinstance(node.value, str):
                 assert node.value not in A14_A15_CODES, (path, node.value)
