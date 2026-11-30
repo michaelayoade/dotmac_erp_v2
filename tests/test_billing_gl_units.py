@@ -7,7 +7,12 @@ from uuid import uuid4
 
 import pytest
 from dotmac_billing import contracts as billing_contracts
-from dotmac_billing import opening_cash_contracts, opening_receivable_contracts, opening_variance_contracts
+from dotmac_billing import (
+    opening_cash_contracts,
+    opening_late_items,
+    opening_receivable_contracts,
+    opening_variance_contracts,
+)
 
 from erp_v2.billing_gl import rules
 from erp_v2.billing_gl.checks import period_bounds_utc
@@ -73,6 +78,7 @@ def test_dispatch_is_exhaustive_over_the_billing_fact_literals() -> None:
     expected |= {(4, kind) for kind in typing.get_args(opening_cash_contracts.OpeningCashPostingKind)}
     expected |= {(5, kind) for kind in _literal_args(opening_receivable_contracts.AccountingFactV5, "effect_kind")}
     expected |= {(6, kind) for kind in _literal_args(opening_variance_contracts.AccountingFactV6, "effect_kind")}
+    expected |= {(7, kind) for kind in _literal_args(opening_late_items.AccountingFactV7, "effect_kind")}
     assert set(rules.DISPATCH) == expected
 
 

@@ -30,6 +30,10 @@ DOCUMENT_KINDS = frozenset({"invoice_issued", "credit_note_issued"})
 _INVOICE_REF = re.compile(r"^document:([0-9a-f-]{36}):issue$")
 _CREDIT_REF = re.compile(r"^credit_note:([0-9a-f-]{36})$")
 ZERO = Decimal(0)
+#: Documents whose VAT position is not ours to derive from an issue fact: carried by the opening (a12/a13) or a
+#: post-seal opening late item (a15). Without a loaded position they BLOCK ``vat_position_missing``, never
+#: ``waiting_document`` (R8 C4 part 1).
+CARRIED_AUTHORING_MODES = frozenset({"imported_open_item", "opening_late_item"})
 
 
 @dataclass(slots=True)
@@ -328,7 +332,7 @@ def credit_plan(db, scope: TenantScope, view, receivable: str, tax_accounts) -> 
     persist = Persist([], [])
     if original is None:
         origin = _document(db, scope.tenant_id, document.credits_document_id)
-        if taxes or origin is None or origin.authoring_mode == "imported_open_item":
+        if taxes or origin is None or origin.authoring_mode in CARRIED_AUTHORING_MODES:
             return _blocked("vat_position_missing")
     else:
         try:
@@ -361,7 +365,7 @@ def allocation_plan(db, scope: TenantScope, view) -> Plan:
             document = _document(db, scope.tenant_id, doc_id)
             if document is None:
                 return _blocked("invoice_document_unresolved")
-            if document.authoring_mode == "imported_open_item":
+            if document.authoring_mode in CARRIED_AUTHORING_MODES:
                 return _blocked("vat_position_missing")  # a migrated invoice needs its loaded position (Q1)
             if document.tax_total != 0:
                 return _blocked("waiting_document")  # a native taxed invoice whose issue fact is not posted yet

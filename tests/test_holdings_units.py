@@ -233,7 +233,7 @@ def test_default_owner_adapters_refuse_with_the_specified_codes():
     expectations = {
         "2000": "release_owner_unbound:2000", "1410": "release_owner_unbound:1410",
         "2040": "release_owner_unavailable", "2045": "release_owner_unavailable",
-        "1400": "ar_release_requires_r8", "prepayment": "ar_release_requires_r8",
+        "1400": "ar_release_requires_r8", "prepayment": "prepayment_release_unavailable",
     }  # fmt: skip
     assert set(adapters) == set(expectations)
     for code, refusal in expectations.items():
