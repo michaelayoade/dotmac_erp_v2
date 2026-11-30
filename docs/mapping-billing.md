@@ -90,7 +90,7 @@ freeze and no repair/backfill rule remain in force.
 - **a15 opening late items** (`bi_0021`, fact V7, permission `billing.opening_late_item.record`, default role `admin`):
   the three V7 kinds `opening_late_debit_recorded`, `opening_late_credit_applied` and `opening_late_item_reversed` are
   BLOCKED by name (`v7_mapping_not_built`) in the GL dispatch, and the 1400 holding adapter still refuses
-  (`ar_release_requires_r8`), so nothing records or posts a late item. Activation (reader, empty `holding_release` role,
+  (`ar_release_requires_r8_vat`), so nothing records or posts a late item. Activation (reader, empty `opening_late_item_recorder` role,
   `e2_0036`, VAT C1-C5) is a later PR. A late item also needs a window with `dual_control = 'off'`.
 - `reverse_opening_account_import` (and `_v2`) refuse `opening_import_has_late_items` once an account has any late
   item. The refusal is terminal: ERP never retries it (and calls neither function today).

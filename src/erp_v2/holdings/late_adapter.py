@@ -18,6 +18,7 @@ population. Every ``BillingError`` is terminal: ``release`` retries SQLSTATE 400
 from __future__ import annotations
 
 import dataclasses
+import re
 import types
 import typing
 from collections.abc import Mapping
@@ -39,12 +40,12 @@ from dotmac_billing import (
 from dotmac_billing.models import BillingDocument
 from dotmac_billing.opening_window_queries import get_opening_hold_list
 from dotmac_kernel.cache import TenantScope
-from dotmac_kernel.money import Currency, Money
+from dotmac_kernel.money import Currency, Money, MoneyError
 from sqlalchemy.orm import Session
 
 from erp_v2.holdings.attribution import CENSUS_PARTY_KIND, Party
 from erp_v2.holdings.billing import A13Billing
-from erp_v2.holdings.errors import refuse
+from erp_v2.holdings.errors import HoldingRefused, refuse
 from erp_v2.holdings.permissions import HoldingReleaseReader
 from erp_v2.holdings.release import OwnerPreview, OwnerReceipt
 from erp_v2.importer.ar_opening_models import ArOpeningAdmission
@@ -58,6 +59,24 @@ KINDS: Final = ("debit", "credit")
 
 
 def _decode(value: Any, tp: Any, path: str) -> Any:
+    try:
+        return _decode_inner(value, tp, path)
+    except HoldingRefused:
+        raise
+    except (ValueError, TypeError, ArithmeticError, MoneyError) as exc:  # UUID, Enum, datetime, Decimal, Money, ...
+        return refuse("invalid_owner_command", f"{path}: {type(exc).__name__}")
+
+
+_PLAIN_DECIMAL = re.compile(r"^-?[0-9]+(\.[0-9]+)?$")
+
+
+def _plain_decimal(value: Any, path: str) -> Decimal:
+    if not isinstance(value, str) or _PLAIN_DECIMAL.fullmatch(value) is None:
+        refuse("invalid_owner_command", f"{path}: plain decimal text expected (no NaN, Infinity or exponent)")
+    return Decimal(value)
+
+
+def _decode_inner(value: Any, tp: Any, path: str) -> Any:
     origin, args = typing.get_origin(tp), typing.get_args(tp)
     if origin in (typing.Union, types.UnionType):
         if value is None and type(None) in args:
@@ -79,11 +98,9 @@ def _decode(value: Any, tp: Any, path: str) -> Any:
             refuse("invalid_owner_command", f"{path}: money needs amount, currency, minor_units")
         if not isinstance(value["amount"], str) or type(value["minor_units"]) is not int:
             refuse("invalid_owner_command", f"{path}: money amount is text")
-        return Money(Decimal(value["amount"]), Currency(str(value["currency"]), value["minor_units"]))
+        return Money(_plain_decimal(value["amount"], path), Currency(str(value["currency"]), value["minor_units"]))
     if tp is Decimal:
-        if not isinstance(value, str):
-            refuse("invalid_owner_command", f"{path}: decimal text expected")
-        return Decimal(value)
+        return _plain_decimal(value, path)
     if tp is datetime:
         if not isinstance(value, str):
             refuse("invalid_owner_command", f"{path}: ISO datetime expected")

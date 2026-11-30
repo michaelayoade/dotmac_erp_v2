@@ -32,7 +32,7 @@ NEW_ROLES: Final = (
     "payroll_approver",
     "payroll_finalizer",
     "bank_reconciler",
-    "holding_release",
+    "opening_late_item_recorder",
 )
 
 # Payee bank instruction permissions (B8, W10 two-person rule). Treasury holds the READ (masked)
@@ -58,8 +58,9 @@ CASH_GL_REPOINT_PROPOSE: Final = "erp.banking.cash_gl_repoint.propose"
 CASH_GL_REPOINT_APPROVE: Final = "erp.banking.cash_gl_repoint.approve"
 
 # R8 PR-4a (F1, ruling b): the ERP-side permission behind billing.opening_late_item.record. Only the empty
-# ``holding_release`` role holds it (no default holder, not admin, not staff); holdings.permissions answers billing's
-# permission question from it and never routes through authorize_party. Recording stays refused (adapter unwired).
+# ``opening_late_item_recorder`` role holds it (no default holder, not admin, not staff); holdings.permissions
+# answers billing's permission question from it and never routes through authorize_party. Recording stays
+# refused (adapter unwired).
 HOLDING_LATE_ITEM_RECORD: Final = "erp.holdings.opening_late_item.record"
 
 # code -> (description, holding role). One declaration; the specs, role grants
@@ -104,7 +105,7 @@ _NEW_PERMISSIONS: Final[dict[str, tuple[str, str]]] = {
     "erp.payroll.runs.finalize": ("Finalize approved payroll runs and post them.", "payroll_finalizer"),
     HOLDING_LATE_ITEM_RECORD: (
         "Record an opening late item (billing R8) as part of a holding release.",
-        "holding_release",
+        "opening_late_item_recorder",
     ),
     "erp.banking.statements.import": ("Import bank statements.", "bank_reconciler"),
     "erp.banking.reconciliation.prepare": ("Match and prepare bank reconciliations.", "bank_reconciler"),

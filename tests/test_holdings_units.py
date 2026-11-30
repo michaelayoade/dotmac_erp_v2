@@ -283,8 +283,6 @@ def test_only_the_holdings_package_builds_the_four_migration_kinds():
         src / "posting" / "rules.py",
         src / "migrations",
         src / "claims_opening" / "reclass.py",
-        # R8 PR-4a: ``holding_release`` is also the name of the empty ERP ROLE (F1), declared in access.py.
-        src / "access.py",
     }
     literal = re.compile(r"""["'](%s)["']""" % "|".join(POSTING_KINDS))
     owner = re.compile(r"""["']erp\.migration["']""")
