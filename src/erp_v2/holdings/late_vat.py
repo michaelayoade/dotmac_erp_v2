@@ -113,17 +113,26 @@ def _check_currency(db: Session, tenant: UUID, amount) -> None:
 
 
 def preview_debit(db: Session, tenant: UUID, typed) -> dict[str, LateBasis]:
-    """Refusals knowable before recording: no or E38 basis, and a command whose totals disagree with the basis.
+    """Refusals knowable before recording: no or E38 basis, and a command that disagrees with the loaded basis.
 
-    The extract's treatment codes (legacy tax codes through the operator's treatment map) and a snapshot's
-    ``treatment_code`` are not provably the same vocabulary (no ERP code maps them), so the check is by TOTALS: the
-    command's grand total must equal the basis invoice total and its tax total the sum of the basis tax."""
+    The vocabularies ARE one: a snapshot's ``treatment_code`` and the basis ``treatment_code`` are both the
+    ``billing_gl.tax_accounts`` keys (native positions are keyed by Billing's treatment code, and the loader admits only
+    those keys), so the check is EXACT: the grand total equals the basis invoice total and the non-zero tax per
+    treatment equals the basis non-zero tax per treatment (a swapped or re-coded split would leave ERP's positions on one
+    treatment and Billing's document on another)."""
     _check_currency(db, tenant, typed.amount)
     rows = _usable(late_bases.effective(db, tenant, BASIS_LATE_INVOICE, *_namespace(typed.source), typed.source.key))
     total = {Decimal(r.total) for r in rows.values()}
-    tax = sum((Decimal(r.tax) for r in rows.values()), ZERO)
-    if total != {typed.original.grand_total.amount} or tax != typed.original.tax_total.amount:
-        refuse("late_debit_tax_disagrees", "the command's totals differ from the loaded basis")
+    if total != {typed.original.grand_total.amount}:
+        refuse("late_debit_tax_disagrees", "the command's grand total differs from the loaded basis")
+    command_tax: dict[str, Decimal] = {}
+    for snapshot in typed.original.tax_snapshots:
+        command_tax[snapshot.treatment_code] = (
+            command_tax.get(snapshot.treatment_code, ZERO) + snapshot.tax_amount.amount
+        )
+    basis_tax = {t: Decimal(r.tax) for t, r in rows.items()}
+    if {t: v for t, v in command_tax.items() if v != 0} != {t: v for t, v in basis_tax.items() if v != 0}:
+        refuse("late_debit_tax_disagrees", "the command's tax per treatment differs from the loaded basis")
     return rows
 
 
@@ -144,6 +153,9 @@ def _prior_credits(db: Session, tenant: UUID, key: str) -> tuple[Decimal, dict[s
 
 def credit_shares(db: Session, tenant: UUID, typed) -> tuple[dict[str, Decimal], dict[str, LateBasis]]:
     rows = _usable(late_bases.effective(db, tenant, BASIS_CREDIT_NOTE, *_namespace(typed.source), typed.source.key))
+    if {Decimal(r.total) for r in rows.values()} != {typed.source_total.amount}:
+        # Billing pins every sibling credit to the FIRST command's source_total; nothing else ties it to the legacy note.
+        refuse("late_credit_source_total_differs", "the declared note total differs from the loaded legacy note")
     prior_amount, prior_shares = _prior_credits(db, tenant, typed.source.key)
     try:
         taken = vat.shares(

@@ -83,6 +83,24 @@ def _posting(db, tenant, fact, kind, disposition="SKIP", version=7):
     )
 
 
+def e2_0031_guard_body() -> str:
+    """The e2_0031 guard body as e2_0031's own ``upgrade()`` emits it (``op`` replaced by a recorder)."""
+    from unittest import mock
+
+    from erp_v2.migrations.versions import e2_0031_billing_fact_postings as first
+
+    sql: list[str] = []
+
+    class Recorder:
+        def __getattr__(self, name):
+            return lambda *a, **k: sql.append(a[0]) if name == "execute" else None
+
+    with mock.patch.object(first, "op", Recorder()):
+        first.upgrade()
+    (create,) = [x for x in sql if x.startswith(f"CREATE FUNCTION public.{guard.GUARD}()")]
+    return create[create.index("$$") + 2 : create.rindex("$$")]
+
+
 # Runs FIRST: it downgrades and upgrades this module's database, which needs no V7 SKIP row yet.
 def test_the_guard_body_differs_from_the_e2_0031_body_by_exactly_the_skip_fragment_and_round_trips(engine):
     from erp_v2.migrate import build_config
@@ -94,21 +112,26 @@ def test_the_guard_body_differs_from_the_e2_0031_body_by_exactly_the_skip_fragme
                 {"n": guard.GUARD},
             )
 
+    original = e2_0031_guard_body()  # captured by RUNNING e2_0031's own upgrade(): independent of e2_0037
+    assert hashlib.sha256(original.encode()).hexdigest() == guard.E2_0031_BODY_SHA256  # the pin is the real body
     new = body()
-    assert new.count(guard.NEW_FRAGMENT) == 1 and guard.OLD_FRAGMENT not in new.replace(guard.NEW_FRAGMENT, "")
-    old = guard.swap(new, guard.NEW_FRAGMENT, guard.OLD_FRAGMENT)
-    # e2_0031's own source spells the old fragment's pieces: the SKIP clause and the NO_GL clause are unchanged.
-    import inspect
-
-    from erp_v2.migrations.versions import e2_0031_billing_fact_postings as first
-
-    source = inspect.getsource(first)
-    assert "IF NEW.disposition = 'SKIP' AND NOT (NEW.fact_version IN (4, 5) AND NEW.effect_kind IN (" in source
-    assert old.count("IF NEW.disposition = 'NO_GL' AND NEW.fact_version <> 1 THEN") == 1
+    assert new == guard.swap(original, guard.OLD_FRAGMENT, guard.NEW_FRAGMENT)  # exactly one fragment changed
+    assert new.count(guard.NEW_FRAGMENT) == 1 and original.count(guard.OLD_FRAGMENT) == 1
     cfg = build_config(engine.url.render_as_string(hide_password=False))
+
+    def install(text):
+        with engine.begin() as c:
+            c.exec_driver_sql(
+                f"CREATE OR REPLACE FUNCTION public.{guard.GUARD}() RETURNS trigger LANGUAGE plpgsql AS $${text}$$"
+            )
+
     command.downgrade(cfg, "e2_0036_billing_r8_vat")
     try:
-        assert body() == old
+        assert body() == original  # the downgrade restores e2_0031's body byte for byte
+        install(original.replace("NO_GL is only for V1 facts", "NO_GL is only for V1 fact"))  # a drifted body
+        with pytest.raises(RuntimeError, match="not the e2_0031 body"):
+            command.upgrade(cfg, "heads")  # is refused, never carried forward
+        install(original)
     finally:
         command.upgrade(cfg, "heads")
     assert body() == new

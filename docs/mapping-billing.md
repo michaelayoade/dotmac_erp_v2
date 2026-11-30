@@ -101,16 +101,21 @@ freeze and no repair/backfill rule remain in force.
     non-carried invoice remainder and each legacy credit note's 1455 share into three migration-role-only append-only
     tables (e2_0036, `app_user` reads). A debit creates its positions (origin `late`, D_k from the basis, `open_initial` =
     the debit amount) with version-0 `defer` movements and no journal. A credit absorbs `HALF_EVEN(share x amount /
-    note total)` of the note's 1455 per treatment (the credit that reaches the note's total takes the remainder; the
-    cumulative never exceeds the note) as version-0 `credit_reduce` movements with NO journal, reduces the target's open
-    amount, and when it closes the document posts one journal `late_item_vat_closeout` (Dr 1455 / Cr 1440) like a native
-    credit. Debit tax is checked by TOTALS (command grand total = basis total, tax total = sum of basis tax): the extract's
-    treatment codes and a snapshot's `treatment_code` are not provably one vocabulary.
+    note total)` (CUMULATIVE rounding, so any split of a note works) of the note's 1455 per treatment (the credit that
+    reaches the note's total takes the remainder; the cumulative never exceeds the note) as version-0 `credit_reduce`
+    movements with NO journal, reduces the target's open amount, and when it closes the document posts one journal
+    `late_item_vat_closeout` (Dr 1455 / Cr 1440) like a native credit. A debit's tax is checked EXACTLY: the grand
+    total and the non-zero tax per treatment must equal the loaded basis (a snapshot's `treatment_code` and the basis
+    treatment are both the `billing_gl.tax_accounts` keys). A credit's declared `source_total` must equal the loaded
+    legacy note's total (`late_credit_source_total_differs`).
   - **C5.** `vat-tie` (also the `as_is_v1` check `vat_deferral_tie`): GL 1455 = sum R_k + late bases not yet admitted
     - credit-note debits not yet absorbed + named residue - AP input deferral.
   - **Concurrency.** Document VAT state is serialised by an advisory lock (`vat_plan.vat_lock_key`): the mapper takes it in
     `load_doc`/`persist`; the release takes it on a dedicated connection BEFORE its snapshot (a lock taken inside a
-    REPEATABLE READ transaction would be granted after the snapshot).
+    REPEATABLE READ transaction would be granted after the snapshot). Every release wait is bounded by `lock_timeout`
+    (30s; the transaction and the dedicated connection): the mapper can hold the 1400 row lock across a page while it
+    waits for a document lock the release's idle connection holds, a cycle PostgreSQL cannot detect, so the release
+    gives up with the terminal `release_lock_timeout` (nothing recorded) and releases its locks.
 - `reverse_opening_account_import` (and `_v2`) refuse `opening_import_has_late_items` once an account has any late
   item. The refusal is terminal: ERP never retries it (and calls neither function today).
 - The prepayment holding refuses `prepayment_release_unavailable`: a late credit targets one open invoice.

@@ -333,6 +333,15 @@ def _functional(db: Session, tenant: UUID) -> str:
     return functional_currency(db, tenant)
 
 
+LOCK_TIMEOUT: Final = "30s"
+LOCK_NOT_AVAILABLE: Final = "55P03"
+
+
+def _is_lock_timeout(exc: BaseException) -> bool:
+    orig = getattr(exc, "orig", None)
+    return getattr(orig, "sqlstate", None) == LOCK_NOT_AVAILABLE or getattr(orig, "pgcode", None) == LOCK_NOT_AVAILABLE
+
+
 def release(
     engine: Engine,
     tenant: UUID,
@@ -343,6 +352,7 @@ def release(
     operator: str,
     on_date: date | None = None,
     actor_party_id: UUID | None = None,
+    lock_timeout: str = LOCK_TIMEOUT,
 ) -> dict[str, Any]:
     adapters = adapters or default_adapters()
     day = on_date or datetime.now(UTC).date()
@@ -350,6 +360,10 @@ def release(
     def attempt() -> dict[str, Any]:
         with Session(engine) as db:
             db.execute(sa.text(RR))
+            # Bounded waits (H1): this transaction can wait for a row lock (an account the mapper holds across a page)
+            # while the mapper waits for the advisory lock our idle dedicated connection holds. PostgreSQL cannot see that
+            # cycle, so every wait is bounded; a timeout is TERMINAL (never retried), so the locks are released.
+            db.execute(sa.text("SELECT set_config('lock_timeout', :t, true)"), {"t": lock_timeout})
             try:
                 out = release_once(
                     db,
@@ -363,37 +377,52 @@ def release(
                 )
                 db.commit()
                 return out
+            except DBAPIError as exc:
+                db.rollback()
+                if _is_lock_timeout(exc):
+                    refuse("release_lock_timeout", "a lock was not granted within the bound; nothing was recorded")
+                raise
             except BaseException:
                 db.rollback()
                 raise
 
     keys = sorted({k for a in adapters.values() if hasattr(a, "lock_keys") for k in a.lock_keys(tenant, command)})
-    with advisory_locks(engine, keys):
+    with advisory_locks(engine, keys, lock_timeout=lock_timeout):
         return with_retry(attempt)
 
 
 @contextmanager
-def advisory_locks(engine: Engine, keys: list[str]) -> Iterator[None]:
+def advisory_locks(engine: Engine, keys: list[str], *, lock_timeout: str = LOCK_TIMEOUT) -> Iterator[None]:
     """Session-level advisory locks on a DEDICATED autocommit connection, taken BEFORE the release's snapshot.
 
     A lock requested inside a REPEATABLE READ transaction is granted after the snapshot was taken, so the state read
     next would be stale. Taking it first means the snapshot opens after the last conflicting writer committed, and every
     other writer (the mapper's ``load_doc`` lock) waits until this release has committed. Same ``hashtextextended`` key
-    as ``vat_plan.lock_document``. Released (and the connection closed) on every exit."""
+    as ``vat_plan.lock_document``. Acquisition is bounded by ``lock_timeout`` (``release_lock_timeout``). If an unlock
+    fails the connection is INVALIDATED (never returned to the pool still holding locks) and the error propagates."""
     if not keys:
         yield
         return
     conn = engine.connect().execution_options(isolation_level="AUTOCOMMIT")
     taken: list[str] = []
     try:
+        conn.execute(sa.text("SELECT set_config('lock_timeout', :t, false)"), {"t": lock_timeout})
         for key in keys:
-            conn.execute(sa.text("SELECT pg_advisory_lock(hashtextextended(:k, 0))"), {"k": key})
+            try:
+                conn.execute(sa.text("SELECT pg_advisory_lock(hashtextextended(:k, 0))"), {"k": key})
+            except DBAPIError as exc:
+                if _is_lock_timeout(exc):
+                    refuse("release_lock_timeout", "an advisory lock was not granted within the bound")
+                raise
             taken.append(key)
         yield
     finally:
         try:
             for key in reversed(taken):
                 conn.execute(sa.text("SELECT pg_advisory_unlock(hashtextextended(:k, 0))"), {"k": key})
+        except BaseException:
+            conn.invalidate()  # the server session (and with it the locks) is closed, not pooled
+            raise
         finally:
             conn.close()
 

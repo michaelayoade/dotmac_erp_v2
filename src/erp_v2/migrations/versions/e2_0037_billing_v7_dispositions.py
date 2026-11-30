@@ -19,26 +19,34 @@ Revision chain: e2_0036_billing_r8_vat -> this (the guard reads the evidence tab
 
 from __future__ import annotations
 
+import hashlib
+
 import sqlalchemy as sa
 from alembic import op
-
-from erp_v2.billing_gl.models import LATE_EVIDENCE_TABLE, OPENING_SKIP_KINDS, POSTINGS_TABLE
 
 revision = "e2_0037_billing_v7_dispositions"
 down_revision = "e2_0036_billing_r8_vat"
 branch_labels = None
 depends_on = None
 
-_KINDS = ", ".join(f"'{k}'" for k in OPENING_SKIP_KINDS)
+# FROZEN literals (nothing is imported from the models, which can change): this migration must mean the same forever.
+_KINDS = (
+    "'opening_cash_imported', 'opening_cash_import_reversed', 'opening_account_imported', "
+    "'opening_account_import_reversed'"
+)
 OLD_FRAGMENT = f"NOT (NEW.fact_version IN (4, 5) AND NEW.effect_kind IN ({_KINDS}))"
 NEW_FRAGMENT = (
     f"NOT ((NEW.fact_version IN (4, 5) AND NEW.effect_kind IN ({_KINDS})) "
     "OR (NEW.fact_version = 7 AND NEW.effect_kind IN ('opening_late_debit_recorded', 'opening_late_credit_applied') "
-    f"AND EXISTS (SELECT 1 FROM public.{LATE_EVIDENCE_TABLE} e WHERE e.tenant_id = NEW.tenant_id "
+    "AND EXISTS (SELECT 1 FROM public.erp_billing_late_item_vat e WHERE e.tenant_id = NEW.tenant_id "
     "AND e.fact_id = NEW.fact_id AND e.kind = CASE NEW.effect_kind "
     "WHEN 'opening_late_debit_recorded' THEN 'debit' ELSE 'credit' END)))"
 )
-GUARD = f"{POSTINGS_TABLE}_guard"
+POSTINGS_TABLE = "erp_billing_fact_postings"
+GUARD = "erp_billing_fact_postings_guard"
+# sha256 of the e2_0031 guard body (``pg_proc.prosrc``) this migration replaces and restores. The upgrade REFUSES any
+# other body (a drifted guard is never carried forward silently); the downgrade must reproduce exactly this body.
+E2_0031_BODY_SHA256 = "c0e8c0c1d26c0a9f2cb668b37bd4886f571fced7d8519233df52e5d9d55de9e6"
 
 
 def swap(body: str, old: str, new: str) -> str:
@@ -47,7 +55,11 @@ def swap(body: str, old: str, new: str) -> str:
     return body.replace(old, new)
 
 
-def _rewrite(old: str, new: str) -> None:
+def _sha(body: str) -> str:
+    return hashlib.sha256(body.encode()).hexdigest()
+
+
+def _rewrite(old: str, new: str, *, before: str | None, after: str | None) -> None:
     bind = op.get_bind()
     body = bind.execute(
         sa.text("SELECT prosrc FROM pg_proc WHERE proname = :n AND pronamespace = 'public'::regnamespace"),
@@ -55,13 +67,16 @@ def _rewrite(old: str, new: str) -> None:
     ).scalar_one()
     if "$" in body:
         raise RuntimeError("unexpected dollar sign in the guard body")
-    op.execute(
-        f"CREATE OR REPLACE FUNCTION public.{GUARD}() RETURNS trigger LANGUAGE plpgsql AS $${swap(body, old, new)}$$"
-    )
+    if before is not None and _sha(body) != before:
+        raise RuntimeError("the postings guard is not the e2_0031 body this migration was written against")
+    rewritten = swap(body, old, new)
+    if after is not None and _sha(rewritten) != after:
+        raise RuntimeError("the restored postings guard is not the e2_0031 body")
+    op.execute(f"CREATE OR REPLACE FUNCTION public.{GUARD}() RETURNS trigger LANGUAGE plpgsql AS $${rewritten}$$")
 
 
 def upgrade() -> None:
-    _rewrite(OLD_FRAGMENT, NEW_FRAGMENT)
+    _rewrite(OLD_FRAGMENT, NEW_FRAGMENT, before=E2_0031_BODY_SHA256, after=None)
 
 
 def downgrade() -> None:
@@ -72,4 +87,4 @@ def downgrade() -> None:
         )
     ).scalar():
         raise RuntimeError("refusing to restore the e2_0031 guard: V7 SKIP rows exist")
-    _rewrite(NEW_FRAGMENT, OLD_FRAGMENT)
+    _rewrite(NEW_FRAGMENT, OLD_FRAGMENT, before=None, after=E2_0031_BODY_SHA256)

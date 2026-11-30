@@ -95,3 +95,24 @@ def test_the_wiring_is_the_default_reader_adapter_and_nothing_else_changes_the_o
         ("prepayment", "prepayment_release_unavailable"),
     ):
         assert isinstance(adapters[code], release.RefusingAdapter) and adapters[code]._code == refusal
+
+
+def test_nothing_in_holdings_takes_the_document_lock_a_second_time() -> None:
+    """The release holds each document lock on its OWN connection before its snapshot; a ``load_doc`` that locks, a
+    ``lock_document`` or a ``persist`` inside its transaction would wait on that idle connection forever (L3)."""
+    offenders: list[str] = []
+    for path, tree in _trees():
+        if not _rel(path).startswith("holdings/"):
+            continue
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            called = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else None
+            if called in {"persist", "lock_document"} and "vat_plan" in ast.dump(func):
+                offenders.append(f"{_rel(path)}:{node.lineno}")
+            if called == "load_doc" and not any(
+                k.arg == "lock" and isinstance(k.value, ast.Constant) and k.value.value is False for k in node.keywords
+            ):
+                offenders.append(f"{_rel(path)}:{node.lineno}")
+    assert offenders == []

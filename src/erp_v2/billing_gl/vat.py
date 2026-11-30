@@ -191,10 +191,12 @@ def shares(
 ) -> dict[str, Decimal]:
     """R8 C2: the part of a legacy credit note's 1455 (``deferred`` per treatment) a late credit of ``amount`` absorbs.
 
-    Pro-rata, HALF_EVEN per treatment; the credit that brings the CUMULATIVE amount to ``source_total`` takes exactly
-    what is left of each treatment (so the rounding never strands a cent); the cumulative shares never exceed the note's
-    deferred 1455 (``late_credit_exceeds_deferral``) and the cumulative amount never exceeds the note
-    (``late_credit_exceeds_note``). Nothing is clamped.
+    CUMULATIVE rounding: the share is ``HALF_EVEN(cumulative amount x deferred / note total)`` less what earlier credits
+    already absorbed, so it is monotone in the cumulative amount, never exceeds the note's deferred 1455, and does not
+    depend on how the note was split (per-increment rounding refused a legitimate third credit of 0.30 against a
+    0.05 deferral). The credit that brings the cumulative amount to ``source_total`` takes exactly what is left. The
+    cumulative amount never exceeds the note (``late_credit_exceeds_note``); a negative share (a prior absorbed more
+    than the cumulative formula allows) is refused ``late_credit_exceeds_deferral``. Nothing is clamped.
     """
     if amount <= 0 or source_total <= 0 or prior_amount < 0:
         raise VatRefused("late_credit_exceeds_note")
@@ -204,7 +206,11 @@ def shares(
     out: dict[str, Decimal] = {}
     for treatment, total in sorted(deferred.items()):
         prior = prior_shares.get(treatment, ZERO)
-        share = total - prior if cumulative == source_total else quantize(amount * total / source_total, minor_units)
+        share = (
+            total - prior
+            if cumulative == source_total
+            else quantize(cumulative * total / source_total, minor_units) - prior
+        )
         if share < 0 or prior + share > total:
             raise VatRefused("late_credit_exceeds_deferral")
         out[treatment] = share

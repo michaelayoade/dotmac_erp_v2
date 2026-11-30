@@ -160,8 +160,10 @@ class Late:
             db.commit()
 
     # -- commands ------------------------------------------------------------------------------------------
-    def debit(self, customer, key, *, amount="107.50", tax="7.50", total=None):
+    def debit(self, customer, key, *, amount="107.50", tax="7.50", total=None, split=None):
+        """``split``: ((treatment_code, tax), ...) for the command's snapshots (default: all of ``tax`` on VAT7.5)."""
         total = total or amount
+        split = split or (("VAT7.5", tax),)
         base = _debit(self.tenant)
         original = dataclasses.replace(
             base.original,
@@ -170,7 +172,12 @@ class Late:
             subtotal=_money(str(D(total) - D(tax))),
             tax_total=_money(tax),
             grand_total=_money(total),
-            tax_snapshots=(dataclasses.replace(base.original.tax_snapshots[0], tax_amount=_money(tax), taxable_basis=_money(str(D(total) - D(tax)))),),
+            tax_snapshots=tuple(
+                dataclasses.replace(
+                    base.original.tax_snapshots[0], treatment_code=code, tax_amount=_money(amount_), taxable_basis=_money(str(D(total) - D(tax)))
+                )
+                for code, amount_ in split
+            ),
         )  # fmt: skip
         command = dataclasses.replace(
             base, billing_account_id=self.account[self.w.k(customer)], source=OpeningLateSourceV1(*NS, key),
@@ -192,10 +199,10 @@ class Late:
         return {"kind": "credit", **body}
 
     # -- run -----------------------------------------------------------------------------------------------
-    def release(self, key, command, *, actor=None, adapters=None):
+    def release(self, key, command, *, actor=None, adapters=None, **kw):
         return release.release(
             self.engine, self.tenant, key, command, adapters=adapters or self.adapters, operator=OP, on_date=DAY,
-            actor_party_id=actor or self.holder,
+            actor_party_id=actor or self.holder, **kw,
         )  # fmt: skip
 
     # -- reads ---------------------------------------------------------------------------------------------
@@ -319,7 +326,18 @@ def test_the_mapper_skips_the_v7_fact_only_behind_its_evidence_and_posts_nothing
     assert [(r.effect_kind, r.disposition, r.reason) for r in v7] == [
         ("opening_late_debit_recorded", "SKIP", "late_item_vat_at_release")
     ]
-    assert late.journals() == journals  # the mapper posted nothing for the late item
+    assert late.journals() == journals  # enable_once never posts, so this alone proves nothing: now run it LIVE
+    configure(engine, env, enabled=True)
+    with runtime_session(engine, env) as db:
+        live = gl_cli.run_once(db, late.tenant, apply=True, enable_once=False, now=datetime(2027, 6, 2, tzinfo=UTC))
+    assert live["tenant_enabled"] is True and live["posted"] == 0 and live["blocked"] == 0
+    assert late.journals() == journals  # a LIVE mapper posted no journal for the late item or any other fact
+    with Session(engine) as db:
+        dispositions = {
+            (r.fact_version, r.disposition)
+            for r in db.scalars(sa.select(FactPosting).where(FactPosting.tenant_id == late.tenant))
+        }
+    assert (7, "SKIP") in dispositions and not any(disposition == "POSTED" for _, disposition in dispositions)
 
 
 class _Env:
@@ -752,3 +770,118 @@ def test_the_default_1400_adapter_releases_a_late_debit_end_to_end(engine):
         operator=OP, on_date=DAY, actor_party_id=late.holder,
     )  # fmt: skip
     assert out["exception_state"] == "resolved" and late.count(LateItemVat) == 1
+
+
+def test_a_command_whose_tax_split_differs_from_the_basis_is_refused_per_treatment(engine):
+    """M1: the totals agree (7.50) but the split does not; Billing would store one split and ERP's positions another."""
+    late = Late(engine)
+    key = "gap-m1"
+    late.item(key, late.w.k("cust-1"), "107.50")
+    late.bases(
+        ("late_invoice", "late-inv-two", "VAT7.5", "107.50", "5.00", "5.00", None),
+        ("late_invoice", "late-inv-two", "VAT2", "107.50", "2.50", "2.50", None),
+    )
+    start = (late.journals(), late.count(OpeningLateItem), late.count(LateItemVat), late.count(VatPosition))
+
+    def refused(**kw):
+        with pytest.raises(HoldingRefused) as e:
+            late.release(key, late.debit("cust-1", "late-inv-two", **kw))
+        assert e.value.code == "late_debit_tax_disagrees"
+        assert start == (late.journals(), late.count(OpeningLateItem), late.count(LateItemVat), late.count(VatPosition))
+
+    refused(split=(("VAT7.5", "2.50"), ("VAT2", "5.00")))  # swapped between the two treatments: same total
+    refused(split=(("VAT7.5", "7.50"),))  # everything on one treatment: same total
+    refused(split=(("OTHER", "5.00"), ("VAT2", "2.50")))  # a different code: same total
+    late.release(key, late.debit("cust-1", "late-inv-two", split=(("VAT7.5", "5.00"), ("VAT2", "2.50"))))
+    (evidence,) = late.evidence()
+    positions, _ = late.vat(evidence.document_id)
+    assert {p.treatment_code: D(p.deferred) for p in positions} == {"VAT7.5": D("5.00"), "VAT2": D("2.50")}
+
+
+def test_a_credits_declared_note_total_must_equal_the_loaded_legacy_note(engine):
+    """M2: a 107.50 note declared as 50.00 would absorb its WHOLE 5.00 deferral for a 50.00 credit (pro-rata: 2.33)."""
+    late = Late(engine)
+    late.bases(
+        ("late_invoice", "late-inv-m2", "VAT7.5", "107.50", "7.50", "7.50", None),
+        ("credit_note", "cn-m2", "VAT7.5", "107.50", "5.00", "5.00", None),
+    )
+    target = _debit_doc(late, "cust-2", "late-inv-m2", "gap-m2-d")
+    late.item("gap-m2-c", late.w.k("cust-2"), "-50.00")
+    start = (late.journals(), late.count(OpeningLateItem), late.count(LateItemVat))
+    with pytest.raises(HoldingRefused) as e:
+        late.release("gap-m2-c", late.credit("cn-m2", target, "50.00", "50.00"))  # the probe: total declared as 50.00
+    assert e.value.code == "late_credit_source_total_differs"
+    assert start == (late.journals(), late.count(OpeningLateItem), late.count(LateItemVat))
+    late.release("gap-m2-c", late.credit("cn-m2", target, "50.00", "107.50"))  # declared honestly
+    (credit,) = [e for e in late.evidence() if e.kind == "credit"]
+    assert credit.absorbed == {"VAT7.5": "2.330000"}  # 50.00 x 5.00 / 107.50, not 5.00
+
+
+def test_the_mapper_and_the_release_cannot_hang_each_other(engine):
+    """H1: the mapper holds a 1400 row lock across a page and then waits for the document advisory lock; the release holds
+    that advisory lock on its idle dedicated connection and waits for 1400. PostgreSQL cannot see this cycle, so the release
+    bounds every wait: it gives up (terminal, nothing recorded) and the mapper proceeds."""
+    late = Late(engine)
+    late.bases(
+        ("late_invoice", "late-inv-h1", "VAT7.5", "107.50", "7.50", "7.50", None),
+        ("credit_note", "cn-h1", "VAT7.5", "107.50", "5.00", "5.00", None),
+    )
+    target = _debit_doc(late, "cust-2", "late-inv-h1", "gap-h1-d")
+    late.item("gap-h1-c", late.w.k("cust-2"), "-12.00")
+    command = late.credit("cn-h1", target, "12.00", "107.50")
+    start = (late.journals(), late.count(OpeningLateItem), late.count(LateItemVat))
+    ready, outcome = threading.Event(), {}
+
+    def mapper():
+        with Session(engine) as db:
+            db.execute(sa.text("SELECT set_config('app.current_tenant', :t, true)"), {"t": str(late.tenant)})
+            db.execute(
+                sa.select(Account.id).where(Account.id == late.accounts["1400"]).with_for_update()
+            )  # a page's lock
+            ready.set()
+            time.sleep(1.5)  # the release has taken the advisory lock on its dedicated connection by now
+            began = time.monotonic()
+            vat_plan.lock_document(db, late.tenant, target)  # waits for the release's idle connection
+            outcome["waited"] = time.monotonic() - began
+            db.rollback()
+
+    thread = threading.Thread(target=mapper)
+    thread.start()
+    assert ready.wait(10)
+    began = time.monotonic()
+    with pytest.raises(HoldingRefused) as e:
+        late.release("gap-h1-c", command, lock_timeout="2s")
+    assert e.value.code == "release_lock_timeout" and time.monotonic() - began < 20
+    thread.join(20)
+    assert not thread.is_alive() and "waited" in outcome  # the mapper's lock was granted once the release gave up
+    assert start == (late.journals(), late.count(OpeningLateItem), late.count(LateItemVat))
+    late.release("gap-h1-c", command)  # nothing was half-recorded: it releases cleanly afterwards
+    assert late.count(LateItemVat) == start[2] + 1
+
+
+def test_a_failed_unlock_invalidates_the_lock_connection_instead_of_pooling_it():
+    calls = []
+
+    class Conn:
+        def execution_options(self, **kw):
+            return self
+
+        def execute(self, statement, params=None):
+            text = str(statement)
+            calls.append(text)
+            if "pg_advisory_unlock" in text:
+                raise RuntimeError("unlock failed")
+
+        def invalidate(self):
+            calls.append("invalidate")
+
+        def close(self):
+            calls.append("close")
+
+    class Engine:
+        def connect(self):
+            return Conn()
+
+    with pytest.raises(RuntimeError, match="unlock failed"), release.advisory_locks(Engine(), ["k"]):
+        pass
+    assert calls[-2:] == ["invalidate", "close"]

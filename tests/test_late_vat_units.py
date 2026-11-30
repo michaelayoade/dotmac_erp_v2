@@ -91,3 +91,29 @@ def test_two_treatments_move_by_their_own_share_and_only_the_carrier_moves_open(
     ]
     vat.apply(doc, moves)
     assert doc.open == D("70") and doc.positions["a_std"].remaining == D("18")
+
+
+def test_a_note_split_into_thirds_of_a_small_deferral_is_never_stranded_by_rounding() -> None:
+    """L2 probe: deferred 0.05, note 1.00, credits 0.30 + 0.30 + 0.30 + 0.10. Per-increment rounding gave 0.02, 0.02 and
+    then refused the third credit; cumulative rounding never does."""
+    deferred = {"s": D("0.05")}
+    prior_amount, prior = D(0), {"s": D(0)}
+    taken = []
+    for amount in (D("0.30"), D("0.30"), D("0.30"), D("0.10")):
+        share = vat.shares(deferred, amount, D("1.00"), prior_amount, prior)["s"]
+        taken.append(share)
+        prior_amount, prior = prior_amount + amount, {"s": prior["s"] + share}
+    assert taken == [D("0.02"), D("0.01"), D("0.01"), D("0.01")] and sum(taken) == D("0.05")
+
+
+def test_the_cumulative_shares_do_not_depend_on_how_the_note_was_split() -> None:
+    deferred = {"s": D("7.50"), "t": D("2.50")}
+    whole = vat.shares(deferred, D("107.50"), D("107.50"), D(0), {})
+    for parts in ((D("50.00"), D("57.50")), (D("1.00"), D("33.33"), D("73.17")), (D("107.49"), D("0.01"))):
+        prior_amount, prior = D(0), {}
+        for amount in parts:
+            share = vat.shares(deferred, amount, D("107.50"), prior_amount, prior)
+            prior_amount += amount
+            prior = {t: prior.get(t, D(0)) + share[t] for t in deferred}
+            assert all(prior[t] <= deferred[t] for t in deferred)  # never above the note's deferral, at any step
+        assert prior == whole == deferred
