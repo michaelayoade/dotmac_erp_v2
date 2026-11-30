@@ -53,6 +53,24 @@
       "-m",
       "erp_v2.billing_gl.vat_extract"
     ],
+    "billing_gl_vat_late_bases_apply": [
+      "python",
+      "-m",
+      "erp_v2.billing_gl.late_bases",
+      "apply"
+    ],
+    "billing_gl_vat_late_bases_override": [
+      "python",
+      "-m",
+      "erp_v2.billing_gl.late_bases",
+      "override"
+    ],
+    "billing_gl_vat_late_bases_plan": [
+      "python",
+      "-m",
+      "erp_v2.billing_gl.late_bases",
+      "plan"
+    ],
     "billing_gl_vat_opening_apply": [
       "python",
       "-m",
@@ -64,6 +82,11 @@
       "-m",
       "erp_v2.billing_gl.vat_opening",
       "plan"
+    ],
+    "billing_gl_vat_tie": [
+      "python",
+      "-m",
+      "erp_v2.billing_gl.vat_tie"
     ],
     "cash_gl_setup": [
       "python",
@@ -99,6 +122,11 @@
       "-m",
       "erp_v2.governance.cli",
       "plan"
+    ],
+    "governance_sod_verification": [
+      "python",
+      "-m",
+      "erp_v2.governance.sod_verification"
     ],
     "held_drafts_apply": [
       "python",

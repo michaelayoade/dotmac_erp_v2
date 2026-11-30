@@ -30,13 +30,13 @@ source = "transfer"
 
 [params.platform_root_domain]
 type = "hostname"
-required_in = ["production"]
+required_in = ["production", "staging"]
 material = "PLATFORM_ROOT_DOMAIN"
 max_length = 253
 
 [params.trusted_hosts]
 type = "string"
-required_in = ["production"]
+required_in = ["production", "staging"]
 material = "TRUSTED_HOSTS"
 # Comma-separated host names, no spaces.
 pattern = "^[A-Za-z0-9.-]+(,[A-Za-z0-9.-]+)*$"
@@ -47,24 +47,28 @@ max_length = 512
 type = "bool"
 default = false
 choices = [false]
-required_in = ["production"]
+required_in = ["production", "staging"]
 material = "SEED_ON_STARTUP"
 
-# Where the existing legacy env file sits on the target. Entered in the UI,
-# never a literal here; the policy that allows it is Control's (section 2.8).
-[params.legacy_env_path]
+# Q-A..Q-E (Michael, 2026-11-30): the age recipients file (PUBLIC recipients only;
+# the private key is never on the target). Entered in the UI at ship time as a
+# typed path, never hand-authored. It is a Foundation runtime material for the
+# backup capture only and is in no role's materials (designs 145dca24, dfdc9d40).
+[params.backup_age_recipients_file]
 type = "path"
-pattern = "^/etc/dotmac/legacy/[A-Za-z0-9._-]+\\.env$"
+required_in = ["production", "staging"]
+material = "BACKUP_AGE_RECIPIENTS_FILE"
+pattern = "^/etc/dotmac/backup/[A-Za-z0-9._-]+\\.recipients$"
 max_length = 255
 
 # Image identity for the planned release (Control pins and cross-checks both).
 [params.image_repository]
 type = "image_repository"
-required_in = ["production"]
+required_in = ["production", "staging"]
 
 [params.image_digest]
 type = "image_digest"
-required_in = ["production"]
+required_in = ["production", "staging"]
 
 # Bounded hold point for the companion's genesis window (packet C13).
 [params.a5_hold_timeout_seconds]
@@ -72,7 +76,7 @@ type = "duration_seconds"
 default = 1800
 min = 60
 max = 3600
-required_in = ["production"]
+required_in = ["production", "staging"]
 
 # ---------------------------------------------- operator-job params (job-scoped)
 # Typed inputs of the dispatched operator jobs ONLY (each carries `jobs = [...]`).
@@ -170,6 +174,13 @@ default = "0"
 material = "ERP_BILLING_GL_VAT_OPENING_APPLY"
 jobs = ["billing_gl_vat_opening_plan", "billing_gl_vat_opening_apply"]
 
+[params.billing_gl_vat_late_apply]
+type = "enum"
+choices = ["0", "1"]
+default = "0"
+material = "ERP_BILLING_GL_VAT_LATE_APPLY"
+jobs = ["billing_gl_vat_late_bases_plan", "billing_gl_vat_late_bases_apply", "billing_gl_vat_late_bases_override"]
+
 [params.migration_ledger_apply]
 type = "enum"
 choices = ["0", "1"]
@@ -213,31 +224,20 @@ default = "NG"
 material = "ERP_SELLER_COUNTRY"
 jobs = ["import_billing_plan"]
 
-# ------------------------------------------------------- legacy env file
-# M11 bridge, existing app only (ERP flip). NAMES ONLY, never values, and only
-# secret-class names (invariant L2). Every other control (sha fixed at enable,
-# expiry, ceiling, relocation, retirement) is a Control policy, not a field
-# here. Names may only shrink (L3). Retirement moves them to [[bindings]].
-[legacy_env_file]
-names = [
-  "DATABASE_URL",
-  "PLATFORM_DATABASE_URL",
-  "JWT_SECRET",
-  "SESSION_HASH_SECRET",
-  "CSRF_SECRET",
-]
-path_param = "legacy_env_path"
+# --------------------------------------------------------- no legacy env file
+# Q-E (Michael, 2026-11-30): this unit has NO [legacy_env_file] bridge. Every
+# secret-class material of the serving app and of the migrate and backup roles
+# is delivered by an active binding. (The M11 bridge was the existing app's
+# time-boxed source; the seabone target never uses it.)
 
 # -------------------------------------------------------------- bindings
-# Pre-staged exit from the legacy bridge. state = "pre_staged" means the
-# binding is declared and reviewable but is NOT yet a delivery source: the
-# legacy file stays the only source for the names above until the first
-# post-cutover deploy retires the bridge (section 2.8 L8). The value of each
-# binding is a secret_ref of the form bao://<env>/<product>/kv/<role>/<binding>,
-# held in Control, never here.
+# state = "active": the binding is a delivery source. The value of each binding
+# is a secret_ref of the form bao://<env>/<namespace>/kv/<role>/<binding> held in
+# Control, never here. <namespace> is secrets_namespace above; the ceremony
+# writes the values (host step H1 for the backup login).
 [[bindings]]
 name = "DATABASE_URL"
-state = "pre_staged"
+state = "active"
 kind = "pg_login_dsn"
 roles = ["app"]
 writer = "ceremony"
@@ -246,7 +246,7 @@ single_use = false
 
 [[bindings]]
 name = "PLATFORM_DATABASE_URL"
-state = "pre_staged"
+state = "active"
 kind = "pg_login_dsn"
 roles = ["app"]
 writer = "ceremony"
@@ -255,7 +255,7 @@ single_use = false
 
 [[bindings]]
 name = "JWT_SECRET"
-state = "pre_staged"
+state = "active"
 kind = "key"
 roles = ["app"]
 writer = "ceremony"
@@ -264,7 +264,7 @@ single_use = false
 
 [[bindings]]
 name = "SESSION_HASH_SECRET"
-state = "pre_staged"
+state = "active"
 kind = "key"
 roles = ["app"]
 writer = "ceremony"
@@ -273,7 +273,7 @@ single_use = false
 
 [[bindings]]
 name = "CSRF_SECRET"
-state = "pre_staged"
+state = "active"
 kind = "key"
 roles = ["app"]
 writer = "ceremony"
@@ -281,9 +281,11 @@ rotation = "copy_only"
 single_use = false
 
 # Owner and backup credentials: roles that never run in the serving container.
+# BACKUP_DATABASE_URL is the dedicated erp_v2_backup login (Q-B), delivered to the
+# per-deploy backup client container only.
 [[bindings]]
 name = "MIGRATION_DATABASE_URL"
-state = "pre_staged"
+state = "active"
 kind = "pg_login_dsn"
 roles = ["migrate", "import"]
 writer = "ceremony"
@@ -292,7 +294,7 @@ single_use = true
 
 [[bindings]]
 name = "BACKUP_DATABASE_URL"
-state = "pre_staged"
+state = "active"
 kind = "pg_login_dsn"
 roles = ["backup"]
 writer = "ceremony"
@@ -300,11 +302,12 @@ rotation = "copy_only"
 single_use = false
 
 # The legacy source DSN, read by the dispatched `import` job and by nothing else
-# (import-only OpenBao): never a legacy_env_file name, never an app material.
+# (import-only OpenBao): never an app material.
 # single_use = true on both import bindings (P-SEC rev4 s3.14): one secret_id per
-# dispatched run, minted only at job dispatch and purged when the job exits. Both
-# stay pre_staged here (this unit is inert); the flip release must set BOTH to
-# state = "active", or Control's propose refuses every import job (C-3).
+# dispatched run, minted only at job dispatch and purged when the job exits.
+# MIGRATION_DATABASE_URL (shared with the migrate role) is active; this one stays
+# pre_staged until the flip release sets it to "active", or Control's propose
+# refuses every import job (C-3).
 # There is no sealed or boot fallback: if OpenBao is down the job fails closed.
 [[bindings]]
 name = "LEGACY_DATABASE_URL"
@@ -2894,6 +2897,146 @@ flag = "--operator-ref"
 type = "string"
 pattern = "^[A-Za-z0-9._:@=,/+-]{1,200}$"
 max_length = 200
+
+[[jobs]]
+name = "billing_gl_vat_late_bases_plan"
+role = "import"
+command = ["python", "-m", "erp_v2.billing_gl.late_bases", "plan"]
+trigger = "operator"
+timeout_seconds = 780
+materials = ["MIGRATION_DATABASE_URL"]
+runbook = "docs/rehearsal.md"
+
+[[jobs.args]]
+flag = "--late"
+type = "path"
+io = "input"
+pattern = "^/job/in/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+max_length = 160
+
+[[jobs.args]]
+flag = "--extract-receipt"
+type = "path"
+io = "input"
+pattern = "^/job/in/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+max_length = 160
+
+[[jobs.args]]
+flag = "--receipt"
+type = "path"
+io = "output"
+pattern = "^/job/out/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+max_length = 160
+required = true
+
+[[jobs]]
+name = "billing_gl_vat_late_bases_apply"
+role = "import"
+apply_command = true
+command = ["python", "-m", "erp_v2.billing_gl.late_bases", "apply"]
+trigger = "operator"
+timeout_seconds = 780
+materials = ["MIGRATION_DATABASE_URL"]
+runbook = "docs/rehearsal.md"
+
+[[jobs.args]]
+flag = "--late"
+type = "path"
+io = "input"
+pattern = "^/job/in/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+max_length = 160
+
+[[jobs.args]]
+flag = "--extract-receipt"
+type = "path"
+io = "input"
+pattern = "^/job/in/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+max_length = 160
+
+[[jobs.args]]
+flag = "--receipt"
+type = "path"
+io = "output"
+pattern = "^/job/out/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+max_length = 160
+required = true
+
+[[jobs.args]]
+flag = "--approved-plan-sha"
+type = "sha256"
+
+[[jobs.args]]
+flag = "--operator-ref"
+type = "string"
+pattern = "^[A-Za-z0-9._:@=,/+-]{1,200}$"
+max_length = 200
+
+[[jobs]]
+name = "billing_gl_vat_late_bases_override"
+role = "import"
+apply_command = true
+command = ["python", "-m", "erp_v2.billing_gl.late_bases", "override"]
+trigger = "operator"
+timeout_seconds = 780
+materials = ["MIGRATION_DATABASE_URL"]
+runbook = "docs/rehearsal.md"
+
+[[jobs.args]]
+flag = "--overrides"
+type = "path"
+io = "input"
+pattern = "^/job/in/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+max_length = 160
+
+[[jobs.args]]
+flag = "--receipt"
+type = "path"
+io = "output"
+pattern = "^/job/out/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+max_length = 160
+required = true
+
+[[jobs.args]]
+flag = "--approved-plan-sha"
+type = "sha256"
+
+[[jobs.args]]
+flag = "--operator-ref"
+type = "string"
+pattern = "^[A-Za-z0-9._:@=,/+-]{1,200}$"
+max_length = 200
+
+[[jobs]]
+name = "billing_gl_vat_tie"
+role = "import"
+command = ["python", "-m", "erp_v2.billing_gl.vat_tie"]
+trigger = "operator"
+timeout_seconds = 780
+materials = ["MIGRATION_DATABASE_URL"]
+runbook = "docs/rehearsal.md"
+
+[[jobs.args]]
+flag = "--tenant-id"
+type = "string"
+pattern = "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+max_length = 36
+required = true
+
+[[jobs]]
+name = "governance_sod_verification"
+role = "import"
+command = ["python", "-m", "erp_v2.governance.sod_verification"]
+trigger = "operator"
+timeout_seconds = 780
+materials = ["MIGRATION_DATABASE_URL"]
+runbook = "docs/rehearsal.md"
+
+[[jobs.args]]
+flag = "--tenant-id"
+type = "string"
+pattern = "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+max_length = 36
+required = true
 
 [[jobs]]
 name = "ledger_opening_plan"

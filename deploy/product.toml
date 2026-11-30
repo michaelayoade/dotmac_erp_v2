@@ -12,7 +12,11 @@
 
 schema = "ProductDeploymentSpec.v3"
 product = "dotmac-erp-v2"
-environment = "production"
+# Q-E (Michael, 2026-11-30): the first deliverable target is the seabone STAGING
+# environment, so the recorded environment value is "staging". Foundation only
+# records it; the fixed role literal ENVIRONMENT = "production" below is the
+# application's own mode (kernel production checks stay on) and is unchanged.
+environment = "staging"
 
 [assembly]
 manifest_path = "deploy/product-manifest.json"
@@ -38,6 +42,10 @@ names = [
   "CSRF_SECRET",
   "MIGRATION_DATABASE_URL",
   "BACKUP_DATABASE_URL",
+  # Path of the age recipients file (PUBLIC recipients only, root-owned, host
+  # step H3). Consumed by the client-mode backup capture and by no role: it is
+  # in no [[roles]].materials list (F2 refuses it there).
+  "BACKUP_AGE_RECIPIENTS_FILE",
 ]
 
 [[roles]]
@@ -108,18 +116,19 @@ owner_material = "MIGRATION_DATABASE_URL"
 # Equals erp_v2.migrate.EXPECTED_STAMPED_HEADS (tests/test_deploy_unit.py
 # keeps them equal).
 expected_heads = [
+  "0036_typed_claim_grant",
   "ac_0004_account_maintenance",
   "ao_0001_ai_operations",
   "ap_0003_withdrawals",
   "as_0001_assets",
   "ay_0001_analytics",
-  "bi_0019_opening_dual_control",
+  "bi_0021_opening_late_items",
   "cg_0002_approval_withdrawals",
   "cl_0001_collections",
   "cu_0001_customer_accounts",
   "do_0001_documents",
   "dt_0001_durable_timers",
-  "e2_0035_customer_finance",
+  "e2_0037_billing_v7_dispositions",
   "ex_0002_claim_liabilities",
   "fi_0002_selectable_planes",
   "fm_0001_forms",
@@ -128,7 +137,7 @@ expected_heads = [
   "im_0001_import_runs",
   "iv_0001_inventory",
   "nu_0001_numbering",
-  "pa_0006_tax_release_hist_credit",
+  "pa_0007_separation_policy",
   "pc_0001_procurement",
   "pj_0001_projects",
   "pm_0006_cash_qualification",
@@ -152,6 +161,107 @@ retention_days = 30
 checksum = "sha256"
 encryption = "age"
 restore_proof_max_age_days = 30
+
+# Client-mode capture (Foundation F2 contract, design 145dca24 section 3.1; NOT
+# yet in a released Foundation, so a Foundation without F2 refuses this table).
+# The shared database server is outside this Compose project, so the capture
+# runs pg_dump from a per-deploy client container on the internal "db" network.
+# The backup login (BACKUP_DATABASE_URL, Q-B) is delivered to that container
+# only; it never enters a serving role.
+[backup.datasets.capture]
+mode = "client"
+network = "db"
+# Q-D: pinned to the seabone DB server's image digest. The digest is read at P0
+# and written here in a follow-up commit; the zero digest is a placeholder that
+# tests/test_deploy_unit.py accepts ONLY while it is all zeros, and no deploy
+# can run with it (the image must exist on the host by digest, step H4).
+image = "docker.io/library/postgres@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+recipients_material = "BACKUP_AGE_RECIPIENTS_FILE"
+
+# ------------------------------------------------------------ [database]
+# The database contract for the recovery bundle (design dfdc9d40 section 2.4,
+# 145dca24 section 4). Roles are EXPECTATIONS, never a source: nothing here
+# creates a role. The backup login is created by host step H1, not by code.
+[database]
+postgres_major = 16  # CI image; the seabone value is a P0 read and must equal this
+expected_schemas = ["mod_accounting", "mod_agreements", "mod_aiops", "mod_analytics", "mod_approvals", "mod_assets", "mod_banking", "mod_billing", "mod_coll", "mod_customers", "mod_documents", "mod_expenses", "mod_files", "mod_finance", "mod_forms", "mod_imports", "mod_inbox", "mod_inventory", "mod_numbering", "mod_party", "mod_payables", "mod_payments", "mod_payroll", "mod_people", "mod_procurement", "mod_projects", "mod_sales", "mod_tax", "mod_timers", "mod_tkt", "mod_workflow", "public"]
+tablespaces = "none"
+
+[[database.roles]]
+name = "erp_owner"
+kind = "migration_owner"
+login = true
+bypassrls = true
+member_of = ["app_admin", "app_user"]
+
+[[database.roles]]
+name = "erp_v2_runtime"
+kind = "tenant_app"
+login = true
+bypassrls = false
+member_of = ["app_user"]
+
+[[database.roles]]
+name = "platform_api"
+kind = "platform_app"
+login = true
+bypassrls = false
+
+# Group roles the logins above are members of (docs/deployment.md).
+[[database.roles]]
+name = "app_admin"
+kind = "read_only"
+login = false
+
+[[database.roles]]
+name = "app_user"
+kind = "tenant_app"
+login = false
+
+# Empty NOLOGIN role created by the AR-opening migration (no membership).
+[[database.roles]]
+name = "erp_billing_opening_writer"
+kind = "dispatcher"
+login = false
+
+# Q-B: the dedicated backup login, granted CONNECT on erp_v2 only. BYPASSRLS is
+# approved because a pg_dump under FORCE RLS would otherwise read empty tables.
+[[database.roles]]
+name = "erp_v2_backup"
+kind = "read_only"
+login = true
+bypassrls = true
+
+# Declared denials for the runtime role: the late-item VAT tables are insert-only
+# by a BYPASSRLS session role (docs/deployment.md, e2_0036) and the runtime role
+# gains no write on them.
+[[database.isolation]]
+code = "runtime_no_write_late_item_vat"
+role = "erp_v2_runtime"
+objects = [
+  "public.erp_billing_vat_late_basis_loads",
+  "public.erp_billing_vat_late_bases",
+  "public.erp_billing_late_item_vat",
+]
+privileges = ["INSERT", "UPDATE", "DELETE", "TRUNCATE"]
+denied = true
+
+# The single product-scope catalog coordinate (it must cover every expected
+# schema). It is produced in ERP v2 CI by the kernel product catalog and bound
+# by the release record, like the image digest: the zero digest is a sentinel.
+# BLOCKED upstream: see docs/deployment.md "Database catalog (S5)".
+[[database.catalogs]]
+schema = "dotmac.product-database-catalog/v1"
+scope = "product"
+path = "deploy/database-catalog.json"
+digest = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+complete_schemas = ["mod_accounting", "mod_agreements", "mod_aiops", "mod_analytics", "mod_approvals", "mod_assets", "mod_banking", "mod_billing", "mod_coll", "mod_customers", "mod_documents", "mod_expenses", "mod_files", "mod_finance", "mod_forms", "mod_imports", "mod_inbox", "mod_inventory", "mod_numbering", "mod_party", "mod_payables", "mod_payments", "mod_payroll", "mod_people", "mod_procurement", "mod_projects", "mod_sales", "mod_tax", "mod_timers", "mod_tkt", "mod_workflow", "public"]
+
+[database.catalogs.product_identity]
+descriptor_product = "dotmac-erp-v2"
+catalog_product = "dotmac-erp"
+catalog_version = "v1"
+mapping_ref = "docs/deployment.md#database-catalog-s5"
 
 [telemetry]
 logs = false

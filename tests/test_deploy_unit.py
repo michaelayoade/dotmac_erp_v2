@@ -308,6 +308,25 @@ def _check(unit: dict[str, Any]) -> list[str]:
     return check_unit(unit, _spec())
 
 
+def _with_legacy_bridge(unit: dict[str, Any]) -> dict[str, Any]:
+    """A copy carrying the M11 bridge, as the existing app once did.
+
+    The committed descriptor has NO bridge (Q-E); the checker still enforces the
+    bridge contract, so these tests exercise it on a synthetic table.
+    """
+
+    bridged = copy.deepcopy(unit)
+    bridged["params"]["legacy_env_path"] = {"type": "path", "max_length": 255}
+    bridged["legacy_env_file"] = {
+        "names": ["JWT_SECRET", "SESSION_HASH_SECRET", "CSRF_SECRET"],
+        "path_param": "legacy_env_path",
+    }
+    for binding in bridged["bindings"]:
+        if binding["name"] in bridged["legacy_env_file"]["names"]:
+            binding["state"] = "pre_staged"
+    return bridged
+
+
 def test_descriptor_satisfies_the_contract() -> None:
     assert _check(_unit()) == []
 
@@ -342,9 +361,12 @@ def test_image_source_default_transfer() -> None:
 
 
 def test_legacy_never_products() -> None:
-    # ERP v2 is an existing app: the bridge is allowed here ...
-    unit = _unit()
-    assert "legacy_env_file" in unit
+    # ERP v2 is an existing app: the bridge is allowed by the checker ... but the
+    # committed descriptor does not use it (Q-E: no legacy env file).
+    assert "legacy_env_file" not in _unit()
+    assert "legacy_env_path" not in _unit()["params"]
+    unit = _with_legacy_bridge(_unit())
+    assert _check(unit) == []
     assert unit["product"] in LEGACY_ALLOWED_DEFAULT
     assert unit["product"] not in REFUSED_BY_DEFAULT
     # ... but is refused for sub_thin, for the companion, and for any companion path.
@@ -357,7 +379,7 @@ def test_legacy_never_products() -> None:
 
 
 def test_legacy_env_file_is_names_only_and_secret_class() -> None:
-    unit = _unit()
+    unit = _with_legacy_bridge(_unit())
     legacy = unit["legacy_env_file"]
     assert set(legacy) == {"names", "path_param"}
     assert len(set(legacy["names"])) == len(legacy["names"])
@@ -369,7 +391,7 @@ def test_legacy_env_file_is_names_only_and_secret_class() -> None:
 
 
 def test_legacy_names_do_not_collide() -> None:
-    unit = _unit()
+    unit = _with_legacy_bridge(_unit())
     names = set(unit["legacy_env_file"]["names"])
     assert names.isdisjoint({p["material"] for p in unit["params"].values() if "material" in p})
     assert "APP_IMAGE" not in names
@@ -387,19 +409,36 @@ def test_legacy_names_do_not_collide() -> None:
 
 def test_legacy_names_are_secret_names_in_product_materials() -> None:
     materials = set(_spec()["runtime_materials"]["names"])
-    assert set(_unit()["legacy_env_file"]["names"]) <= materials
+    assert set(_with_legacy_bridge(_unit())["legacy_env_file"]["names"]) <= materials
 
 
-def test_pre_staged_bindings_are_not_active_sources() -> None:
+def test_bindings_are_active_delivery_sources_except_the_flip_import_dsn() -> None:
+    # Q-E: no legacy env file, so every serving, migrate and backup secret has an
+    # active binding. Only the legacy source DSN stays pre-staged until the flip.
     unit = _unit()
-    assert unit["bindings"], "the exit from the bridge is pre-staged"
-    assert all(b["state"] == "pre_staged" for b in unit["bindings"])
-    # Once a binding is active it may not also be a legacy name (double source).
-    active = copy.deepcopy(unit)
-    active["bindings"][0]["state"] = "active"
-    name = active["bindings"][0]["name"]
-    if name in unit["legacy_env_file"]["names"]:
-        assert f"legacy-collides-with-binding:{name}" in _check(active)
+    states = {b["name"]: b["state"] for b in unit["bindings"]}
+    assert states.pop("LEGACY_DATABASE_URL") == "pre_staged"
+    assert set(states.values()) == {"active"}
+    for name in ("MIGRATION_DATABASE_URL", "BACKUP_DATABASE_URL"):
+        assert unit["bindings"][[b["name"] for b in unit["bindings"]].index(name)]["state"] == "active"
+    # An active binding may not also be a legacy name (double source).
+    bridged = _with_legacy_bridge(unit)
+    for binding in bridged["bindings"]:
+        if binding["name"] == "JWT_SECRET":
+            binding["state"] = "active"
+    assert "legacy-collides-with-binding:JWT_SECRET" in _check(bridged)
+
+
+def test_every_serving_secret_has_a_binding_for_its_role() -> None:
+    unit, spec = _unit(), _spec()
+    roles = {r["code"]: r for r in spec["roles"]}
+    bound = {(b["name"], role) for b in unit["bindings"] for role in b["roles"]}
+    params = {p["material"] for p in unit["params"].values() if "material" in p}
+    for name in roles["app"]["materials"]:
+        if name not in params:
+            assert (name, "app") in bound, name
+    assert ("MIGRATION_DATABASE_URL", "migrate") in bound
+    assert ("BACKUP_DATABASE_URL", "backup") in bound
 
 
 def test_bindings_are_pointers_never_values() -> None:
@@ -510,6 +549,10 @@ def test_product_toml_heads_equal_stamped_heads_in_migrate() -> None:
                 consts[node.target.id] = tuple(ast.literal_eval(node.value))
     stamped = tuple(h for h in consts["EXPECTED_HEADS"] if h not in consts["_ABSORBED_HEADS"])
     assert sorted(_spec()["migration"]["expected_heads"]) == sorted(stamped)
+    assert len(stamped) == 31
+    # The heads main added after the old descriptor was cut (S5 item 2).
+    for head in ("0036_typed_claim_grant", "bi_0021_opening_late_items", "pa_0007_separation_policy"):
+        assert head in stamped
 
 
 def test_spec_is_foundation_v3_or_later() -> None:
@@ -556,8 +599,11 @@ def test_the_import_job_has_its_own_role_and_two_dsn_materials() -> None:
     assert job["role"] == "import"
     # The measured importer execute (22m56s, docs/deployment.md) needs >= 1800 s.
     assert job["timeout_seconds"] >= 1800
-    # pre_staged delivers nothing: the flip release must set BOTH to "active".
-    assert {b["state"] for b in unit["bindings"] if "import" in b["roles"]} == {"pre_staged"}
+    # pre_staged delivers nothing: the flip release must set the legacy DSN to
+    # "active" (the shared MIGRATION_DATABASE_URL is already active for migrate).
+    assert {b["name"] for b in unit["bindings"] if "import" in b["roles"] and b["state"] == "pre_staged"} == {
+        "LEGACY_DATABASE_URL"
+    }
     assert job["materials"] == ["MIGRATION_DATABASE_URL", "LEGACY_DATABASE_URL"]
     by_name = {b["name"]: b for b in unit["bindings"]}
     assert by_name["MIGRATION_DATABASE_URL"]["roles"] == ["migrate", "import"]
@@ -579,7 +625,7 @@ def test_the_import_job_has_its_own_role_and_two_dsn_materials() -> None:
 
 
 def test_job_credentials_are_never_legacy_names_or_app_materials() -> None:
-    unit = _unit()
+    unit = _with_legacy_bridge(_unit())
     names = set(unit["legacy_env_file"]["names"])
     assert names.isdisjoint(JOB_ONLY_MATERIALS)
     for name in sorted(JOB_ONLY_MATERIALS):
@@ -943,6 +989,11 @@ def test_per_mode_materials_are_the_hand_reviewed_ones() -> None:
         "cash_gl_setup": [mig],
         "payroll_accounts": [mig],
         "billing_gl_vat_opening_apply": [mig],
+        "billing_gl_vat_late_bases_plan": [mig],
+        "billing_gl_vat_late_bases_apply": [mig],
+        "billing_gl_vat_late_bases_override": [mig],
+        "billing_gl_vat_tie": [mig],  # read-only; one tenant
+        "governance_sod_verification": [mig],  # read-only; one tenant
         "ledger_exceptions_gate": [mig],
         "held_drafts_plan": [mig, leg],
         "tax_seed": [mig, leg],
@@ -1019,3 +1070,112 @@ def test_job_user_constant_dockerfile_and_job_spec_user_are_the_same_value() -> 
     assert chown is not None
     assert {chown.group(1), fixture["security"]["user"], value} == {"10040:10040"}
     assert value != _spec()["roles"][0]["security"]["user"]
+
+
+# ── S5: environment, [database] and client-mode backup capture (designs 145dca24, dfdc9d40) ──
+
+ZERO_DIGEST = "sha256:" + "0" * 64
+DIGEST_PIN = re.compile(r"^[a-z0-9][a-z0-9./_-]*@sha256:[0-9a-f]{64}$")
+
+
+def test_environment_is_staging_and_params_are_required_there() -> None:
+    assert _spec()["environment"] == "staging"
+    required = [p for p in _unit()["params"].values() if "required_in" in p]
+    assert required
+    assert all(set(p["required_in"]) == {"production", "staging"} for p in required)
+    # The application's own mode is not the deployment environment label.
+    assert _spec()["roles"][0]["environment"]["ENVIRONMENT"] == "production"
+
+
+def test_backup_capture_is_client_mode_per_the_f2_contract() -> None:
+    spec = _spec()
+    (dataset,) = spec["backup"]["datasets"]
+    capture = dataset["capture"]
+    assert set(capture) == {"mode", "network", "image", "recipients_material"}
+    assert capture["mode"] == "client"
+    assert dataset["encryption"] == "age"
+    assert dataset["kind"] == "postgres"
+    assert "external_executor" not in dataset
+    assert "offsite" not in dataset or not dataset["offsite"]
+    # The network is a declared, internal topology network.
+    networks = {n["code"]: n for n in spec["compose_topology"]["networks"]}
+    assert networks[capture["network"]]["internal"] is True
+    # Q-D: digest-pinned client image; the zero digest is the only allowed placeholder.
+    assert DIGEST_PIN.fullmatch(capture["image"]), capture["image"]
+    assert ":latest" not in capture["image"]
+    # Credentials never enter a serving role.
+    material_names = {dataset["material"], capture["recipients_material"]}
+    for role in spec["roles"]:
+        assert not material_names & set(role["materials"]), role["code"]
+    assert material_names <= set(spec["runtime_materials"]["names"])
+
+
+def test_recipients_param_is_a_typed_path_bound_to_the_recipients_material() -> None:
+    unit, spec = _unit(), _spec()
+    param = unit["params"]["backup_age_recipients_file"]
+    assert param["type"] == "path"
+    assert param["material"] == spec["backup"]["datasets"][0]["capture"]["recipients_material"]
+    assert not SECRET_NAME_HINT.search(param["material"])
+    pattern = re.compile(param["pattern"])
+    assert pattern.fullmatch("/etc/dotmac/backup/erp-v2.recipients")
+    assert not pattern.fullmatch("/etc/dotmac/backup/../shadow.recipients")
+    assert not pattern.fullmatch("relative.recipients")
+    assert _check(unit) == []
+
+
+def test_database_contract_declares_expectations_only() -> None:
+    database = _spec()["database"]
+    assert database["tablespaces"] == "none"
+    assert isinstance(database["postgres_major"], int) and database["postgres_major"] >= 13
+    roles = {r["name"]: r for r in database["roles"]}
+    # Names from docs/deployment.md plus the Q-B backup login.
+    assert {"erp_owner", "erp_v2_runtime", "platform_api", "erp_v2_backup"} <= roles.keys()
+    assert roles["erp_v2_runtime"]["bypassrls"] is False
+    assert roles["erp_v2_backup"]["bypassrls"] is True  # Q-B widening, approved
+    assert roles["erp_v2_backup"]["kind"] == "read_only"
+    for role in roles.values():
+        assert "superuser" not in role
+        for group in role.get("member_of", []):
+            assert group in roles, (role["name"], group)
+    for invariant in database["isolation"]:
+        assert invariant["role"] in roles
+    assert "public" in database["expected_schemas"]
+    assert database["expected_schemas"] == sorted(database["expected_schemas"])
+
+
+def test_exactly_one_product_catalog_coordinate_covers_every_expected_schema() -> None:
+    database = _spec()["database"]
+    (catalog,) = database["catalogs"]
+    assert catalog["scope"] == "product"
+    assert catalog["schema"] == "dotmac.product-database-catalog/v1"
+    assert sorted(catalog["complete_schemas"]) == sorted(database["expected_schemas"])
+    assert re.fullmatch(r"sha256:[0-9a-f]{64}", catalog["digest"])
+    assert not catalog["path"].startswith("/") and ".." not in catalog["path"].split("/")
+    identity = catalog["product_identity"]
+    assert identity["descriptor_product"] == _spec()["product"]
+    # Different codes need a mapping reference to a versioned decision.
+    if identity["descriptor_product"] != identity["catalog_product"]:
+        assert identity["mapping_ref"]
+
+
+def test_placeholders_are_zero_only_until_p0_and_the_catalog_producer() -> None:
+    # Unbound sentinels are legitimate only as all-zero values the release record
+    # or the P0 read replaces; a half-filled digest is refused.
+    spec = _spec()
+    for digest in (
+        spec["backup"]["datasets"][0]["capture"]["image"].split("@", 1)[1],
+        spec["database"]["catalogs"][0]["digest"],
+    ):
+        assert digest == ZERO_DIGEST or (re.fullmatch(r"sha256:[0-9a-f]{64}", digest) and set(digest[7:]) != {"0"})
+
+
+def test_restore_rehearsal_job_is_gated_and_never_claims_the_bundle_rehearsal() -> None:
+    workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    job = workflow[workflow.index("  restore-rehearsal:") :]
+    assert "vars.ERP_V2_RESTORE_REHEARSAL == 'enabled'" in job
+    assert "head.repo.full_name == github.repository" in job  # never for forks
+    script = (ROOT / "scripts" / "ci_restore_rehearsal.sh").read_text(encoding="utf-8")
+    assert "NOT RUN: recovery-bundle rehearsal" in script
+    assert "set -euo pipefail" in script
+    assert "AGE-SECRET-KEY-" in script  # the recipients file is checked to hold no private key
+    assert not re.search(r"bao://|hvs\.", script)

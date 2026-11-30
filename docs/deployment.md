@@ -499,3 +499,42 @@ item is reduced to confirming four surviving names (any change
 is a post-flip rename). Still owed: payroll `2040`
 confirmation, staff login on `sha-41173a3`, flip go/no-go +
 window.
+
+## Deploy unit S5: seabone staging deliverability (designs 145dca24 and dfdc9d40; PR #85)
+
+Michael's decisions of 2026-11-30: Q-A keep `encryption = "age"` with an offline recipient; Q-B a dedicated
+`erp_v2_backup` login granted on `erp_v2` only; Q-D the client image pinned to the seabone DB server's image digest;
+Q-E active bindings, no legacy env file, a staging environment value. Approved widenings: a BYPASSRLS backup login, one
+`pg_hba` line, and the per-deploy client container.
+
+Descriptor content: `expected_heads` equals `EXPECTED_STAMPED_HEADS` (31); `[database]`; `[backup.datasets.capture]`
+(`mode = "client"`); the typed `backup_age_recipients_file` param; `environment = "staging"`; no `[legacy_env_file]`;
+all bindings active except `LEGACY_DATABASE_URL`. The descriptor stays inert until Control pins a release.
+
+Depends on (not in this repository): F2 (Foundation client-mode capture and age; the table is refused by a Foundation
+without it), AB-5 (retained Compose asset), S2/S3 (generic recovery-bundle package) and Michael's P0 reads.
+
+### Database catalog (S5)
+
+`[[database.catalogs]]` is the single product-scope coordinate. Its digest is an all-zero sentinel and `deploy/database-catalog.json`
+does not exist: no ERP v2 producer exists, and the kernel `ProductDatabaseCatalogSnapshot.from_assembly` refuses an assembly
+with a stateful module that has no `database_catalog` contribution. At the current pins only `approvals` and
+`commercial-agreements` carry one (checked against the kernel 0.1.0a107 environment; a111 not re-checked). Until the module
+releases carry their contributions, the catalog cannot be produced and `recovery-bundle` stays blocked. `mapping_ref` names this
+section: the descriptor product code is `dotmac-erp-v2` and the assembly's catalog product is `dotmac-erp`.
+
+### Host steps (Michael runs; nothing here is code)
+
+- P0 reads first (reader): the PG server and major, its image digest, `/usr/bin/age`, the W6 `db` network attach, `pg_hba` lines
+  that would match the backup role, free disk. The `postgres_major` in `product.toml` (16) and the client image digest
+  (`[backup.datasets.capture].image`, zero placeholder) are filled from them.
+- H1: create the `erp_v2_backup` login (`LOGIN BYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE`), CONNECT on `erp_v2` only, SELECT
+  on its tables, no `pg_read_all_data`; write its DSN to OpenBao at `bao://staging/erp/kv/backup/BACKUP_DATABASE_URL` (Touch ID).
+  The migrate owner DSN goes to `bao://staging/erp/kv/migrate/MIGRATION_DATABASE_URL`. Read-back and rollback as in design 145dca24 section 5.
+- H2: one `scram-sha-256` `pg_hba` line for that role from the ERP v2 db network only, then `pg_reload_conf()`; read back that
+  `pg_hba_file_rules` has no error.
+- H3: the public recipients file, root:root 0644, matching `^/etc/dotmac/backup/[A-Za-z0-9._-]+\.recipients$`; the private key is never on seabone.
+- H4: the client image present on the host by the pinned digest.
+
+The restore rehearsal is `scripts/ci_restore_rehearsal.sh` (job `restore-rehearsal`, gated by the repository variable
+`ERP_V2_RESTORE_REHEARSAL=enabled`, off by default).
