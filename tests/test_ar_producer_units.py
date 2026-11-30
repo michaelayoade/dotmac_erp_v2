@@ -452,7 +452,7 @@ def test_receivables_permissions_are_declared_for_the_finance_roles_only():
     declared = {spec.code: set(spec.default_roles) for spec in access.PERMISSION_SPECS}
     assert declared[routes.READ] == {"finance_preparer", "finance_approver"}  # a poster can review a draft
     assert not {"admin", "staff"} & declared[routes.READ]
-    assert access.PROFILE_VERSION == 7
+    assert access.PROFILE_VERSION == 8
     assert declared[routes.PREPARE] == {"finance_preparer"}
     assert declared[routes.POST] == {"finance_approver"}
     assert not {"admin", "staff"} & (declared[routes.PREPARE] | declared[routes.POST])

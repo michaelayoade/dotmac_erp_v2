@@ -18,8 +18,8 @@ def grants(role):
     return {g.permission_code for g in profile().grants if g.role_code == role}
 
 
-def test_profile_is_erp_web_v7():
-    assert (profile().code, profile().version) == ("erp.web", 7)
+def test_profile_is_erp_web_v8():
+    assert (profile().code, profile().version) == ("erp.web", 8)
 
 
 def test_admin_and_staff_get_nothing_new():

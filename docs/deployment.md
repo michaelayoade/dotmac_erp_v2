@@ -371,6 +371,10 @@ this does not authorize adjusting balances or switching traffic.
   exists), and one permission (`erp.finance.customers.manage` for finance_preparer; admin and staff hold none) with the
   role profile `erp.web` version 7. Routes under `/finance/customers`. Settings entered in the UI:
   `customers.series.account_number`. No environment variable.
+- R8 PR-4a (holdings late-item permission, not wired): role profile `erp.web` version 8. Reprovision the profile: it adds
+  one empty role per tenant, `opening_late_item_recorder` (no holders, none to admin or staff), and one role-permission
+  row, `erp.holdings.opening_late_item.record`. No route, no migration, no environment variable, no setting. The holdings
+  `release` command now requires `--actor-party-id`. 1400 still refuses (`ar_release_requires_r8_vat`) until PR-4b.
 - Statutory payees (PR-4b; `docs/payee-bank-instructions.md`) adds the head `e2_0024_statutory_payees` (after
   `e2_0023_staff_loan_entries`): one CHECK on `payee_bank_instructions` widened to allow kind `statutory`. The e2
   head in this section moves to it. Before the first statutory remittance Finance proposes and approves one

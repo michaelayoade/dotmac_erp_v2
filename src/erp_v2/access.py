@@ -21,7 +21,7 @@ from erp_v2.web.revenue_routes import WRITE_PERMISSION
 from erp_v2.web.routes import ACCESS_PERMISSION
 
 PROFILE_CODE: Final = "erp.web"
-PROFILE_VERSION: Final = 7
+PROFILE_VERSION: Final = 8
 
 # Roles that exist today and keep exactly their current grants.
 LEGACY_ROLES: Final = ("admin", "staff")
@@ -32,6 +32,7 @@ NEW_ROLES: Final = (
     "payroll_approver",
     "payroll_finalizer",
     "bank_reconciler",
+    "opening_late_item_recorder",
 )
 
 # Payee bank instruction permissions (B8, W10 two-person rule). Treasury holds the READ (masked)
@@ -55,6 +56,12 @@ PAYEE_BANK_CODES: Final = (
 CASH_GL_REPOINT_READ: Final = "erp.banking.cash_gl_repoint.read"
 CASH_GL_REPOINT_PROPOSE: Final = "erp.banking.cash_gl_repoint.propose"
 CASH_GL_REPOINT_APPROVE: Final = "erp.banking.cash_gl_repoint.approve"
+
+# R8 PR-4a (F1, ruling b): the ERP-side permission behind billing.opening_late_item.record. Only the empty
+# ``opening_late_item_recorder`` role holds it (no default holder, not admin, not staff); holdings.permissions
+# answers billing's permission question from it and never routes through authorize_party. Recording stays
+# refused (adapter unwired).
+HOLDING_LATE_ITEM_RECORD: Final = "erp.holdings.opening_late_item.record"
 
 # code -> (description, holding role). One declaration; the specs, role grants
 # and tests all derive from this table.
@@ -96,6 +103,10 @@ _NEW_PERMISSIONS: Final[dict[str, tuple[str, str]]] = {
     "erp.treasury.payroll_payouts.record": ("Record payroll payouts and statutory remittances.", "treasury"),
     "erp.payroll.runs.approve": ("Approve calculated payroll runs.", "payroll_approver"),
     "erp.payroll.runs.finalize": ("Finalize approved payroll runs and post them.", "payroll_finalizer"),
+    HOLDING_LATE_ITEM_RECORD: (
+        "Record an opening late item (billing R8) as part of a holding release.",
+        "opening_late_item_recorder",
+    ),
     "erp.banking.statements.import": ("Import bank statements.", "bank_reconciler"),
     "erp.banking.reconciliation.prepare": ("Match and prepare bank reconciliations.", "bank_reconciler"),
 }

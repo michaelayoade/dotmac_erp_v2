@@ -847,7 +847,7 @@ def test_release_runs_at_repeatable_read(engine, tmp_path):
 def test_release_refuses_for_owners_that_are_not_built_and_for_ar(engine, tmp_path):
     env, *_ = flipped(engine, tmp_path)
     for key, code in (
-        ("partygap:1400:NGN:C1", "ar_release_requires_r8"),
+        ("partygap:1400:NGN:C1", "ar_release_requires_r8_vat"),
         ("partygap:2000:NGN:A", "release_owner_unbound:2000"),
         ("partygap:1410:NGN:E1", "release_owner_unbound:1410"),
     ):

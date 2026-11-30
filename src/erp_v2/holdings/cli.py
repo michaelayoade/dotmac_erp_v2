@@ -22,6 +22,7 @@ import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy.orm import Session
 
@@ -230,8 +231,9 @@ def _do_release(args) -> dict[str, Any]:
     _require_apply(args.apply)
     spec, _ = planning.parse_spec(args.spec.read_bytes())
     out = releasing.release(
-        _engine(), spec.tenant_id, args.exception, _command(args), operator=_operator(args.operator_ref)
-    )
+        _engine(), spec.tenant_id, args.exception, _command(args), operator=_operator(args.operator_ref),
+        actor_party_id=args.actor_party_id,
+    )  # fmt: skip
     return out
 
 
@@ -290,6 +292,8 @@ def parser() -> argparse.ArgumentParser:
     common(rel, apply=True)
     rel.add_argument("--exception", required=True)
     rel.add_argument("--owner-command", type=Path, required=True)
+    # R8 F1: the actor is a tenant person party (audit text stays --operator-ref). Required, never defaulted.
+    rel.add_argument("--actor-party-id", type=UUID, required=True)
     wo = sub.add_parser("writeoff").add_subparsers(dest="mode", required=True)
     for mode in ("plan", "apply"):
         sp = wo.add_parser(mode)
