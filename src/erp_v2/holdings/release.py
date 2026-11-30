@@ -120,19 +120,21 @@ class RefusingAdapter:
 
 def default_adapters() -> dict[str, HoldingOwnerAdapter]:
     """2000 (#67 reviewed admission) and 1410 (#63 opening) bind through ``register``; until bound they refuse
-    ``release_owner_unbound``. Claims and payroll refuse ``release_owner_unavailable`` until S9 pins them; 1400 refuses
-    ``ar_release_requires_r8_vat`` until PR-4b wires
-    ``late_adapter.OpeningLateItemAdapter`` together with its VAT evidence (plan §6A). Prepayment refuses ``prepayment_release_unavailable``: billing
-    a15's late-item commands each target one open invoice, so no command can release a prepayment holding (F-F).
+    ``release_owner_unbound``. Claims and payroll refuse ``release_owner_unavailable`` until S9 pins them. 1400 is
+    ``late_adapter.OpeningLateItemAdapter`` (R8 PR-4b): the billing a15 late debit or credit AND its VAT evidence commit in
+    the release transaction (plan 6A). Prepayment refuses ``prepayment_release_unavailable``: billing a15's late-item
+    commands each target one open invoice, so no command can release a prepayment holding (F-F).
 
     Billing refusals are terminal: ``with_retry`` retries SQLSTATE 40001 only, so a ``BillingError`` (for example
     ``opening_import_has_late_items`` from ``reverse_opening_account_import``) propagates and is never retried."""
+    from erp_v2.holdings.late_adapter import OpeningLateItemAdapter  # lazy: it imports this module
+
     return {
         "2000": RefusingAdapter("2000", "release_owner_unbound:2000"),
         "1410": RefusingAdapter("1410", "release_owner_unbound:1410"),
         "2040": RefusingAdapter("2040", "release_owner_unavailable"),
         "2045": RefusingAdapter("2045", "release_owner_unavailable"),
-        "1400": RefusingAdapter("1400", "ar_release_requires_r8_vat"),
+        "1400": OpeningLateItemAdapter(),
         PREPAYMENT: RefusingAdapter(PREPAYMENT, "prepayment_release_unavailable"),
     }
 

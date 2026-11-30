@@ -741,3 +741,14 @@ def test_a_tenant_with_no_vat_history_has_nothing_to_tie(engine):
             "vat_deferral_tie_failed"
         ]  # loaded, GL empty: the base has no GL behind it
         db.rollback()
+
+
+def test_the_default_1400_adapter_releases_a_late_debit_end_to_end(engine):
+    late = Late(engine)
+    late.item("gap-default", late.w.k("cust-1"), "107.50")
+    late.bases(("late_invoice", "late-inv-default", "VAT7.5", "107.50", "7.50", "7.50", None))
+    out = release.release(
+        engine, late.tenant, "gap-default", late.debit("cust-1", "late-inv-default"),
+        operator=OP, on_date=DAY, actor_party_id=late.holder,
+    )  # fmt: skip
+    assert out["exception_state"] == "resolved" and late.count(LateItemVat) == 1

@@ -77,3 +77,21 @@ def test_the_mapper_never_writes_a_late_item_row_or_position() -> None:
     )
     # it only READS the evidence: a select, never an add of one
     assert "LateItemVat" in names
+
+
+def test_the_wiring_is_the_default_reader_adapter_and_nothing_else_changes_the_other_owners() -> None:
+    from erp_v2.holdings import late_adapter, release
+
+    adapters = release.default_adapters()
+    assert isinstance(adapters["1400"], late_adapter.OpeningLateItemAdapter)
+    assert "__init__" not in vars(late_adapter.OpeningLateItemAdapter)  # no constructor: no injected reader
+    source = (SRC / "holdings" / "late_adapter.py").read_text()
+    assert "HoldingReleaseReader(db)" in source and "reader_factory" not in source
+    for code, refusal in (
+        ("2000", "release_owner_unbound:2000"),
+        ("1410", "release_owner_unbound:1410"),
+        ("2040", "release_owner_unavailable"),
+        ("2045", "release_owner_unavailable"),
+        ("prepayment", "prepayment_release_unavailable"),
+    ):
+        assert isinstance(adapters[code], release.RefusingAdapter) and adapters[code]._code == refusal

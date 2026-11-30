@@ -233,13 +233,20 @@ def test_default_owner_adapters_refuse_with_the_specified_codes():
     expectations = {
         "2000": "release_owner_unbound:2000", "1410": "release_owner_unbound:1410",
         "2040": "release_owner_unavailable", "2045": "release_owner_unavailable",
-        "1400": "ar_release_requires_r8_vat", "prepayment": "prepayment_release_unavailable",
+        "prepayment": "prepayment_release_unavailable",
     }  # fmt: skip
-    assert set(adapters) == set(expectations)
+    assert set(adapters) == {*expectations, "1400"}
     for code, refusal in expectations.items():
         with pytest.raises(HoldingRefused) as e:
             adapters[code].preview(None, None, command={})  # type: ignore[arg-type]
         assert e.value.code == refusal
+    # R8 PR-4b: 1400 is the late-item owner; it refuses a command that is not a debit or a credit (never improvises)
+    from erp_v2.holdings.late_adapter import OpeningLateItemAdapter
+
+    assert isinstance(adapters["1400"], OpeningLateItemAdapter)
+    with pytest.raises(HoldingRefused) as e:
+        adapters["1400"].preview(None, None, command={})  # type: ignore[arg-type]
+    assert e.value.code == "invalid_owner_command"
 
 
 def test_serialization_failures_retry_up_to_three_times_then_refuse():
