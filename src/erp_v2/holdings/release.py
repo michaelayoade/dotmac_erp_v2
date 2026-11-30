@@ -21,7 +21,8 @@ control, tax-role nor holding account, and in the allowlist when one is set.
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -58,6 +59,15 @@ from erp_v2.migration_ledger.common import canonical_sha, fmt, sha_text, text
 MAX_ATTEMPTS: Final = 3
 SERIALIZATION_FAILURE: Final = "40001"
 RR = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"
+
+
+@dataclass(frozen=True, slots=True)
+class ReleaseContext:
+    """What an owner that ``wants_context`` needs from the release: the posting day, the clock and the operator."""
+
+    on_date: date
+    now: datetime | None
+    operator: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -225,7 +235,10 @@ def release_once(
         if "actor_ref" in command:
             refuse("invalid_owner_command", "actor_ref is not part of the owner command file")
         command = {**command, "actor_ref": str(actor_party_id)}
-    preview = adapter.preview(db, tenant, command=command)
+    extra: dict[str, Any] = {}
+    if getattr(adapter, "wants_context", False):
+        extra = {"context": ReleaseContext(on_date, now, operator)}
+    preview = adapter.preview(db, tenant, command=command, **extra)
     if item.party is None or preview.party != item.party:
         refuse("release_amount_invalid", "the owner command does not name the item's party")
     delta = preview.delta
@@ -270,7 +283,7 @@ def release_once(
     result = posting.post(
         db, tenant, consequence, approval_ref=f"holding-release:{fingerprint}", actor=operator, now=now
     )
-    receipt = adapter.execute(db, tenant, command=command, preview=preview)
+    receipt = adapter.execute(db, tenant, command=command, preview=preview, **extra)
     sha_text(receipt.sha256, "owner_receipt_required")
     actual = adapter.party_subledger(db, tenant, preview.party) - before
     if actual != delta:
@@ -352,7 +365,35 @@ def release(
                 db.rollback()
                 raise
 
-    return with_retry(attempt)
+    keys = sorted({k for a in adapters.values() if hasattr(a, "lock_keys") for k in a.lock_keys(tenant, command)})
+    with advisory_locks(engine, keys):
+        return with_retry(attempt)
+
+
+@contextmanager
+def advisory_locks(engine: Engine, keys: list[str]) -> Iterator[None]:
+    """Session-level advisory locks on a DEDICATED autocommit connection, taken BEFORE the release's snapshot.
+
+    A lock requested inside a REPEATABLE READ transaction is granted after the snapshot was taken, so the state read
+    next would be stale. Taking it first means the snapshot opens after the last conflicting writer committed, and every
+    other writer (the mapper's ``load_doc`` lock) waits until this release has committed. Same ``hashtextextended`` key
+    as ``vat_plan.lock_document``. Released (and the connection closed) on every exit."""
+    if not keys:
+        yield
+        return
+    conn = engine.connect().execution_options(isolation_level="AUTOCOMMIT")
+    taken: list[str] = []
+    try:
+        for key in keys:
+            conn.execute(sa.text("SELECT pg_advisory_lock(hashtextextended(:k, 0))"), {"k": key})
+            taken.append(key)
+        yield
+    finally:
+        try:
+            for key in reversed(taken):
+                conn.execute(sa.text("SELECT pg_advisory_unlock(hashtextextended(:k, 0))"), {"k": key})
+        finally:
+            conn.close()
 
 
 # --- writeoff -----------------------------------------------------------------------------------------------------

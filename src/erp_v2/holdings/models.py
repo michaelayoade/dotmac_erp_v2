@@ -46,6 +46,9 @@ KIND_SUBKOBO_POST: Final = "migration_subkobo"
 # S8: the ONE claim-family reclass journal of the flip window (Dr 2040/2030/2110, Cr 2045 per claimant); built only by
 # ``erp_v2.claims_opening.reclass``.
 KIND_CLAIM_RECLASS: Final = "claim_family_reclass"
+# R8 PR-4b: the one journal a late credit may post, Dr 1455 / Cr 1440, when it closes its target document (the same
+# close-out a native credit posts); built only by ``erp_v2.holdings.late_vat``.
+KIND_LATE_VAT_CLOSEOUT: Final = "late_item_vat_closeout"
 POSTING_KINDS: Final = (
     KIND_HOLDING_POST,
     KIND_RELEASE_POST,
@@ -54,6 +57,7 @@ POSTING_KINDS: Final = (
     KIND_STRADDLE_POST,
     KIND_SUBKOBO_POST,
     KIND_CLAIM_RECLASS,
+    KIND_LATE_VAT_CLOSEOUT,
 )
 
 # uuid5 namespaces (constants; never random) for the once-only document identities.
@@ -62,6 +66,7 @@ T1_NS: Final = UUID("5b0d1f0e-3f0a-5c7e-9b6a-0b14c0de0002")
 REL_NS: Final = UUID("5b0d1f0e-3f0a-5c7e-9b6a-0b14c0de0003")
 WRITEOFF_NS: Final = UUID("5b0d1f0e-3f0a-5c7e-9b6a-0b14c0de0004")
 STRADDLE_NS: Final = UUID("5b0d1f0e-3f0a-5c7e-9b6a-0b14c0de0005")
+LATE_VAT_NS: Final = UUID("5b0d1f0e-3f0a-5c7e-9b6a-0b14c0de0006")
 STRADDLE_SOURCE: Final = "migration_straddle"  # the register source of the E39 review items
 
 SOURCE_KIND: Final = "migration_holdings"  # the register source for the items
@@ -85,6 +90,10 @@ def straddle_document_id(legacy_journal_id: str, day: str) -> str:
 
 def subkobo_document_id(legacy_journal_id: str, day: str) -> str:
     return str(uuid5(STRADDLE_NS, f"subkobo:{legacy_journal_id}:{day}"))
+
+
+def late_closeout_document_id(item_id: UUID | str) -> str:
+    return str(uuid5(LATE_VAT_NS, f"closeout:{item_id}"))
 
 
 def writeoff_document_id(exception_id: UUID | str) -> str:

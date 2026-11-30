@@ -7,6 +7,7 @@ Non-PG. The restricted-writer grant check is in test_ar_opening_pg.py (hosted CI
 from __future__ import annotations
 
 import ast
+import dataclasses
 import json
 import subprocess
 import sys
@@ -65,21 +66,44 @@ def _source_trees():
 # ---------------------------------------------------------------- V7 dispatch
 
 
-def test_the_v7_literal_is_exactly_the_three_blocked_kinds() -> None:
+def test_the_v7_literal_is_exactly_the_three_dispatched_kinds() -> None:
     hints = typing.get_type_hints(AccountingFactV7)
     assert set(typing.get_args(hints["effect_kind"])) == set(V7_KINDS)
     assert {key for key in rules.DISPATCH if key[0] == 7} == {(7, kind) for kind in V7_KINDS}
 
 
-@pytest.mark.parametrize("kind", V7_KINDS)
-def test_each_v7_kind_is_refused_by_name_and_never_posts(kind: str) -> None:
-    rule = rules.rule_for(7, kind)
+def test_the_reversal_stays_blocked_by_name_and_is_never_decoded() -> None:
+    rule = rules.rule_for(7, "opening_late_item_reversed")
     assert rule.action == rules.BLOCK and rule.needs_fact is False
-    decision = rules.decide(rule, _view(kind), _env())
-    assert (decision.disposition, decision.reason) == (Disp.BLOCKED, "v7_mapping_not_built")
+    decision = rules.decide(rule, _view("opening_late_item_reversed"), _env())
+    assert (decision.disposition, decision.reason) == (Disp.BLOCKED, "v7_reversal_unsupported")
     assert decision.lines == ()
-    # not the unknown-kind fallthrough: the refusal is by name
-    assert rule is not rules.UNKNOWN
+
+
+@pytest.mark.parametrize("kind", ("opening_late_debit_recorded", "opening_late_credit_applied"))
+def test_a_late_debit_or_credit_never_posts_it_skips_only_behind_its_evidence(kind: str) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    rule = rules.rule_for(7, kind)
+    assert rule.action == rules.SKIP_LATE and rule.needs_fact is True
+    sealed = datetime(2026, 1, 1, tzinfo=UTC)
+
+    def view(moment):
+        return dataclasses.replace(_view(kind), committed_at=moment)
+
+    def env(**kw):
+        return dataclasses.replace(_env(), seal_at=kw.pop("seal_at", sealed), **kw)
+
+    after = sealed + timedelta(days=1)
+    ok = rules.decide(rule, view(after), env(late_evidence=True))
+    assert (ok.disposition, ok.reason, ok.lines) == (Disp.SKIP, "late_item_vat_at_release", ())
+    for decision, reason in (
+        (rules.decide(rule, view(after), env()), "late_vat_evidence_missing"),
+        (rules.decide(rule, view(sealed), env(late_evidence=True)), "v7_before_seal"),
+        (rules.decide(rule, view(None), env(late_evidence=True)), "opening_seal_unavailable"),
+        (rules.decide(rule, view(after), env(late_evidence=True, seal_at=None)), "opening_seal_unavailable"),
+    ):
+        assert (decision.disposition, decision.reason) == (Disp.BLOCKED, reason)
 
 
 def test_an_invented_v7_kind_still_blocks_as_unknown() -> None:

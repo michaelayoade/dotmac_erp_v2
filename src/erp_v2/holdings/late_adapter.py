@@ -37,17 +37,17 @@ from dotmac_billing import (
     record_opening_late_credit,
     record_opening_late_debit,
 )
-from dotmac_billing.models import BillingDocument
+from dotmac_billing.models import BillingDocument, OpeningLateItem
 from dotmac_billing.opening_window_queries import get_opening_hold_list
 from dotmac_kernel.cache import TenantScope
 from dotmac_kernel.money import Currency, Money, MoneyError
 from sqlalchemy.orm import Session
 
+from erp_v2.holdings import late_vat
 from erp_v2.holdings.attribution import CENSUS_PARTY_KIND, Party
-from erp_v2.holdings.billing import A13Billing
 from erp_v2.holdings.errors import HoldingRefused, refuse
 from erp_v2.holdings.permissions import HoldingReleaseReader
-from erp_v2.holdings.release import OwnerPreview, OwnerReceipt
+from erp_v2.holdings.release import OwnerPreview, OwnerReceipt, ReleaseContext
 from erp_v2.importer.ar_opening_models import ArOpeningAdmission
 from erp_v2.migration_ledger.common import canonical_sha
 
@@ -166,12 +166,18 @@ def parse_command(tenant: UUID, command: Mapping[str, Any]) -> LateCommand:
 
 
 class OpeningLateItemAdapter:
+    """The 1400 owner of billing a15 late items, with their VAT, in the release transaction (plan 6A.4).
+
+    There is NO constructor parameter: the permission reader is always ``HoldingReleaseReader`` (L5), so no caller can
+    wire a laxer reader."""
+
     control_code = "1400"
     uses_actor = True  # release_once injects ``actor_ref`` (the --actor-party-id) into the command
+    wants_context = True  # and the posting day, clock and operator (the close-out journal)
 
-    def __init__(self, reader_factory=HoldingReleaseReader, billing: A13Billing | None = None) -> None:
-        self._reader_factory = reader_factory
-        self._billing = billing or A13Billing()
+    # -- locks (pure, from the raw command; taken by ``release.release`` before the snapshot) ---------------
+    def lock_keys(self, tenant: UUID, command: Mapping[str, Any]) -> list[str]:
+        return late_vat.lock_keys(tenant, command)
 
     # -- checks -----------------------------------------------------------------------------------------
     def _account_id(self, db: Session, tenant: UUID, cmd: LateCommand) -> UUID:
@@ -203,50 +209,77 @@ class OpeningLateItemAdapter:
             refuse("late_debit_key_in_opening_population")
         return account
 
+    def _admissions(self, db: Session, tenant: UUID, *, account: UUID | None = None, key: str | None = None):
+        query = sa.select(ArOpeningAdmission).where(ArOpeningAdmission.tenant_id == tenant)
+        if account is not None:
+            query = query.where(ArOpeningAdmission.billing_account_id == account)
+        if key is not None:
+            query = query.where(ArOpeningAdmission.source_account_key == key)
+        return list(db.scalars(query))
+
     def _party(self, db: Session, tenant: UUID, account: UUID) -> Party:
-        keys = list(
-            db.scalars(
-                sa.select(ArOpeningAdmission.source_account_key).where(
-                    ArOpeningAdmission.tenant_id == tenant, ArOpeningAdmission.billing_account_id == account
-                )
-            )
-        )
+        keys = [row.source_account_key for row in self._admissions(db, tenant, account=account)]
         if len(keys) != 1:
             refuse("late_party_unresolved", "the account is not exactly one admitted opening customer")
         return Party(CENSUS_PARTY_KIND, keys[0])
 
     # -- HoldingOwnerAdapter ----------------------------------------------------------------------------
-    def preview(self, db: Session, tenant: UUID, *, command: Mapping[str, Any]) -> OwnerPreview:
+    def preview(
+        self, db: Session, tenant: UUID, *, command: Mapping[str, Any], context: ReleaseContext | None = None
+    ) -> OwnerPreview:
         cmd = parse_command(tenant, command)
         account = self._precheck(db, tenant, cmd)
+        if cmd.kind == "debit":
+            late_vat.preview_debit(db, tenant, cmd.typed)
+        else:
+            late_vat.preview_credit(db, tenant, cmd.typed)
         amount = cmd.typed.amount.amount
         delta = amount if cmd.kind == "debit" else -amount  # GL-signed: a debit adds receivable, a credit removes it
         return OwnerPreview(self._party(db, tenant, account), delta, {"kind": cmd.kind, "account": str(account)})
 
-    def execute(self, db: Session, tenant: UUID, *, command: Mapping[str, Any], preview: OwnerPreview) -> OwnerReceipt:
+    def execute(
+        self,
+        db: Session,
+        tenant: UUID,
+        *,
+        command: Mapping[str, Any],
+        preview: OwnerPreview,
+        context: ReleaseContext | None = None,
+    ) -> OwnerReceipt:
+        if context is None:
+            refuse("release_context_required")
         cmd = parse_command(tenant, command)
         self._precheck(db, tenant, cmd)
-        reader = self._reader_factory(db)
+        reader = HoldingReleaseReader(db)
         if cmd.kind == "debit":
+            rows = late_vat.preview_debit(db, tenant, cmd.typed)
             item = record_opening_late_debit(db, scope=cmd.scope, command=cmd.typed, permissions=reader)  # type: ignore[arg-type]
+            written = late_vat.record_debit(db, tenant, cmd.typed, item, rows)
         else:
+            taken, rows = late_vat.credit_shares(db, tenant, cmd.typed)
             item = record_opening_late_credit(db, scope=cmd.scope, command=cmd.typed, permissions=reader)  # type: ignore[arg-type]
-        return OwnerReceipt(
-            canonical_sha({"item_id": str(item.item_id), "kind": cmd.kind, "command_id": cmd.typed.command_id})
+            written = late_vat.record_credit(db, tenant, cmd.typed, item, taken, rows, context)
+        return OwnerReceipt(canonical_sha({"item_id": str(item.item_id), "evidence_sha256": written.evidence_sha256}))
+
+    def _late_ledger(self, db: Session, tenant: UUID, accounts: list[UUID]) -> Decimal:
+        """The late-item component of the party's receivable, GL-signed (the sum of its late items' signed deltas).
+
+        Billing's current-position read needs READ COMMITTED, which this REPEATABLE READ release cannot give, so the
+        post-condition ``actual delta == preview delta`` is checked on what an item changes: the late ledger. The
+        carried and settled parts are proved by ``holding verify`` (R1) after the release."""
+        if not accounts:
+            return Decimal(0)
+        total = db.scalar(
+            sa.select(sa.func.coalesce(sa.func.sum(OpeningLateItem.receivable_delta), 0)).where(
+                OpeningLateItem.tenant_id == tenant, OpeningLateItem.billing_account_id.in_(accounts)
+            )
         )
+        return Decimal(total)
 
     def party_subledger(self, db: Session, tenant: UUID, party: Party) -> Decimal:
-        out = Decimal(0)
-        for (customer, _), position in self._billing.for_tenant(tenant).account_positions(db).items():
-            if customer == party.key:
-                out += Decimal(position.receivable()).scaleb(-2)
-        return out
+        accounts = [row.billing_account_id for row in self._admissions(db, tenant, key=party.key)]
+        return self._late_ledger(db, tenant, accounts)
 
     def subledger_total(self, db: Session, tenant: UUID) -> Decimal:
-        return sum(
-            (
-                Decimal(p.receivable()).scaleb(-2)
-                for p in self._billing.for_tenant(tenant).account_positions(db).values()
-            ),
-            Decimal(0),
-        )
+        accounts = [row.billing_account_id for row in self._admissions(db, tenant)]
+        return self._late_ledger(db, tenant, accounts)

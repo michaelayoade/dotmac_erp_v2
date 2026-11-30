@@ -36,6 +36,7 @@ from dotmac_billing import (
     get_accounting_fact_v3,
     get_accounting_fact_v4,
     get_accounting_fact_v5,
+    get_accounting_fact_v7,
     get_opening_window_seal,
     list_accounting_facts,
     summarize_accounting_fact_window,
@@ -50,6 +51,7 @@ from sqlalchemy.orm import Session
 from erp_v2.billing_gl import rules, settings, vat_plan
 from erp_v2.billing_gl.models import (
     BLOCKED,
+    EVIDENCE_KIND_OF_EFFECT,
     NO_GL,
     PENDING,
     POSTED,
@@ -59,6 +61,7 @@ from erp_v2.billing_gl.models import (
     WAITING,
     FactPosting,
     FactWindow,
+    LateItemVat,
 )
 from erp_v2.billing_gl.rules import AllocRow, Disp, Effect, FactView
 from erp_v2.journals.policy import FunctionalCurrencyError, functional_currency
@@ -327,6 +330,18 @@ class Mapper:
         if version == 5:
             v5 = get_accounting_fact_v5(self.db, scope=self.scope, posting_group_id=entry.posting_group_id)
             return FactView(currency=None, committed_at=v5.committed_at, source_ref=v5.source_ref, **base)
+        if version == 7:
+            v7 = get_accounting_fact_v7(self.db, scope=self.scope, fact_id=cursor.fact_id)
+            moneys7 = [e.amount_delta for e in v7.effects]
+            return FactView(
+                minor_units=moneys7[0].currency.minor_units if moneys7 else 2,
+                currency=moneys7[0].currency.code if moneys7 else None,
+                committed_at=v7.committed_at,
+                effects=tuple(Effect(e.lane, e.amount_delta.amount) for e in v7.effects),
+                reverses_fact_id=v7.reverses_fact_id,
+                source_ref=v7.source_ref,
+                **base,
+            )
         raise RuntimeError("fact_contract_unreadable")
 
     def _alloc_rows(self, entry: AccountingFactIndexEntryV1) -> tuple[AllocRow, ...]:
@@ -427,6 +442,22 @@ class Mapper:
             )
         return vat_plan.allocation_plan(self.db, self.scope, view)
 
+    def _late_evidence(self, view: FactView, rule: rules.Rule) -> bool:
+        """R8 PR-4b: does the evidence row of THIS V7 fact (and its kind) exist? Only the holdings release writes it."""
+        if rule.action != rules.SKIP_LATE:
+            return False
+        kind = EVIDENCE_KIND_OF_EFFECT.get(view.kind)
+        return kind is not None and (
+            self.db.scalar(
+                select(LateItemVat.id).where(
+                    LateItemVat.tenant_id == self.tenant_id,
+                    LateItemVat.fact_id == view.fact_id,
+                    LateItemVat.kind == kind,
+                )
+            )
+            is not None
+        )
+
     def _env(self, view: FactView, rule: rules.Rule, entry=None, pred=None) -> rules.Env:
         sources: tuple[str, ...] = ()
         reversed_kind = None
@@ -459,6 +490,7 @@ class Mapper:
             settlement_sources=sources,
             reversed_kind=reversed_kind,
             plan=self._plan(rule, view, entry, reversed_kind, pred),
+            late_evidence=self._late_evidence(view, rule),
         )
 
     def process(self, entry: AccountingFactIndexEntryV1) -> str:

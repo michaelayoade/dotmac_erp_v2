@@ -427,7 +427,9 @@ class _KeysDb:
         self.keys = keys
 
     def scalars(self, statement):
-        return iter(self.keys)
+        from types import SimpleNamespace
+
+        return iter(SimpleNamespace(source_account_key=k, billing_account_id=uuid4()) for k in self.keys)
 
 
 def test_party_resolution_needs_exactly_one_admission() -> None:
