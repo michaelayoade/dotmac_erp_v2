@@ -87,11 +87,30 @@ freeze and no repair/backfill rule remain in force.
 - **a14 withholding release** (`bi_0020`, `release_withholding_component`, permission `billing.withholding.release`,
   default role `admin`): ERP never calls it (R9 owns Tax correction). Existing components read `released = 0`, so the
   cash requirement ERP sees does not change. No posting group or fact, so no GL mapping.
-- **a15 opening late items** (`bi_0021`, fact V7, permission `billing.opening_late_item.record`, default role `admin`):
-  the three V7 kinds `opening_late_debit_recorded`, `opening_late_credit_applied` and `opening_late_item_reversed` are
-  BLOCKED by name (`v7_mapping_not_built`) in the GL dispatch, and the 1400 holding adapter still refuses
-  (`ar_release_requires_r8_vat`), so nothing records or posts a late item. Activation (reader, empty `opening_late_item_recorder` role,
-  `e2_0036`, VAT C1-C5) is a later PR. A late item also needs a window with `dual_control = 'off'`.
+- **a15 opening late items** (`bi_0021`, fact V7, permission `billing.opening_late_item.record`, default role `admin`;
+  ERP answers it from its own empty role `opening_late_item_recorder`, never `authorize_party`): ON since R8 PR-4b. A late
+  debit or credit is recorded ONLY by the holdings `release` for 1400 (`holdings/late_adapter.py`), in the release's
+  REPEATABLE READ transaction, together with its VAT (`holdings/late_vat.py`) and an evidence row. A window with
+  `dual_control = 'on'` refuses (F-E). Reversal is unsupported in ERP (a mistaken item goes to the manual exceptions review).
+  - **GL dispatch.** `opening_late_debit_recorded` and `opening_late_credit_applied` are `SKIP_LATE`: the mapper posts
+    NOTHING (C3: the holding release already moved control against the holding) and SKIPs only when the fact is post-seal
+    and its evidence row exists (else `BLOCKED late_vat_evidence_missing` / `v7_before_seal`); e2_0037 makes the same
+    rule a database guard, so the runtime role cannot SKIP without the evidence. `opening_late_item_reversed` stays
+    `BLOCKED v7_reversal_unsupported` and is never decoded.
+  - **VAT (C2, C4).** The loader `vat-late-bases` (from `vat-extract --late-out`, sealed LATE.json, F7, once) loads each
+    non-carried invoice remainder and each legacy credit note's 1455 share into three migration-role-only append-only
+    tables (e2_0036, `app_user` reads). A debit creates its positions (origin `late`, D_k from the basis, `open_initial` =
+    the debit amount) with version-0 `defer` movements and no journal. A credit absorbs `HALF_EVEN(share x amount /
+    note total)` of the note's 1455 per treatment (the credit that reaches the note's total takes the remainder; the
+    cumulative never exceeds the note) as version-0 `credit_reduce` movements with NO journal, reduces the target's open
+    amount, and when it closes the document posts one journal `late_item_vat_closeout` (Dr 1455 / Cr 1440) like a native
+    credit. Debit tax is checked by TOTALS (command grand total = basis total, tax total = sum of basis tax): the extract's
+    treatment codes and a snapshot's `treatment_code` are not provably one vocabulary.
+  - **C5.** `vat-tie` (also the `as_is_v1` check `vat_deferral_tie`): GL 1455 = sum R_k + late bases not yet admitted
+    - credit-note debits not yet absorbed + named residue - AP input deferral.
+  - **Concurrency.** Document VAT state is serialised by an advisory lock (`vat_plan.vat_lock_key`): the mapper takes it in
+    `load_doc`/`persist`; the release takes it on a dedicated connection BEFORE its snapshot (a lock taken inside a
+    REPEATABLE READ transaction would be granted after the snapshot).
 - `reverse_opening_account_import` (and `_v2`) refuse `opening_import_has_late_items` once an account has any late
   item. The refusal is terminal: ERP never retries it (and calls neither function today).
 - The prepayment holding refuses `prepayment_release_unavailable`: a late credit targets one open invoice.

@@ -375,6 +375,16 @@ this does not authorize adjusting balances or switching traffic.
   one empty role per tenant, `opening_late_item_recorder` (no holders, none to admin or staff), and one role-permission
   row, `erp.holdings.opening_late_item.record`. No route, no migration, no environment variable, no setting. The holdings
   `release` command now requires `--actor-party-id`. 1400 still refuses (`ar_release_requires_r8_vat`) until PR-4b.
+- R8 PR-4b (opening late items on, with VAT; W6b, needs Michael's own go at merge) adds the heads `e2_0036_billing_r8_vat`
+  and `e2_0037_billing_v7_dispositions` (the e2 head moves from `e2_0035_customer_finance`; `e2_0034` stays reserved).
+  e2_0036: three tables `erp_billing_vat_late_basis_loads`, `erp_billing_vat_late_bases`, `erp_billing_late_item_vat`
+  (FORCE RLS; `REVOKE ALL FROM PUBLIC, app_user, platform_api`; `GRANT SELECT TO app_user`; insert only by a BYPASSRLS
+  session role, UPDATE and DELETE refused) and the origin CHECK of `erp_billing_vat_positions` also allows `late`. e2_0037:
+  the postings guard allows a V7 debit or credit SKIP only behind its evidence row (one SKIP fragment; the downgrade
+  refuses while a V7 SKIP row exists). The runtime role gains NO write anywhere. Operator steps, in order, at F7 and only
+  when an R8 late item is planned: `vat-extract ... --late-out LATE.json`, then `vat-late-bases plan|apply` (migration
+  role, `ERP_BILLING_GL_VAT_LATE_APPLY=1`), then per item `holding release --actor-party-id <opening_late_item_recorder
+  holder>`; `vat-tie` proves the deferral tie. Grant the role to a named person only when the first 1400 release is planned.
 - Statutory payees (PR-4b; `docs/payee-bank-instructions.md`) adds the head `e2_0024_statutory_payees` (after
   `e2_0023_staff_loan_entries`): one CHECK on `payee_bank_instructions` widened to allow kind `statutory`. The e2
   head in this section moves to it. Before the first statutory remittance Finance proposes and approves one
