@@ -98,6 +98,10 @@ def main(argv: list[str] | None = None) -> int:
         from erp_v2.billing_gl import vat_opening
 
         return vat_opening.main(args_in[1:])
+    if args_in[:1] == ["vat-late-bases"]:
+        from erp_v2.billing_gl import late_bases
+
+        return late_bases.main(args_in[1:])
     if args_in[:1] == ["vat-extract"]:
         from erp_v2.billing_gl import vat_extract
 
