@@ -115,6 +115,9 @@ POLICIES: Final = MappingProxyType(
         # carried claim-family account 2040/2030/2110, Cr 2045 per claimant), once-only uuid5 identity. A system door
         # onto control accounts 2040 and 2045 (approved plan section 0.2). ONLY erp_v2.claims_opening.reclass builds it.
         ("erp.migration", "claim_family_reclass"): RefPolicy(),
+        # R8 PR-4b: a recorded late credit that closes its target document closes out the leftover output-VAT deferral
+        # (Dr 1455 / Cr 1440), exactly as a native credit note does. Built only by erp_v2.holdings.late_vat.
+        ("erp.migration", "late_item_vat_closeout"): RefPolicy(),
     }
 )
 

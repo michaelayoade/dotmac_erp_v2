@@ -49,19 +49,19 @@ class MigrationConfigurationError(RuntimeError):
 # their stamps into the e2 lineage (verified live at Gate 4 genesis
 # on the dedicated test server, 2026-11-08: 31 stamped, 333 tables).
 EXPECTED_HEADS: tuple[str, ...] = (
-    "0030_credential_tenant_key",  # kernel 0.1.0a107
+    "0036_typed_claim_grant",  # kernel 0.1.0a111
     "ac_0004_account_maintenance",  # accounting 0.1.0a3
     "ao_0001_ai_operations",  # ai-operations 0.1.0a1
     "ap_0003_withdrawals",  # approvals 0.1.0a9
     "as_0001_assets",  # assets 0.1.0a1
     "ay_0001_analytics",  # analytics 0.1.0a1
-    "bi_0019_opening_dual_control",  # billing 0.1.0a13
+    "bi_0021_opening_late_items",  # billing 0.1.0a15
     "bk_0001_banking",  # banking 0.1.0a1
     "cg_0002_approval_withdrawals",  # commercial-agreements 0.1.0a4
     "cl_0001_collections",  # collections 0.1.0a1
     "cu_0001_customer_accounts",  # customers 0.1.0a2
     "do_0001_documents",  # documents 0.1.0a1
-    "e2_0035_customer_finance",  # assembly e2 head, customer screen (e2_0034 reserved for WHT)
+    "e2_0037_billing_v7_dispositions",  # assembly e2 head, R8 late-item VAT (e2_0034 reserved for WHT)
     "dt_0001_durable_timers",  # durable-timers 0.1.0a1
     "ex_0002_claim_liabilities",  # expenses 0.1.0a2
     "fi_0002_selectable_planes",  # files 0.1.0a7
@@ -71,7 +71,7 @@ EXPECTED_HEADS: tuple[str, ...] = (
     "im_0001_import_runs",  # imports 0.2.0a1
     "iv_0001_inventory",  # inventory 0.2.0a1
     "nu_0001_numbering",  # numbering 0.1.0a3
-    "pa_0006_tax_release_hist_credit",  # payables 0.1.0a6
+    "pa_0007_separation_policy",  # payables 0.1.0a7
     "pc_0001_procurement",  # procurement 0.1.0a1
     "pe_0001_people_directory",  # people 0.1.0a2
     "pj_0001_projects",  # projects 0.1.0a1
@@ -85,7 +85,6 @@ EXPECTED_HEADS: tuple[str, ...] = (
 )
 
 _ABSORBED_HEADS: tuple[str, ...] = (
-    "0030_credential_tenant_key",
     "pe_0001_people_directory",
     "bk_0001_banking",  # e2_0013 depends on banking tables
 )

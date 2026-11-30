@@ -36,6 +36,7 @@ class Disp(StrEnum):
 POST: Final = "post"
 SKIP_OPENING: Final = "skip_opening"
 SKIP_UNWIND: Final = "skip_unwind"
+SKIP_LATE: Final = "skip_late"  # R8 PR-4b: a V7 late debit/credit whose VAT evidence the holdings release already wrote
 REFUSE: Final = "refuse"
 BLOCK: Final = "block"
 
@@ -100,6 +101,14 @@ DISPATCH: Final = MappingProxyType(
         (6, "opening_variance_voided"): Rule(REFUSE, "v6_ledger_lane_unmapped", needs_fact=False),
         (6, "opening_variance_recognised"): Rule(REFUSE, "v6_ledger_lane_unmapped", needs_fact=False),
         (6, "opening_variance_position_corrected"): Rule(REFUSE, "v6_ledger_lane_unmapped", needs_fact=False),
+        # V7 opening late items (billing a15, R8, PR-4b). A debit or credit is recorded ONLY by the holdings release
+        # (its VAT positions, movements and evidence row commit in that same transaction, and the holdings release
+        # already journalled control against the holding, C3), so the mapper posts NOTHING for it: it verifies the
+        # evidence row and SKIPs. Reversal is unsupported in ERP (a mistaken item goes to the manual exceptions
+        # review): it stays BLOCKED by name and never decoded.
+        (7, "opening_late_debit_recorded"): Rule(SKIP_LATE),
+        (7, "opening_late_credit_applied"): Rule(SKIP_LATE),
+        (7, "opening_late_item_reversed"): Rule(BLOCK, "v7_reversal_unsupported", needs_fact=False),
     }
 )
 
@@ -184,6 +193,8 @@ class Env:
     cash_block: str | None = None
     # Rev 2: the mapper's VAT / document plan for this fact (None for kinds without one).
     plan: Plan | None = None
+    # R8 PR-4b: the late-item VAT evidence row for THIS fact and kind exists (the mapper reads it; decide stays pure).
+    late_evidence: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -246,6 +257,14 @@ def decide(rule: Rule, view: FactView, env: Env) -> Decision:
         if view.committed_at <= env.seal_at:
             return Decision(Disp.SKIP, "opening_gl_carried")
         return _block("opening_fact_after_seal" if rule.action == SKIP_OPENING else "opening_unwind_post_seal")
+    if rule.action == SKIP_LATE:
+        if env.seal_at is None or view.committed_at is None:
+            return _block("opening_seal_unavailable")
+        if view.committed_at <= env.seal_at:
+            return _block("v7_before_seal")  # a V7 fact is a POST-seal item by definition; never SKIPped as opening
+        if not env.late_evidence:
+            return _block("late_vat_evidence_missing")
+        return Decision(Disp.SKIP, "late_item_vat_at_release")
     if rule.action != POST:
         return _block("unknown_fact_kind")
     builder = BUILDERS.get((view.version, view.kind), build_lane_lines)

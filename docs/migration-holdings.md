@@ -51,12 +51,13 @@ Inputs are sealed receipts: the #72 census `gl_attribution` (1400 and prepayment
 
 ## Post-flip tools
 
-* `release --exception <key> --owner-command <file>`: ONE REPEATABLE READ transaction (serialization retry x3). Locks the
+* `release --exception <key> --owner-command <file> --actor-party-id <person party uuid>`: (`--actor-party-id` is required; it names the tenant person recorded as the actor of an owner command that needs one, and is audit-bound into the command hash. `--operator-ref` stays audit text.) ONE REPEATABLE READ transaction (serialization retry x3). Locks the
   item, previews the owner command, posts `holding_release` FIRST, executes the owner command, re-reads the party (actual
   delta == preview), inserts the `release` row with the owner receipt sha, asserts GL == subledger, resolves `admitted` at 0.
   The owner delta (GL-signed) must have the sign of the item's difference and not exceed it.
   Owners: 2000 and 1410 bind through `release.default_adapters` (until bound: `release_owner_unbound:<code>`); 2040/2045
-  `release_owner_unavailable`; 1400/prepayment `ar_release_requires_r8`.
+  `release_owner_unavailable`; 1400 is the R8 late-item owner (`holdings/late_adapter.py`: the `--owner-command` file is a JSON `kind` `debit` or `credit` plus the billing a15 command fields; the actor is `--actor-party-id`; `late_vat_basis_missing` / `late_vat_basis_e38:<reason>` / `late_debit_tax_disagrees` / `late_dual_control_on` refuse before anything is recorded); prepayment `prepayment_release_unavailable` (no billing command
+  releases a prepayment holding).
 * `writeoff plan|apply`: full outstanding only; offset account allowlist; Dr/Cr offset vs holding; `resolve(written_off)`.
   Dual control per the policy.
 

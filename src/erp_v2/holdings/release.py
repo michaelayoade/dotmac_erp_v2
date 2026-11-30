@@ -21,7 +21,8 @@ control, tax-role nor holding account, and in the allowlist when one is set.
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -58,6 +59,15 @@ from erp_v2.migration_ledger.common import canonical_sha, fmt, sha_text, text
 MAX_ATTEMPTS: Final = 3
 SERIALIZATION_FAILURE: Final = "40001"
 RR = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"
+
+
+@dataclass(frozen=True, slots=True)
+class ReleaseContext:
+    """What an owner that ``wants_context`` needs from the release: the posting day, the clock and the operator."""
+
+    on_date: date
+    now: datetime | None
+    operator: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,15 +120,22 @@ class RefusingAdapter:
 
 def default_adapters() -> dict[str, HoldingOwnerAdapter]:
     """2000 (#67 reviewed admission) and 1410 (#63 opening) bind through ``register``; until bound they refuse
-    ``release_owner_unbound``. Claims and payroll refuse ``release_owner_unavailable`` until S9 pins them; 1400 and
-    prepayment refuse ``ar_release_requires_r8``."""
+    ``release_owner_unbound``. Claims and payroll refuse ``release_owner_unavailable`` until S9 pins them. 1400 is
+    ``late_adapter.OpeningLateItemAdapter`` (R8 PR-4b): the billing a15 late debit or credit AND its VAT evidence commit in
+    the release transaction (plan 6A). Prepayment refuses ``prepayment_release_unavailable``: billing a15's late-item
+    commands each target one open invoice, so no command can release a prepayment holding (F-F).
+
+    Billing refusals are terminal: ``with_retry`` retries SQLSTATE 40001 only, so a ``BillingError`` (for example
+    ``opening_import_has_late_items`` from ``reverse_opening_account_import``) propagates and is never retried."""
+    from erp_v2.holdings.late_adapter import OpeningLateItemAdapter  # lazy: it imports this module
+
     return {
         "2000": RefusingAdapter("2000", "release_owner_unbound:2000"),
         "1410": RefusingAdapter("1410", "release_owner_unbound:1410"),
         "2040": RefusingAdapter("2040", "release_owner_unavailable"),
         "2045": RefusingAdapter("2045", "release_owner_unavailable"),
-        "1400": RefusingAdapter("1400", "ar_release_requires_r8"),
-        PREPAYMENT: RefusingAdapter(PREPAYMENT, "ar_release_requires_r8"),
+        "1400": OpeningLateItemAdapter(),
+        PREPAYMENT: RefusingAdapter(PREPAYMENT, "prepayment_release_unavailable"),
     }
 
 
@@ -201,6 +218,7 @@ def release_once(
     operator: str,
     on_date: date,
     now: datetime | None = None,
+    actor_party_id: UUID | None = None,
 ) -> dict[str, Any]:
     """One attempt, inside a transaction the caller opened at REPEATABLE READ and will commit or roll back."""
     operator = text(operator, "operator_ref_required")
@@ -212,7 +230,17 @@ def release_once(
     item = lock_item(db, tenant, key)
     code = item.reclass.control_code
     adapter = adapters.get(code) or refuse("release_owner_unavailable")
-    preview = adapter.preview(db, tenant, command=command)
+    if getattr(adapter, "uses_actor", False):
+        # The actor is ERP-supplied (the CLI's --actor-party-id), never read from the owner command file.
+        if actor_party_id is None:
+            refuse("actor_party_required", "this owner records on behalf of a named party")
+        if "actor_ref" in command:
+            refuse("invalid_owner_command", "actor_ref is not part of the owner command file")
+        command = {**command, "actor_ref": str(actor_party_id)}
+    extra: dict[str, Any] = {}
+    if getattr(adapter, "wants_context", False):
+        extra = {"context": ReleaseContext(on_date, now, operator)}
+    preview = adapter.preview(db, tenant, command=command, **extra)
     if item.party is None or preview.party != item.party:
         refuse("release_amount_invalid", "the owner command does not name the item's party")
     delta = preview.delta
@@ -257,7 +285,7 @@ def release_once(
     result = posting.post(
         db, tenant, consequence, approval_ref=f"holding-release:{fingerprint}", actor=operator, now=now
     )
-    receipt = adapter.execute(db, tenant, command=command, preview=preview)
+    receipt = adapter.execute(db, tenant, command=command, preview=preview, **extra)
     sha_text(receipt.sha256, "owner_receipt_required")
     actual = adapter.party_subledger(db, tenant, preview.party) - before
     if actual != delta:
@@ -305,6 +333,15 @@ def _functional(db: Session, tenant: UUID) -> str:
     return functional_currency(db, tenant)
 
 
+LOCK_TIMEOUT: Final = "30s"
+LOCK_NOT_AVAILABLE: Final = "55P03"
+
+
+def _is_lock_timeout(exc: BaseException) -> bool:
+    orig = getattr(exc, "orig", None)
+    return getattr(orig, "sqlstate", None) == LOCK_NOT_AVAILABLE or getattr(orig, "pgcode", None) == LOCK_NOT_AVAILABLE
+
+
 def release(
     engine: Engine,
     tenant: UUID,
@@ -314,6 +351,8 @@ def release(
     adapters: Mapping[str, HoldingOwnerAdapter] | None = None,
     operator: str,
     on_date: date | None = None,
+    actor_party_id: UUID | None = None,
+    lock_timeout: str = LOCK_TIMEOUT,
 ) -> dict[str, Any]:
     adapters = adapters or default_adapters()
     day = on_date or datetime.now(UTC).date()
@@ -321,15 +360,71 @@ def release(
     def attempt() -> dict[str, Any]:
         with Session(engine) as db:
             db.execute(sa.text(RR))
+            # Bounded waits (H1): this transaction can wait for a row lock (an account the mapper holds across a page)
+            # while the mapper waits for the advisory lock our idle dedicated connection holds. PostgreSQL cannot see that
+            # cycle, so every wait is bounded; a timeout is TERMINAL (never retried), so the locks are released.
+            db.execute(sa.text("SELECT set_config('lock_timeout', :t, true)"), {"t": lock_timeout})
             try:
-                out = release_once(db, tenant, key, command, adapters=adapters, operator=operator, on_date=day)
+                out = release_once(
+                    db,
+                    tenant,
+                    key,
+                    command,
+                    adapters=adapters,
+                    operator=operator,
+                    on_date=day,
+                    actor_party_id=actor_party_id,
+                )
                 db.commit()
                 return out
+            except DBAPIError as exc:
+                db.rollback()
+                if _is_lock_timeout(exc):
+                    refuse("release_lock_timeout", "a lock was not granted within the bound; nothing was recorded")
+                raise
             except BaseException:
                 db.rollback()
                 raise
 
-    return with_retry(attempt)
+    keys = sorted({k for a in adapters.values() if hasattr(a, "lock_keys") for k in a.lock_keys(tenant, command)})
+    with advisory_locks(engine, keys, lock_timeout=lock_timeout):
+        return with_retry(attempt)
+
+
+@contextmanager
+def advisory_locks(engine: Engine, keys: list[str], *, lock_timeout: str = LOCK_TIMEOUT) -> Iterator[None]:
+    """Session-level advisory locks on a DEDICATED autocommit connection, taken BEFORE the release's snapshot.
+
+    A lock requested inside a REPEATABLE READ transaction is granted after the snapshot was taken, so the state read
+    next would be stale. Taking it first means the snapshot opens after the last conflicting writer committed, and every
+    other writer (the mapper's ``load_doc`` lock) waits until this release has committed. Same ``hashtextextended`` key
+    as ``vat_plan.lock_document``. Acquisition is bounded by ``lock_timeout`` (``release_lock_timeout``). If an unlock
+    fails the connection is INVALIDATED (never returned to the pool still holding locks) and the error propagates."""
+    if not keys:
+        yield
+        return
+    conn = engine.connect().execution_options(isolation_level="AUTOCOMMIT")
+    taken: list[str] = []
+    try:
+        conn.execute(sa.text("SELECT set_config('lock_timeout', :t, false)"), {"t": lock_timeout})
+        for key in keys:
+            try:
+                conn.execute(sa.text("SELECT pg_advisory_lock(hashtextextended(:k, 0))"), {"k": key})
+            except DBAPIError as exc:
+                if _is_lock_timeout(exc):
+                    refuse("release_lock_timeout", "an advisory lock was not granted within the bound")
+                raise
+            taken.append(key)
+        yield
+    finally:
+        try:
+            for key in reversed(taken):
+                conn.execute(sa.text("SELECT pg_advisory_unlock(hashtextextended(:k, 0))"), {"k": key})
+        except BaseException:
+            conn.invalidate()  # the server session (and with it the locks) is closed, not pooled
+            raise
+        finally:
+            conn.close()
 
 
 # --- writeoff -----------------------------------------------------------------------------------------------------

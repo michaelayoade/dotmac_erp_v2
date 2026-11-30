@@ -29,7 +29,7 @@ def test_census_receipt(tmp_path) -> None:
     assert main(["census", "--receipt", str(receipt)]) == 0
     data = json.loads(receipt.read_text())
     assert data["legacy_tables_named"] == 426
-    assert "e2_0035_customer_finance" in data["destination_heads"]
+    assert "e2_0037_billing_v7_dispositions" in data["destination_heads"]
     assert data["pairings_total"] > 100
 
 
@@ -179,8 +179,10 @@ def test_reflected_plan_survives_forbidden_runtime_env_names(tmp_path) -> None:
         text=True,
         timeout=180,
     )
-    assert proc.returncode == 0, proc.stderr[-2000:]
+    # exit 3: the sqlite stand-in destination has no tables, so the F23 guard honestly reports "not checked"
+    assert proc.returncode == 3, proc.stderr[-2000:]
     payload = _json.loads(receipt.read_text())
+    assert payload["destination_guard"]["refusal"] == "import_guard_incomplete"
     assert payload["mode"] == "reflected"
     assert payload["source_resolution"]["missing"], "empty sqlite must report missing sources"
 

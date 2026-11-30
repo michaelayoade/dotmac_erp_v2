@@ -688,6 +688,12 @@ def _claims_reclass_matches_admissions(db: Session, tenant: UUID) -> list[str]:
     return []
 
 
+def _vat_deferral_tie(db: Session, tenant: UUID) -> list[str]:
+    from erp_v2.billing_gl import vat_tie
+
+    return vat_tie.check(db, tenant)
+
+
 # The section-4 checks of profile ``as_is_v1`` (AS-IS-MIGRATION-REPLAN, sections 4.1-4.5): name -> ``check(db, tenant)``
 # returning its refusal reasons, or None while the owner that wires it is not on main. EVERY None refuses the gate
 # (``profile_checks_unbuilt``), so the gate can never pass with an unbuilt check. An owner PR replaces its None with the
@@ -707,6 +713,7 @@ AS_IS_V1_CHECKS: Final[dict[str, Callable[[Session, UUID], list[str]] | None]] =
     "e15_subkobo_posted": None,  # E15: one migration_subkobo journal per key = legacy lines (6 dp) + ONE residue line
     "post_flip_tools_unused": _post_flip_tools_unused,  # rule 0.2 (built)
     "claims_reclass_matches_admissions": _claims_reclass_matches_admissions,  # S8 (built)
+    "vat_deferral_tie": _vat_deferral_tie,  # R8 C5 (built): GL 1455 == positions + late bases (billing_gl.vat_tie)
 }
 
 

@@ -30,6 +30,10 @@ DOCUMENT_KINDS = frozenset({"invoice_issued", "credit_note_issued"})
 _INVOICE_REF = re.compile(r"^document:([0-9a-f-]{36}):issue$")
 _CREDIT_REF = re.compile(r"^credit_note:([0-9a-f-]{36})$")
 ZERO = Decimal(0)
+#: Documents whose VAT position is not ours to derive from an issue fact: carried by the opening (a12/a13) or a
+#: post-seal opening late item (a15). Without a loaded position they BLOCK ``vat_position_missing``, never
+#: ``waiting_document`` (R8 C4 part 1).
+CARRIED_AUTHORING_MODES = frozenset({"imported_open_item", "opening_late_item"})
 
 
 @dataclass(slots=True)
@@ -56,7 +60,25 @@ def document_id_of(kind: str, source_ref: str) -> UUID | None:
 # ---------------------------------------------------------------- state load
 
 
-def load_doc(db: Session, tenant_id: UUID, document_id: UUID) -> vat.DocVat | None:
+def vat_lock_key(tenant_id: UUID, document_id: UUID | str) -> str:
+    """The advisory-lock text of one document's VAT state (shared by the mapper and the holdings release)."""
+    return f"erp.vat:{tenant_id}:{document_id}"
+
+
+def lock_document(db: Session, tenant_id: UUID, document_id: UUID) -> None:
+    """Serialise writers of one document's VAT state (``app_user`` has no UPDATE, so a row lock cannot). A transaction
+    lock: held to the end of the caller's transaction, after which the next reader sees the committed movements."""
+    db.execute(
+        sa.text("SELECT pg_advisory_xact_lock(hashtextextended(:k, 0))"), {"k": vat_lock_key(tenant_id, document_id)}
+    )
+
+
+def load_doc(db: Session, tenant_id: UUID, document_id: UUID, *, lock: bool = True) -> vat.DocVat | None:
+    """The document's VAT state replayed from its movements. ``lock`` takes the document's advisory lock FIRST (the
+    mapper plans against what it will write); the holdings release passes ``lock=False`` because it already holds the
+    same lock on a dedicated connection before its snapshot (taking it again here would wait on itself)."""
+    if lock:
+        lock_document(db, tenant_id, document_id)
     positions = list(
         db.scalars(
             select(VatPosition).where(VatPosition.tenant_id == tenant_id, VatPosition.document_id == document_id)
@@ -328,7 +350,7 @@ def credit_plan(db, scope: TenantScope, view, receivable: str, tax_accounts) -> 
     persist = Persist([], [])
     if original is None:
         origin = _document(db, scope.tenant_id, document.credits_document_id)
-        if taxes or origin is None or origin.authoring_mode == "imported_open_item":
+        if taxes or origin is None or origin.authoring_mode in CARRIED_AUTHORING_MODES:
             return _blocked("vat_position_missing")
     else:
         try:
@@ -361,7 +383,7 @@ def allocation_plan(db, scope: TenantScope, view) -> Plan:
             document = _document(db, scope.tenant_id, doc_id)
             if document is None:
                 return _blocked("invoice_document_unresolved")
-            if document.authoring_mode == "imported_open_item":
+            if document.authoring_mode in CARRIED_AUTHORING_MODES:
                 return _blocked("vat_position_missing")  # a migrated invoice needs its loaded position (Q1)
             if document.tax_total != 0:
                 return _blocked("waiting_document")  # a native taxed invoice whose issue fact is not posted yet
@@ -467,7 +489,12 @@ def reversal_plan(db, scope: TenantScope, view, predecessor_kind: str | None, pr
 
 
 def persist(db: Session, tenant_id: UUID, fact_id: UUID, fact_version: int, journal_id: UUID, spec: Persist) -> None:
-    """Write the positions and movements of a posted fact. A replay hits the unique key and is a no-op."""
+    """Write the positions and movements of a posted fact. A replay hits the unique key and is a no-op.
+
+    Every document touched is locked first, in a fixed order (R8: the late-item release writes the same state)."""
+    touched = {new["document_id"] for new in spec.new_positions} | {doc_id for doc_id, _ in spec.moves}
+    for document_id in sorted(touched, key=str):
+        lock_document(db, tenant_id, document_id)
     for new in spec.new_positions:
         existing = db.scalar(
             select(VatPosition.id).where(
