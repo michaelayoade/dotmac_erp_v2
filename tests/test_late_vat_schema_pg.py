@@ -19,6 +19,7 @@ from test_billing_gl_pg import RUN_AT, _registries, runtime_session, world  # no
 from test_posting_bridge_pg import engine as _bridge_engine  # noqa: F401  (hosted-Postgres fixture)
 
 from erp_v2.billing_gl.models import (
+    CARRIED_BASES_TABLE,
     LATE_BASES_TABLE,
     LATE_EVIDENCE_TABLE,
     LATE_LOADS_TABLE,
@@ -139,7 +140,7 @@ def test_the_guard_body_differs_from_the_e2_0031_body_by_exactly_the_skip_fragme
 
 def test_the_runtime_role_can_only_read_the_three_new_tables(engine):
     with engine.connect() as c:
-        for table in TABLES:
+        for table in (*TABLES, CARRIED_BASES_TABLE):  # G2c: and the carried bases (e2_0038)
             for privilege, expected in (("SELECT", True), ("INSERT", False), ("UPDATE", False), ("DELETE", False)):
                 got = c.scalar(sa.text("SELECT has_table_privilege('app_user', :t, :p)"), {"t": table, "p": privilege})
                 assert got is expected, (table, privilege)
@@ -268,7 +269,79 @@ def test_downgrade_refuses_while_a_v7_skip_row_or_evidence_exists(engine):
         command.downgrade(cfg, "e2_0036_billing_r8_vat")
     with engine.connect() as c:  # still at the head
         assert (
-            c.scalar(sa.text("SELECT count(*) FROM alembic_version WHERE version_num = :v"), {"v": guard.revision}) == 1
+            c.scalar(
+                sa.text("SELECT count(*) FROM alembic_version WHERE version_num = :v"),
+                {"v": "e2_0038_billing_carried_bases"},
+            )
+            == 1
+        )
+
+
+# Last: they leave carried rows behind (append-only), which would make an earlier downgrade refuse for THEIR reason.
+def _carried_row(engine, tenant, load, *, deferred="0", e38=None, tax="0"):
+    with engine.begin() as c:
+        c.execute(
+            sa.text(
+                f"INSERT INTO {CARRIED_BASES_TABLE} (id, tenant_id, load_id, legacy_key, document_id, treatment_code, tax, "
+                "remainder, deferred, e38_reason) VALUES (gen_random_uuid(), :t, :l, :k, gen_random_uuid(), 'none', :tax, 0, "
+                ":d, :e)"
+            ),
+            {"t": tenant, "l": load, "k": f"k-{uuid4().hex[:6]}", "tax": tax, "d": deferred, "e": e38},
+        )
+
+
+def test_the_carried_bases_are_migration_role_only_append_only_and_checked(engine):
+    env = world(engine)
+    load = _load(engine, env.tenant_id)
+    _carried_row(engine, env.tenant_id, load)  # the migration (BYPASSRLS) owner may insert
+    with runtime_session(engine, env) as db:
+        with pytest.raises(DBAPIError, match="permission denied"), db.begin_nested():
+            _insert(
+                db,
+                f"INSERT INTO {CARRIED_BASES_TABLE} (id, tenant_id, load_id, legacy_key, document_id, treatment_code, tax, "
+                "remainder) VALUES (gen_random_uuid(), :t, :l, 'k', gen_random_uuid(), 'none', 0, 0)",
+                t=env.tenant_id,
+                l=load,
+            )
+        assert db.scalar(sa.text(f"SELECT count(*) FROM {CARRIED_BASES_TABLE}")) == 1  # but it can read its tenant's
+    with pytest.raises(DBAPIError, match="append-only"), engine.begin() as c:
+        c.execute(sa.text(f"UPDATE {CARRIED_BASES_TABLE} SET tax = tax"))
+    with pytest.raises(DBAPIError, match="append-only"), engine.begin() as c:
+        c.execute(sa.text(f"DELETE FROM {CARRIED_BASES_TABLE}"))
+    for bad in (
+        dict(deferred="1", e38="x"),  # a deferral and an E38 reason together
+        dict(deferred=None, e38=None),  # neither
+        dict(deferred="5", tax="4"),  # deferred above the tax
+    ):
+        with pytest.raises(DBAPIError, match="violates check constraint"):
+            _carried_row(engine, env.tenant_id, load, **bad)
+    with pytest.raises(DBAPIError, match=r"duplicate key|unique"):  # one row per (key, treatment) and per document
+        with engine.begin() as c:
+            c.execute(
+                sa.text(
+                    f"INSERT INTO {CARRIED_BASES_TABLE} (id, tenant_id, load_id, legacy_key, document_id, treatment_code, "
+                    "tax, remainder, deferred) SELECT gen_random_uuid(), tenant_id, load_id, legacy_key, document_id, "
+                    "treatment_code, tax, remainder, deferred FROM " + CARRIED_BASES_TABLE
+                )
+            )
+
+
+def test_the_carried_bases_downgrade_refuses_while_rows_exist(engine):
+    from erp_v2.migrate import build_config
+
+    env = world(engine)
+    load = _load(engine, env.tenant_id)
+    _carried_row(engine, env.tenant_id, load)
+    cfg = build_config(engine.url.render_as_string(hide_password=False))
+    with pytest.raises(RuntimeError, match="sealed carried VAT bases exist"):
+        command.downgrade(cfg, "e2_0037_billing_v7_dispositions")
+    with engine.connect() as c:  # still at the head
+        assert (
+            c.scalar(
+                sa.text("SELECT count(*) FROM alembic_version WHERE version_num = :v"),
+                {"v": "e2_0038_billing_carried_bases"},
+            )
+            == 1
         )
 
 

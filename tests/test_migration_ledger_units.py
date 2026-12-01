@@ -426,7 +426,7 @@ def test_migration_revision_and_chain():
 
     assert migration.revision == "e2_0028_migration_ledger"
     assert migration.down_revision == "e2_0027_held_draft_decisions"  # #69 merged before this build started
-    assert "e2_0037_billing_v7_dispositions" in EXPECTED_HEADS  # e2_0030..e2_0037 chain after this one
+    assert "e2_0038_billing_carried_bases" in EXPECTED_HEADS  # e2_0030..e2_0038 chain after this one
     assert "e2_0028_migration_ledger" not in EXPECTED_HEADS
     assert "e2_0027_held_draft_decisions" not in EXPECTED_HEADS  # linear chain: one e2 head
 
