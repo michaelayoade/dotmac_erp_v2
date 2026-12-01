@@ -153,6 +153,7 @@ def test_a_credit_note_is_recognised_by_its_legacy_type() -> None:
             {},
             "late_tax_rate_mixed",
         ),
+        ([("inv-1", "t1", D("100.00"), D("7.5"), D("7.50"))], {}, "late_tax_rate_unit"),
         ([], {"total_amount": D("107.505")}, "late_amount_not_exact"),
         ([("inv-1", "t1", D("100.00"), D("0.075"), D("7.505"))], {}, "late_amount_not_exact"),
     ],
@@ -259,6 +260,32 @@ def test_an_owner_that_cannot_unseal_refuses_a_seal(release_env) -> None:
     assert e.value.code == "owner_command_unsealable"
 
 
+class _Requiring:
+    control_code = "1400"
+    uses_actor = False
+    requires_seal = True
+
+    def preview(self, db, tenant, *, command):
+        raise _Stop
+
+
+def test_the_1400_owner_refuses_an_unsealed_command_in_the_library_release(release_env) -> None:
+    """F2: the seal requirement lives in the owner, so no caller (CLI, a batch, a test) can skip it."""
+    with pytest.raises(LedgerRefused) as e:
+        _once(_Requiring(), {"kind": "debit"})
+    assert e.value.code == "owner_command_unsealed"
+    adapter = release.default_adapters()["1400"]
+    assert adapter.requires_seal is True
+    for code in ("2000", "1410", "2040", "2045", "prepayment"):
+        assert getattr(release.default_adapters()[code], "requires_seal", False) is False
+
+
+def test_a_real_1400_owner_refuses_a_bare_command_before_it_looks_at_it(release_env) -> None:
+    with pytest.raises(LedgerRefused) as e:
+        _once(release.default_adapters()["1400"], {"kind": "debit", "amount": "1"}, actor_party_id=uuid4())
+    assert e.value.code == "owner_command_unsealed"
+
+
 # ------------------------------------------------------------------------------------------- the CLI surface
 
 
@@ -283,32 +310,33 @@ def test_the_cli_late_commands_plan_takes_its_inputs() -> None:
     assert ("late-commands", "plan") in holdings_cli._HANDLERS
 
 
-def test_the_cli_release_refuses_a_command_without_the_approved_seal_sha(monkeypatch) -> None:
+def test_the_cli_passes_the_seal_sha_through_and_demands_none_for_other_owners(monkeypatch) -> None:
+    """The seal requirement is the 1400 owner's (``requires_seal``), not the CLI's: 2000 and 1410 take no seal."""
     monkeypatch.setenv(holdings_cli.APPLY_ENV, "1")
-    args = holdings_cli.parser().parse_args(
-        [
-            "release",
-            "--spec",
-            "s",
-            "--receipt",
-            "r",
-            "--exception",
-            "k",
-            "--owner-command",
-            "c",
-            "--actor-party-id",
-            str(uuid4()),
-            "--apply",
-        ]
-    )
-    assert args.seal_sha is None
-    with pytest.raises(LedgerRefused) as e:
+    monkeypatch.setattr(holdings_cli, "_engine", lambda: None)
+    seen = {}
+    monkeypatch.setattr(holdings_cli.releasing, "release", lambda *a, **kw: seen.update(kw) or {"ready": True})
+    spec = {"version": 1, "tenant_id": str(uuid4()), "window_id": str(uuid4()), "capture_date": "2026-01-01",
+            "evidence_ref": "e", "params": {}, "receipts": {}}  # fmt: skip
+    import tempfile
+    from pathlib import Path
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "spec.json"
+        path.write_text(json.dumps(spec))
+        command = Path(tmp) / "c.json"
+        command.write_text("{}")
+        argv = ["release", "--spec", str(path), "--receipt", "r", "--exception", "k", "--owner-command", str(command),
+                "--actor-party-id", str(uuid4()), "--operator-ref", "op", "--apply"]  # fmt: skip
+        args = holdings_cli.parser().parse_args(argv)
         holdings_cli._do_release(args)
-    assert e.value.code == "seal_sha_required"
-    args.seal_sha = "not-a-sha"
-    with pytest.raises(LedgerRefused) as e:
+        assert seen["seal_sha256"] is None  # no CLI demand: the owner decides
+        args = holdings_cli.parser().parse_args([*argv, "--seal-sha", "a" * 64])
         holdings_cli._do_release(args)
-    assert e.value.code == "seal_sha_required"
+        assert seen["seal_sha256"] == "a" * 64
+        with pytest.raises(LedgerRefused) as e:
+            holdings_cli._do_release(holdings_cli.parser().parse_args([*argv, "--seal-sha", "nope"]))
+        assert e.value.code == "seal_sha_required"
 
 
 def test_the_treatment_map_is_bound_to_the_extract_receipts_sha(tmp_path) -> None:

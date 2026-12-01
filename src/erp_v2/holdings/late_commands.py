@@ -34,7 +34,7 @@ import json
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime
+from datetime import date, datetime
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
@@ -50,6 +50,7 @@ from dotmac_billing.contracts import (
     PaymentInstructionsSnapshotV1,
     PostalAddressSnapshotV1,
     PresentationAssetReferenceV1,
+    RegisteredIdentifierSnapshotV1,
     ServicePeriodEvidenceV1,
     ServicePeriodStatus,
 )
@@ -62,10 +63,11 @@ from sqlalchemy.orm import Session
 
 from erp_v2.billing_gl import late_bases
 from erp_v2.billing_gl.models import BASIS_CREDIT_NOTE, BASIS_LATE_INVOICE, LateBasis, LateBasisLoad
-from erp_v2.holdings import late_adapter
+from erp_v2.holdings import late_adapter, late_settings
 from erp_v2.holdings.attribution import CENSUS_PARTY_KIND, UNAPPLIED_CN, Party
 from erp_v2.holdings.errors import HoldingRefused, refuse
 from erp_v2.holdings.late_legacy import LegacyDoc, LegacyFacts, exact
+from erp_v2.holdings.late_settings import LateCreditSettings
 from erp_v2.holdings.models import SOURCE_KIND, Holding
 from erp_v2.importer.ar_opening_models import ArOpeningAdmission
 from erp_v2.importer.billing_opening import MAPPING_VERSION
@@ -250,6 +252,9 @@ def basis_facts(db: Session, tenant: UUID, rows: Mapping[str, LateBasis]) -> dic
                 "total": fmt(Decimal(r.total)),
                 "tax": fmt(Decimal(r.tax)),
                 "deferred": None if r.deferred is None else fmt(Decimal(r.deferred)),
+                "remainder": None if r.remainder is None else fmt(Decimal(r.remainder)),
+                "journal_1455": fmt(Decimal(r.journal_1455)),
+                "finance_override_sha256": r.finance_override_sha256,
             }
             for t, r in sorted(rows.items())
         ],
@@ -293,23 +298,102 @@ class Refused:
     code: str
 
 
+@dataclass(frozen=True, slots=True)
+class NotReleasable:
+    """Nothing to release for this key, by design (not a failure): a reason the manifest names."""
+
+    kind: str
+    legacy_key: str
+    exception_key: str | None
+    reason: str
+
+
+# a refusal that is really "already done": listed as not releasable, not as a failure
+NOT_RELEASABLE_CODES: Final = {"late_item_already_recorded": "already_recorded"}
+# the refusals that come from the legacy tax lines or amounts (counted by code for the rehearsal, F6)
+TAX_REFUSALS: Final = frozenset(
+    {
+        "late_debit_tax_disagrees",
+        "late_amount_not_exact",
+        "late_tax_code_unknown",
+        "late_tax_rate_mixed",
+        "late_tax_rate_unit",
+        "late_source_totals_inconsistent",
+    }
+)
+
+
 @dataclass(slots=True)
 class Plan:
     tenant_id: UUID
     window_id: UUID
     binding: Binding
+    settings: LateCreditSettings = field(default_factory=LateCreditSettings)
     entries: list[Entry] = field(default_factory=list)
     refused: list[Refused] = field(default_factory=list)
-    ignored_items: int = 0
+    not_releasable: list[NotReleasable] = field(default_factory=list)
+    basis_keys: list[tuple[str, str]] = field(
+        default_factory=list
+    )  # (debit|credit, legacy key): every effective basis key
+    items: dict[str, Decimal] = field(default_factory=dict)  # every open 1400 item: key -> outstanding
+
+    def coverage(self) -> dict[str, Any]:
+        """Every effective basis key and every open 1400 item, exactly once, with its outcome."""
+        basis = []
+        for kind, key in sorted(set(self.basis_keys)):
+            entries = [e for e in self.entries if (e.kind, e.legacy_key) == (kind, key)]
+            refused = [r.code for r in self.refused if (r.kind, r.legacy_key) == (kind, key)]
+            skipped = [n.reason for n in self.not_releasable if (n.kind, n.legacy_key) == (kind, key)]
+            if len(entries) + len(refused) + len(skipped) == 0 or (entries and (refused or skipped)):
+                refuse("late_coverage_broken", "a basis key must have exactly one outcome")
+            outcome = "entry" if entries else "refused" if refused else "not_releasable"
+            basis.append(
+                {
+                    "kind": kind,
+                    "legacy_key": key,
+                    "outcome": outcome,
+                    "entries": len(entries),
+                    "reasons": refused or skipped,
+                }
+            )
+        items = []
+        for key, outstanding in sorted(self.items.items()):
+            planned = sum((e.amount for e in self.entries if e.exception_key == key), ZERO)
+            codes = sorted({r.code for r in self.refused if r.exception_key == key})
+            skipped = sorted({n.reason for n in self.not_releasable if n.exception_key == key})
+            status = (
+                "fully_planned"
+                if planned == abs(outstanding)
+                else "partly_planned"
+                if planned > 0
+                else "refused"
+                if codes
+                else "not_releasable"
+                if skipped
+                else "item_without_basis"
+            )
+            items.append(
+                {
+                    "exception_key": key,
+                    "outstanding": fmt(outstanding),
+                    "planned": fmt(planned),
+                    "status": status,
+                    "reasons": codes + skipped,
+                }
+            )
+        return {"basis": basis, "items": items}
 
     def manifest(self, names: list[str]) -> dict[str, Any]:
-        body = {
-            "format": MANIFEST_FORMAT,
-            "tenant_id": str(self.tenant_id),
-            "window_id": str(self.window_id),
-            "late_file_sha256": self.binding.late_file_sha256,
-            "legacy_fingerprint_sha256": self.binding.legacy_fingerprint_sha256,
-            "entries": [
+        by_code: dict[str, int] = {}
+        for r in self.refused:
+            by_code[r.code] = by_code.get(r.code, 0) + 1
+        entries = []
+        for i, e in enumerate(self.entries, start=1):
+            facts = e.envelope["facts"]
+            shas = sorted(
+                {r["finance_override_sha256"] for r in facts["basis"]["rows"] if r["finance_override_sha256"]}
+            )
+            entries.append(
                 {
                     "index": i,
                     "file": names[i - 1],
@@ -319,14 +403,38 @@ class Plan:
                     "amount": fmt(e.amount),
                     "seal_sha256": e.envelope["seal_sha256"],
                     "file_sha256": canonical_file_sha(e),
+                    "overridden": bool(shas),
+                    "override_sha256": shas,
+                    **(
+                        {
+                            "absorbed": facts["expected_absorbed"],
+                            "unabsorbable_share": facts["unabsorbable_share"],
+                            "target_document_id": facts["target_document_id"],
+                        }
+                        if e.kind == "credit"
+                        else {}
+                    ),
                 }
-                for i, e in enumerate(self.entries, start=1)
-            ],
+            )
+        body = {
+            "format": MANIFEST_FORMAT,
+            "tenant_id": str(self.tenant_id),
+            "window_id": str(self.window_id),
+            "late_file_sha256": self.binding.late_file_sha256,
+            "legacy_fingerprint_sha256": self.binding.legacy_fingerprint_sha256,
+            "settings": self.settings.body(),
+            "entries": entries,
             "refused": [
                 {"kind": r.kind, "legacy_key": r.legacy_key, "exception_key": r.exception_key, "code": r.code}
                 for r in self.refused
             ],
-            "ignored_items": self.ignored_items,
+            "refused_by_code": dict(sorted(by_code.items())),
+            "tax_refusals": {c: n for c, n in sorted(by_code.items()) if c in TAX_REFUSALS},
+            "not_releasable": [
+                {"kind": n.kind, "legacy_key": n.legacy_key, "exception_key": n.exception_key, "reason": n.reason}
+                for n in self.not_releasable
+            ],
+            "coverage": self.coverage(),
         }
         return {**body, "manifest_sha256": canonical_sha(body)}
 
@@ -347,16 +455,23 @@ class _Ctx:
     legacy: LegacyFacts
     binding: Binding
     seller: PartyDocumentSnapshotV1
+    customer_snapshot: Any
+    settings: LateCreditSettings
     items: dict[str, Item]
     accounts: dict[tuple[str, str], UUID]
     carried: set[str]
     adapter: Any
     reserved: dict[str, Decimal] = field(default_factory=dict)
+    # Technical guard, not policy: one planned credit per target per run (shares and exposure are read from the
+    # pre-run state, so a second credit on the same target could not be proven to fit).
     targets: set[UUID] = field(default_factory=set)
+    note_planned: dict[str, tuple[Decimal, dict[str, Decimal]]] = field(default_factory=dict)
 
 
-def _utc_day_end(value: datetime) -> datetime:
-    return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+def _require_aware(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        refuse("late_cutoff_naive", "the sealed capture cutoff has no timezone")
+    return value
 
 
 def _money(amount: Decimal, currency: str) -> Money:
@@ -388,18 +503,44 @@ def _usable(rows: Mapping[str, LateBasis]) -> Mapping[str, LateBasis]:
     for row in rows.values():
         if row.deferred is None:
             refuse(f"late_vat_basis_e38:{row.e38_reason}"[:80])
+    # G2 (v2489): an overridden key holds exactly what the legacy GL holds; the one check the release itself makes
+    if late_bases.balance_differences(late_bases.effective_override_rows(list(rows.values()))):
+        refuse("late_override_difference_nonzero", "the overridden deferral differs from the legacy GL amount")
     return rows
 
 
 def _customer(ctx: _Ctx, customer_key: str) -> PartyDocumentSnapshotV1:
-    from erp_v2.importer.ar_opening_cli import ADDRESS_NOT_RECORDED
-
-    name = ctx.legacy.customer_names.get(customer_key)
-    if not name:
+    snapshot = ctx.customer_snapshot(customer_key)
+    if snapshot is None:
         refuse("late_customer_snapshot_missing")
-    return PartyDocumentSnapshotV1(
-        legal_name=name, address=PostalAddressSnapshotV1(line_one=ADDRESS_NOT_RECORDED, country_code=JURISDICTION)
+    return snapshot
+
+
+def seller_from_opening(db: Session, tenant: UUID) -> PartyDocumentSnapshotV1:
+    """The seller the opening recorded on its carried billing documents (exactly one distinct snapshot), so no identity
+    is typed into a permanent document snapshot."""
+    stored = list(
+        db.scalars(
+            sa.select(BillingDocument.seller_snapshot).where(
+                BillingDocument.tenant_id == tenant, BillingDocument.authoring_mode == "imported_open_item"
+            )
+        )
     )
+    distinct = {json.dumps(s, sort_keys=True) for s in stored}
+    if len(distinct) != 1:
+        refuse("late_seller_unresolved", "the opening's carried documents do not carry exactly one seller snapshot")
+    snap = stored[0]
+    try:
+        return PartyDocumentSnapshotV1(
+            legal_name=snap["legal_name"],
+            address=PostalAddressSnapshotV1(**snap["address"]),
+            registered_identifiers=tuple(
+                RegisteredIdentifierSnapshotV1(**x) for x in snap.get("registered_identifiers") or ()
+            ),
+            trading_name=snap.get("trading_name"),
+        )
+    except (KeyError, TypeError):
+        return refuse("late_seller_unreadable", "the opening's seller snapshot has an unexpected shape")
 
 
 def _original(ctx: _Ctx, doc: LegacyDoc) -> OpeningOriginalDocumentV1:
@@ -515,11 +656,11 @@ def _plan_debit(ctx: _Ctx, key: str, rows: Mapping[str, LateBasis]) -> Entry:
         refuse("late_legacy_document_is_credit_note")
     if doc.currency != ctx.functional:
         refuse("late_fx_unsupported", "late items are functional-currency only")
-    rows = _usable(rows)
     if key in ctx.carried:
         refuse("late_debit_key_carried", "the invoice is carried by the opening")
     if late_bases.key_in_use(ctx.db, ctx.tenant, BASIS_LATE_INVOICE, key):
         refuse("late_item_already_recorded")
+    rows = _usable(rows)
     if not 0 < doc.residual <= doc.total:
         refuse("late_debit_residual_invalid", "the legacy residual is not positive and within the total")
     account = ctx.accounts.get((doc.customer_key, doc.currency)) or refuse("late_party_unresolved")
@@ -552,7 +693,12 @@ def _plan_debit(ctx: _Ctx, key: str, rows: Mapping[str, LateBasis]) -> Entry:
 
 
 def _open_targets(ctx: _Ctx, account: UUID) -> list[UUID]:
-    """D4 default: the account's issued invoices, oldest first (issue time, then id)."""
+    """The account's issued invoices in the configured order (``holdings_late_credit`` ``order``)."""
+    issued = (
+        BillingDocument.issued_at.desc()
+        if ctx.settings.order == late_settings.ORDER_NEWEST
+        else BillingDocument.issued_at.asc()
+    )
     return list(
         ctx.db.scalars(
             sa.select(BillingDocument.id)
@@ -562,12 +708,12 @@ def _open_targets(ctx: _Ctx, account: UUID) -> list[UUID]:
                 BillingDocument.document_kind == "invoice",
                 BillingDocument.lifecycle == "issued",
             )
-            .order_by(BillingDocument.issued_at, BillingDocument.id)
+            .order_by(issued, BillingDocument.id)
         )
     )
 
 
-def _plan_credit(ctx: _Ctx, item: Item, note_key: str, rows: Mapping[str, LateBasis]) -> Entry:
+def _plan_credit(ctx: _Ctx, item: Item, note_key: str, rows: Mapping[str, LateBasis]) -> list[Entry]:
     from dotmac_billing import get_document_exposure
 
     doc = ctx.legacy.docs.get(note_key) or refuse("late_legacy_document_missing")
@@ -583,45 +729,71 @@ def _plan_credit(ctx: _Ctx, item: Item, note_key: str, rows: Mapping[str, LateBa
     amount = -item.outstanding
     if amount <= 0 or amount > doc.total:
         refuse("late_credit_exceeds_note", "the item's open difference is not within the note total")
+    if ctx.settings.target_rule == late_settings.TARGET_HOLD:
+        refuse("late_credit_held_by_setting", "the target rule is hold: every late credit stays in holding")
     account = ctx.accounts.get((doc.customer_key, doc.currency)) or refuse("late_party_unresolved")
     ref, digest = _evidence(ctx.binding, doc, "credit")
     candidates = [t for t in _open_targets(ctx, account) if t not in ctx.targets]
     if not candidates:
         refuse("late_credit_no_open_invoice", "the party has no open invoice to credit (it stays in holding)")
-    last = "late_credit_no_open_invoice"
-    for target in candidates:
-        typed = late_adapter.credit_command(
-            scope=ctx.scope,
-            source=_source(ctx, note_key, doc.number),
-            source_total=_money(doc.total, doc.currency),
-            target_document_id=target,
-            amount=_money(amount, doc.currency),
-            evidence_ref=ref,
-            evidence_digest=digest,
-            actor_ref=PLACEHOLDER_ACTOR,
-            command_id=command_id(ctx.window_id, note_key, "credit"),
-            occurred_at=ctx.cutoff_at,
-        )
-        body = _roundtrip(ctx, "credit", typed)
-        try:
-            _preview(ctx, body, item, amount)
-            room = Decimal(
-                get_document_exposure(ctx.db, scope=ctx.scope, document_id=target).collectible_receivable.amount
+    _, prior_shares = ctx.adapter.prior_credits(ctx.db, ctx.tenant, note_key)
+    deferred = {t: Decimal(r.deferred) for t, r in rows.items()}
+    # restored on any refusal: a half-planned split must reserve nothing
+    saved = (dict(ctx.reserved), set(ctx.targets), dict(ctx.note_planned))
+    parts: list[Entry] = []
+    remaining, last = amount, "late_credit_no_open_invoice"
+    try:
+        for target in candidates:
+            if remaining == 0:
+                break
+            try:
+                with ctx.db.begin_nested():  # a failed statement must not abort the read-only transaction (F10)
+                    room = Decimal(
+                        get_document_exposure(ctx.db, scope=ctx.scope, document_id=target).collectible_receivable.amount
+                    )
+                    part = remaining if room >= remaining else room if ctx.settings.split_across_targets else ZERO
+                    if part <= 0:
+                        last = "late_credit_exceeds_target"
+                        continue
+                    typed = late_adapter.credit_command(
+                        scope=ctx.scope,
+                        source=_source(ctx, note_key, doc.number),
+                        source_total=_money(doc.total, doc.currency),
+                        target_document_id=target,
+                        amount=_money(part, doc.currency),
+                        evidence_ref=ref,
+                        evidence_digest=digest,
+                        actor_ref=PLACEHOLDER_ACTOR,
+                        command_id=command_id(ctx.window_id, note_key, f"credit:{item.key}:{target}"),
+                        occurred_at=ctx.cutoff_at,
+                    )
+                    body = _roundtrip(ctx, "credit", typed)
+                    _preview(ctx, body, item, part)
+                    planned = ctx.note_planned.get(note_key, (ZERO, {}))
+                    taken = ctx.adapter.planned_shares(ctx.db, ctx.tenant, typed, planned)
+            except (HoldingRefused, LedgerRefused, BillingError) as exc:
+                last = getattr(exc, "code", None) or type(exc).__name__
+                continue
+            after = {t: prior_shares.get(t, ZERO) + planned[1].get(t, ZERO) + taken.get(t, ZERO) for t in deferred}
+            facts = _facts(ctx, "credit", item, doc, part, account, basis_facts(ctx.db, ctx.tenant, rows))
+            facts["target_document_id"] = str(target)
+            facts["expected_absorbed"] = {t: fmt(s) for t, s in sorted(taken.items())}
+            # F7: the 1455 of the part of the note that is NOT being applied here stays unabsorbed (shown, not hidden)
+            facts["unabsorbable_share"] = {t: fmt(deferred[t] - after[t]) for t in sorted(deferred)}
+            ctx.reserved[item.key] = ctx.reserved.get(item.key, ZERO) + part
+            ctx.targets.add(target)
+            ctx.note_planned[note_key] = (
+                planned[0] + part,
+                {t: planned[1].get(t, ZERO) + taken.get(t, ZERO) for t in set(planned[1]) | set(taken)},
             )
-        except (HoldingRefused, LedgerRefused, BillingError) as exc:
-            last = getattr(exc, "code", None) or type(exc).__name__
-            continue
-        if room < amount:
-            last = "late_credit_exceeds_target"
-            continue
-        taken = ctx.adapter.planned_shares(ctx.db, ctx.tenant, typed)
-        facts = _facts(ctx, "credit", item, doc, amount, account, basis_facts(ctx.db, ctx.tenant, rows))
-        facts["target_document_id"] = str(target)
-        facts["expected_absorbed"] = {t: fmt(s) for t, s in sorted(taken.items())}
-        ctx.reserved[item.key] = ctx.reserved.get(item.key, ZERO) + amount
-        ctx.targets.add(target)
-        return Entry("credit", item.key, note_key, amount, seal(facts, body))
-    return refuse(f"late_credit_no_open_target:{last}"[:80])
+            parts.append(Entry("credit", item.key, note_key, part, seal(facts, body)))
+            remaining -= part
+        if remaining != 0:
+            refuse("late_credit_exceeds_open_invoices" if parts else f"late_credit_no_open_target:{last}"[:80])
+    except BaseException:
+        ctx.reserved, ctx.targets, ctx.note_planned = saved
+        raise
+    return parts
 
 
 def read_carried_keys(db: Session, tenant: UUID, capture_ns: tuple[str, str]) -> set[str]:
@@ -642,10 +814,13 @@ def build_plan(
     *,
     legacy: LegacyFacts,
     binding: Binding,
-    seller: PartyDocumentSnapshotV1,
+    seller: PartyDocumentSnapshotV1 | None = None,
+    settings: LateCreditSettings | None = None,
     adapter: Any = None,
 ) -> Plan:
-    """The whole plan on one (read-only) session: every debit, then every credit, in key order. Pure of the clock."""
+    """The whole plan on one (read-only) session: every debit, then every credit, in key order. Pure of the clock.
+
+    ``seller`` is optional: the seller is derived from what the opening recorded; one that is given must equal it."""
     adapter = adapter or wired_adapter()
     adapter._bind_tenant(db, tenant)
     scope = TenantScope(tenant)
@@ -663,39 +838,49 @@ def build_plan(
         refuse("capture_namespace_mismatch")
     if legacy.fingerprint_sha256 != binding.legacy_fingerprint_sha256:
         refuse("legacy_fingerprint_mismatch", "the legacy snapshot is not the one the extract read")
+    derived = seller_from_opening(db, tenant)
+    if seller is not None and seller != derived:
+        refuse("seller_differs_from_opening", "the stated seller is not the one the opening recorded")
+    from erp_v2.holdings import late_settings as settings_module
+    from erp_v2.importer.ar_opening_cli import customer_snapshot_from
     from erp_v2.journals.policy import functional_currency
 
+    settings = (settings or settings_module.load(db, tenant)).validated()
     ctx = _Ctx(
         db=db,
         tenant=tenant,
         scope=scope,
         window_id=window.window_id,
         capture_ns=ns,
-        cutoff_at=_utc_day_end(capture.economic_cutoff),
+        cutoff_at=_require_aware(capture.economic_cutoff),
         functional=functional_currency(db, tenant),
         legacy=legacy,
         binding=binding,
-        seller=seller,
+        seller=derived,
+        customer_snapshot=customer_snapshot_from(list(legacy.customer_rows)),
+        settings=settings,
         items=read_items(db, tenant),
         accounts=read_accounts(db, tenant),
         carried=read_carried_keys(db, tenant, ns),
         adapter=adapter,
     )
-    plan = Plan(tenant, window.window_id, binding)
-    handled: set[str] = set()
-    basis = late_bases.effective_all(db, tenant)
+    plan = Plan(tenant, window.window_id, binding, settings, items={k: i.outstanding for k, i in ctx.items.items()})
     by_kind: dict[str, dict[str, dict[str, LateBasis]]] = {BASIS_LATE_INVOICE: {}, BASIS_CREDIT_NOTE: {}}
-    for row in basis:
+    for row in late_bases.effective_all(db, tenant):
         by_kind[row.basis_kind].setdefault(row.legacy_key, {})[row.treatment_code] = row
     for key in sorted(by_kind[BASIS_LATE_INVOICE]):
+        plan.basis_keys.append(("debit", key))
         doc = legacy.docs.get(key)
         item_key = None if doc is None else party_gap_key(doc.currency, doc.customer_key)
+        linked = item_key if item_key in ctx.items else None
         try:
             plan.entries.append(_plan_debit(ctx, key, by_kind[BASIS_LATE_INVOICE][key]))
         except (HoldingRefused, LedgerRefused, BillingError) as exc:
-            plan.refused.append(Refused("debit", key, item_key if item_key in ctx.items else None, _code(exc)))
-        if item_key is not None:
-            handled.add(item_key)
+            code = _code(exc)
+            if code in NOT_RELEASABLE_CODES:
+                plan.not_releasable.append(NotReleasable("debit", key, linked, NOT_RELEASABLE_CODES[code]))
+            else:
+                plan.refused.append(Refused("debit", key, linked, code))
     credit_items = sorted(
         (
             i
@@ -704,15 +889,22 @@ def build_plan(
         ),
         key=lambda i: i.key,
     )
+    with_item = {(i.origin_key or "").removeprefix(UNAPPLIED_CN_PREFIX) for i in credit_items}
+    for note_key in sorted(by_kind[BASIS_CREDIT_NOTE]):
+        plan.basis_keys.append(("credit", note_key))
+        if note_key not in with_item:
+            # the note's 1455 debit stays in the tie's "not absorbed" term until it is applied: Michael sees it here
+            plan.not_releasable.append(NotReleasable("credit", note_key, None, "credit_note_basis_without_item"))
     for item in credit_items:
         note_key = (item.origin_key or "").removeprefix(UNAPPLIED_CN_PREFIX)
+        if ("credit", note_key) not in plan.basis_keys:
+            plan.basis_keys.append(("credit", note_key))  # an item whose note has no basis: refused below, listed once
         try:
-            plan.entries.append(_plan_credit(ctx, item, note_key, by_kind[BASIS_CREDIT_NOTE].get(note_key, {})))
+            plan.entries.extend(_plan_credit(ctx, item, note_key, by_kind[BASIS_CREDIT_NOTE].get(note_key, {})))
         except (HoldingRefused, LedgerRefused, BillingError) as exc:
             plan.refused.append(Refused("credit", note_key, item.key, _code(exc)))
-        handled.add(item.key)
     plan.entries.sort(key=lambda e: (e.kind != "debit", e.legacy_key))  # all debits, then credits; key order within
-    plan.ignored_items = sum(1 for k in ctx.items if k not in handled)
+    plan.coverage()  # the invariant is enforced by construction: a broken one refuses here, before anything is written
     return plan
 
 
@@ -779,6 +971,8 @@ def verify_facts(
     )
     if not rows or basis_facts(db, tenant, rows) != facts.get("basis"):
         refuse("late_command_basis_changed", "the loaded basis differs from the one the file was derived from")
+    if late_bases.balance_differences(late_bases.effective_override_rows(list(rows.values()))):
+        refuse("late_override_difference_nonzero", "the overridden deferral differs from the legacy GL amount")
     legacy_total = Decimal(facts["legacy_total"])
     if {Decimal(r.total) for r in rows.values()} != {legacy_total}:
         refuse("late_command_total_mismatch", "the legacy total differs from the loaded basis total")
@@ -811,6 +1005,17 @@ def parse_extract_receipt(raw: bytes) -> tuple[Binding, dict[str, Any]]:
         sha_text(body.get(field_name), "invalid_extract_receipt")
     sha_text(late.get("late_file_sha256"), "invalid_extract_receipt")
     return Binding(late["late_file_sha256"], body["legacy_fingerprint_sha256"]), body
+
+
+def check_snapshot(db: Session, tenant: UUID, snapshot_sha256: str) -> None:
+    """The extract's snapshot is the one the opening admitted (exactly one ``snapshot_sha256`` in the admissions)."""
+    found = set(
+        db.scalars(
+            sa.select(ArOpeningAdmission.snapshot_sha256).where(ArOpeningAdmission.tenant_id == tenant).distinct()
+        )
+    )
+    if found != {snapshot_sha256}:
+        refuse("snapshot_mismatch", "the extract receipt names another snapshot than the opening admitted")
 
 
 def cutoff_of(receipt: Mapping[str, Any]) -> date:

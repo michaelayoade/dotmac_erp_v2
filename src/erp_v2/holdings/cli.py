@@ -232,12 +232,10 @@ def _command(args) -> dict[str, Any]:
 
 def _do_release(args) -> dict[str, Any]:
     _require_apply(args.apply)
-    # G1: the owner command is a sealed file from ``late-commands plan``, released with the seal sha Michael approved in
-    # the manifest. A hand-typed command file has no seal and is refused; the release verifies the file against the
-    # database facts it was derived from inside its own transaction.
-    if not args.seal_sha:
-        refuse("seal_sha_required", "the owner command is released with the approved seal sha of its manifest entry")
-    sha_text(args.seal_sha, "seal_sha_required")
+    # G1: an owner that takes only sealed commands (1400) refuses a command without the approved seal sha, in the
+    # release itself (``requires_seal``), so no caller can skip it. Other owners are unaffected.
+    if args.seal_sha is not None:
+        sha_text(args.seal_sha, "seal_sha_required")
     spec, _ = planning.parse_spec(args.spec.read_bytes())
     out = releasing.release(
         _engine(), spec.tenant_id, args.exception, _command(args), operator=_operator(args.operator_ref),
@@ -247,15 +245,15 @@ def _do_release(args) -> dict[str, Any]:
 
 
 def _seller():
+    """The seller the operator states, if any (the plan derives it from the opening; a stated one must equal it)."""
     from dotmac_billing.contracts import PartyDocumentSnapshotV1, PostalAddressSnapshotV1
 
-    seller = PartyDocumentSnapshotV1(
-        legal_name=os.environ.get("ERP_SELLER_LEGAL_NAME", ""),
-        address=PostalAddressSnapshotV1(line_one=os.environ.get("ERP_SELLER_ADDRESS_LINE", ""), country_code="NG"),
-    )
-    if not seller.legal_name or not seller.address.line_one:
-        refuse("seller_identity_required")
-    return seller
+    name, line = os.environ.get("ERP_SELLER_LEGAL_NAME", ""), os.environ.get("ERP_SELLER_ADDRESS_LINE", "")
+    if not name and not line:
+        return None
+    if not name or not line:
+        refuse("seller_identity_required", "state both the seller name and address line, or neither")
+    return PartyDocumentSnapshotV1(legal_name=name, address=PostalAddressSnapshotV1(line_one=line, country_code="NG"))
 
 
 def _treatment_map(path: Path | None, receipt: dict[str, Any]) -> dict[str, str]:
@@ -275,7 +273,7 @@ def _do_late_commands(args) -> dict[str, Any]:
     """Read only: derive the sealed owner command of every releasable late item. Writes the 0600 files in --out-dir."""
     import sqlalchemy as sa
 
-    from erp_v2.billing_gl import late_bases, vat_extract
+    from erp_v2.billing_gl import late_bases
     from erp_v2.holdings import late_commands, late_legacy
 
     _operator(args.operator_ref)
@@ -286,14 +284,12 @@ def _do_late_commands(args) -> dict[str, Any]:
     engine, legacy_engine = _engine(), cli_common.legacy_engine()
     with applying.read_only_session(engine) as db:
         db.execute(sa.text("SELECT set_config('app.current_tenant', :t, true)"), {"t": str(spec.tenant_id)})
-        carried = [c.invoice_key for c in vat_extract.read_carried(db, spec.tenant_id, extract["snapshot_sha256"])]
+        late_commands.check_snapshot(db, spec.tenant_id, extract["snapshot_sha256"])
         wanted = {row.legacy_key for row in late_bases.effective_all(db, spec.tenant_id)}
         with legacy_engine.connect() as conn:
             conn.execute(sa.text("SET TRANSACTION READ ONLY"))
             conn.execute(sa.text("SET LOCAL row_security = off"))
-            legacy = late_legacy.read(
-                conn, args.organization_id, late_commands.cutoff_of(extract), carried, mapping, wanted
-            )
+            legacy = late_legacy.read(conn, args.organization_id, late_commands.cutoff_of(extract), mapping, wanted)
             conn.rollback()
         plan = late_commands.build_plan(db, spec.tenant_id, legacy=legacy, binding=binding, seller=seller)
         db.rollback()
@@ -309,7 +305,7 @@ def _do_late_commands(args) -> dict[str, Any]:
         "credits": sum(1 for e in manifest["entries"] if e["kind"] == "credit"),
         "refused": len(manifest["refused"]),
         "refused_by_code": dict(sorted(by_code.items())),
-        "ignored_items": manifest["ignored_items"],
+        "not_releasable": len(manifest["not_releasable"]),
     }
 
 
@@ -370,7 +366,8 @@ def parser() -> argparse.ArgumentParser:
     rel.add_argument("--owner-command", type=Path, required=True)
     # R8 F1: the actor is a tenant person party (audit text stays --operator-ref). Required, never defaulted.
     rel.add_argument("--actor-party-id", type=UUID, required=True)
-    # G1: the seal sha of the entry's sealed command file in the approved late-commands manifest (required at run time).
+    # G1: the seal sha of the entry's sealed command file in the approved late-commands manifest (an owner that takes
+    # only sealed commands refuses a release without it).
     rel.add_argument("--seal-sha")
     lc = sub.add_parser("late-commands").add_subparsers(dest="mode", required=True)
     plan_sp = lc.add_parser("plan")

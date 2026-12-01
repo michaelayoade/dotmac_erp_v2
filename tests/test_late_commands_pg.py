@@ -10,23 +10,26 @@ from __future__ import annotations
 # ruff: noqa: E501
 import json
 import stat
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal as D
 from uuid import UUID, uuid4
 
 import pytest
+import sqlalchemy as sa
+from ar_opening_support import SNAPSHOT
 from dotmac_billing.contracts import PartyDocumentSnapshotV1, PostalAddressSnapshotV1
 from dotmac_billing.models import OpeningLateItem
 from sqlalchemy.orm import Session
 from test_ar_opening_pg import _app_admin_provision_grants  # noqa: F401  (hosted-Postgres fixture)
 from test_billing_gl_pg import _registries  # noqa: F401  (setting registries)
-from test_late_items_pg import Late, _debit_doc
+from test_late_items_pg import DAY, Late, _debit_doc
 from test_posting_bridge_pg import engine as _bridge_engine  # noqa: F401  (hosted-Postgres fixture)
 
-from erp_v2.billing_gl.models import LateItemVat
+from erp_v2.billing_gl.models import LateBasis, LateBasisLoad, LateItemVat
 from erp_v2.holdings import apply as applying
 from erp_v2.holdings import late_commands
 from erp_v2.holdings.late_legacy import LegacyDoc, LegacyFacts, LegacyTax
+from erp_v2.holdings.late_settings import LateCreditSettings
 from erp_v2.holdings.models import Holding
 from erp_v2.migration_ledger import models as m
 from erp_v2.migration_ledger.common import LedgerRefused
@@ -77,15 +80,22 @@ def doc(key, customer, total, tax="7.50", *, credit=False, taxes=None, residual=
 
 
 def legacy_of(*docs):
-    names = {d.customer_key: f"Customer {d.customer_key[:6]}" for d in docs}
-    return LegacyFacts({d.key: d for d in docs}, names, FINGERPRINT)
+    rows = tuple(
+        {"customer_key": k, "legal_name": f"Customer {k[:6]}", "trading_name": None, "dotmac_sub_id": None}
+        for k in sorted({d.customer_key for d in docs})
+    )
+    return LegacyFacts({d.key: d for d in docs}, rows, FINGERPRINT)
 
 
-def plan(late, legacy):
+def plan(late, legacy, **kw):
     with applying.read_only_session(late.engine) as db:
-        out = late_commands.build_plan(db, late.tenant, legacy=legacy, binding=BINDING, seller=SELLER)
+        out = late_commands.build_plan(db, late.tenant, legacy=legacy, binding=BINDING, **kw)
         db.rollback()
     return out
+
+
+def manifest_of(result):
+    return result.manifest([f"{i:04d}.json" for i in range(1, len(result.entries) + 1)])
 
 
 def state(late):
@@ -124,6 +134,7 @@ def test_a_debit_is_derived_from_database_and_legacy_facts_sealed_and_released(e
         and command["original"]["tax_snapshots"][0]["treatment_code"] == "VAT7.5"
     )
     assert command["source"]["key"] == "late-inv-g1" and command["collection"]["status"] == "unknown_unverified"
+    assert command["original"]["seller"]["legal_name"] == SNAPSHOT.legal_name  # derived from the opening, not typed
     assert UUID(command["command_id"]).version == 5 and command["evidence_digest"] != SHA
     assert command["evidence_ref"].startswith(f"late-bases:{SHA}:")
     out = late.release(gap, envelope, seal_sha256=envelope["seal_sha256"])
@@ -192,6 +203,9 @@ def test_a_credit_takes_the_oldest_open_invoice_that_can_absorb_it_and_the_relea
     assert entry.kind == "credit" and entry.amount == D("12.00") and command["target_document_id"] == str(target)
     assert command["source_total"]["amount"] == "30.00" and command["source"]["number"] == "N-cn-g2"
     assert facts["expected_absorbed"] == {"VAT7.5": "2.000000"}  # cumulative HALF_EVEN: 12.00 x 5.00 / 30.00
+    assert facts["unabsorbable_share"] == {"VAT7.5": "3.000000"}  # F7: the 18.00 left on the note keeps its 1455
+    credit_entry = manifest_of(result)["entries"][0]
+    assert credit_entry["unabsorbable_share"] == {"VAT7.5": "3.000000"} and credit_entry["overridden"] is False
     late.release("held:1400:NGN:cn-g2", entry.envelope, seal_sha256=entry.envelope["seal_sha256"])
     (credit,) = [e for e in late.evidence() if e.kind == "credit"]
     assert credit.absorbed == facts["expected_absorbed"] and credit.target_document_id == target
@@ -256,7 +270,7 @@ def test_a_plan_refuses_a_legacy_snapshot_or_late_file_other_than_the_loaded_one
         (late_commands.Binding(SHA, "f" * 64), "legacy_fingerprint_mismatch"),
     ):
         with applying.read_only_session(engine) as db, pytest.raises(LedgerRefused) as e:
-            late_commands.build_plan(db, late.tenant, legacy=legacy_of(), binding=binding, seller=SELLER)
+            late_commands.build_plan(db, late.tenant, legacy=legacy_of(), binding=binding)
         assert e.value.code == code
 
 
@@ -343,3 +357,436 @@ def test_a_tampered_or_mismatched_file_is_refused_at_release_and_records_nothing
     # the untouched file still releases
     out = late.release(gap1, envelope, seal_sha256=seal)
     assert out["exception_state"] == "resolved" and late.count(LateItemVat) == 1
+
+
+# -------------------------------------------------------------------------------- F3: nothing is silent
+
+
+def test_every_basis_key_and_every_open_item_is_accounted_for_exactly_once(engine):
+    late = Late(engine)
+    c1, c2, c3 = (late.w.k(n) for n in ("cust-1", "cust-2", "cust-3"))
+    late.bases(
+        ("late_invoice", "inv-c1", "VAT7.5", "107.50", "7.50", "7.50", None),
+        ("late_invoice", "inv-c2", "VAT7.5", "107.50", "7.50", "7.50", None),
+        ("late_invoice", "inv-bad", "VAT7.5", "107.50", "7.50", "7.50", None),
+        ("credit_note", "cn-noitem", "VAT7.5", "30.00", "5.00", "5.00", None),
+    )
+    _debit_doc(late, "cust-2", "inv-c2", "gap-c2-d")  # recorded already: not releasable, by design
+    gap_item(late, late_commands.party_gap_key("NGN", c1), c1, "107.50")
+    gap_item(late, "partition:other", c3, "10.00")  # an open item no basis refers to
+    legacy = legacy_of(
+        doc("inv-c1", c1, "107.50"), doc("inv-c2", c2, "107.50"), doc("inv-bad", c3, "107.50"),
+        doc("cn-noitem", c2, "30.00", "5.00", credit=True),
+    )  # fmt: skip
+    result = plan(late, legacy)
+    manifest = manifest_of(result)
+    basis = manifest["coverage"]["basis"]
+    expected = {("debit", "inv-c1"), ("debit", "inv-c2"), ("debit", "inv-bad"), ("credit", "cn-noitem")}
+    assert [(b["kind"], b["legacy_key"]) for b in basis] == sorted(expected)  # each key once, none missing
+    assert {(b["legacy_key"]): (b["outcome"], b["reasons"]) for b in basis} == {
+        "inv-c1": ("entry", []),
+        "inv-c2": ("not_releasable", ["already_recorded"]),
+        "inv-bad": ("refused", ["late_item_missing"]),
+        "cn-noitem": ("not_releasable", ["credit_note_basis_without_item"]),
+    }
+    open_items = {late_commands.party_gap_key("NGN", c1), "partition:other"}  # the resolved gap-c2-d is not open
+    items = manifest["coverage"]["items"]
+    assert [i["exception_key"] for i in items] == sorted(open_items)
+    assert {i["exception_key"]: i["status"] for i in items} == {
+        late_commands.party_gap_key("NGN", c1): "fully_planned",
+        "partition:other": "item_without_basis",
+    }
+    assert manifest["refused_by_code"] == {"late_item_missing": 1} and manifest["tax_refusals"] == {}
+    assert manifest["settings"] == LateCreditSettings().body()
+
+
+def test_a_changed_setting_is_a_different_manifest(engine):
+    late = Late(engine)
+    cust = late.w.k("cust-1")
+    gap_item(late, late_commands.party_gap_key("NGN", cust), cust, "107.50")
+    late.bases(("late_invoice", "inv-s", "VAT7.5", "107.50", "7.50", "7.50", None))
+    legacy = legacy_of(doc("inv-s", cust, "107.50"))
+    default = manifest_of(plan(late, legacy))
+    same = manifest_of(plan(late, legacy, settings=LateCreditSettings()))
+    other = manifest_of(plan(late, legacy, settings=LateCreditSettings(order="issued_at_desc,id")))
+    assert default["manifest_sha256"] == same["manifest_sha256"] != other["manifest_sha256"]
+    with pytest.raises(LedgerRefused) as e:
+        plan(late, legacy, settings=LateCreditSettings(target_rule="whichever"))
+    assert e.value.code == "late_credit_setting_invalid"
+
+
+# ------------------------------------------------------------------------------------ F1: overridden keys
+
+
+def override_load(late, *rows):
+    """A generation-2 (Finance override) load: rows (key, treatment, total, tax, deferred, sha)."""
+    with Session(late.engine) as db:
+        load = LateBasisLoad(
+            tenant_id=late.tenant, generation=2, extract_items_sha256=SHA, late_file_sha256=SHA, residue_sha256=SHA,
+            plan_sha256=SHA, installation_id="legacy-snapshot-1", source_system="legacy-erp", residue_ar_unowned=0,
+            residue_reclass_mismatch=0, residue_manual=0, counts={}, loaded_by="t",
+        )  # fmt: skip
+        db.add(load)
+        db.flush()
+        for key, treatment, total, tax, deferred, sha in rows:
+            db.add(
+                LateBasis(
+                    tenant_id=late.tenant, load_id=load.id, basis_kind="late_invoice", installation_id="legacy-snapshot-1",
+                    source_system="legacy-erp", legacy_key=key, treatment_code=treatment, total=D(total), tax=D(tax),
+                    journal_1455=D(tax), remainder=D(tax), deferred=D(deferred),
+                    deferral_account_id=late.accounts["1455"], current_account_id=late.accounts["1440"],
+                    e38_reason=None, finance_override_sha256=sha, legacy_ref=key,
+                )
+            )  # fmt: skip
+        db.commit()
+
+
+def test_an_overridden_key_shows_its_evidence_and_a_non_zero_difference_is_refused(engine):
+    late = Late(engine)
+    c1, c2 = late.w.k("cust-1"), late.w.k("cust-2")
+    for cust in (c1, c2):
+        gap_item(late, late_commands.party_gap_key("NGN", cust), cust, "107.50")
+    late.bases(
+        ("late_invoice", "inv-ov", "VAT7.5", "107.50", "7.50", None, "credit_note_1455_inconsistent"),
+        ("late_invoice", "inv-ov2", "VAT7.5", "107.50", "7.50", None, "credit_note_1455_inconsistent"),
+    )
+    ev = "a" * 64
+    override_load(
+        late, ("inv-ov", "VAT7.5", "107.50", "7.50", "7.50", ev), ("inv-ov2", "VAT7.5", "107.50", "7.50", "5.00", ev)
+    )
+    result = plan(late, legacy_of(doc("inv-ov", c1, "107.50"), doc("inv-ov2", c2, "107.50")))
+    assert [r.code for r in result.refused] == ["late_override_difference_nonzero"]  # inv-ov2: 5.00 against 7.50
+    assert [r.legacy_key for r in result.refused] == ["inv-ov2"]
+    (entry,) = manifest_of(result)["entries"]
+    assert entry["legacy_key"] == "inv-ov" and entry["overridden"] is True and entry["override_sha256"] == [ev]
+    envelope = result.entries[0].envelope
+    out = late.release(
+        entry["exception_key"], envelope, seal_sha256=envelope["seal_sha256"]
+    )  # the balanced one releases
+    assert out["exception_state"] == "resolved"
+
+
+# ----------------------------------------------------------------------------- F4: credits, settings, splits
+
+
+def test_two_notes_take_two_targets_and_a_third_has_none_left(engine):
+    late = Late(engine)
+    late.bases(
+        ("late_invoice", "inv-m1", "VAT7.5", "107.50", "7.50", "7.50", None),
+        ("late_invoice", "inv-m2", "VAT7.5", "107.50", "7.50", "7.50", None),
+        ("credit_note", "cn-m1", "VAT7.5", "30.00", "5.00", "5.00", None),
+        ("credit_note", "cn-m2", "VAT7.5", "20.00", "3.00", "3.00", None),
+        ("credit_note", "cn-m3", "VAT7.5", "10.00", "1.00", "1.00", None),
+    )
+    d1 = _debit_doc(late, "cust-2", "inv-m1", "gap-m-d1")
+    d2 = _debit_doc(late, "cust-2", "inv-m2", "gap-m-d2")
+    cust = late.w.k("cust-2")
+    for note, amount in (("cn-m1", "-12.00"), ("cn-m2", "-10.00"), ("cn-m3", "-5.00")):
+        gap_item(
+            late, f"held:1400:NGN:{note}", cust, amount, origin=f"{CN_PREFIX}{note}", reason="ar_unapplied_credit_note"
+        )
+    legacy = legacy_of(
+        doc("cn-m1", cust, "30.00", "5.00", credit=True), doc("cn-m2", cust, "20.00", "3.00", credit=True),
+        doc("cn-m3", cust, "10.00", "1.00", credit=True), doc("inv-m1", cust, "107.50"), doc("inv-m2", cust, "107.50"),
+    )  # fmt: skip
+    result = plan(late, legacy)
+    targets = {e.legacy_key: e.envelope["command"]["target_document_id"] for e in result.entries}
+    assert set(targets) == {"cn-m1", "cn-m2"} and set(targets.values()) == {str(d1), str(d2)}  # one credit per target
+    (refused,) = result.refused
+    assert refused.legacy_key == "cn-m3" and refused.code.startswith("late_credit_no_open_target")
+    for e in result.entries:
+        late.release(e.exception_key, e.envelope, seal_sha256=e.envelope["seal_sha256"])
+    assert {x.legacy_key for x in late.evidence() if x.kind == "credit"} == {"cn-m1", "cn-m2"}
+
+
+def test_a_second_credit_of_the_same_note_continues_the_cumulative_shares(engine):
+    late = Late(engine)
+    late.bases(
+        ("late_invoice", "inv-p", "VAT7.5", "107.50", "7.50", "7.50", None),
+        ("credit_note", "cn-p", "VAT7.5", "30.00", "5.00", "5.00", None),
+    )
+    _debit_doc(late, "cust-2", "inv-p", "gap-p-d")
+    cust = late.w.k("cust-2")
+    legacy = legacy_of(doc("cn-p", cust, "30.00", "5.00", credit=True), doc("inv-p", cust, "107.50"))
+    gap_item(late, "held:1400:NGN:cn-p-1", cust, "-12.00", origin=f"{CN_PREFIX}cn-p", reason="ar_unapplied_credit_note")
+    (first,) = plan(late, legacy).entries
+    assert first.envelope["facts"]["expected_absorbed"] == {"VAT7.5": "2.000000"}
+    late.release(first.exception_key, first.envelope, seal_sha256=first.envelope["seal_sha256"])
+    gap_item(late, "held:1400:NGN:cn-p-2", cust, "-18.00", origin=f"{CN_PREFIX}cn-p", reason="ar_unapplied_credit_note")
+    (second,) = plan(late, legacy).entries
+    assert second.envelope["facts"]["expected_absorbed"] == {"VAT7.5": "3.000000"}  # the rest, after the 2.00 absorbed
+    assert second.envelope["facts"]["unabsorbable_share"] == {"VAT7.5": "0.000000"}
+    assert second.envelope["command"]["command_id"] != first.envelope["command"]["command_id"]
+    late.release(second.exception_key, second.envelope, seal_sha256=second.envelope["seal_sha256"])
+    assert sorted(x.absorbed["VAT7.5"] for x in late.evidence() if x.kind == "credit") == ["2.000000", "3.000000"]
+
+
+def credit_world(late, amount, total="150.00", tax="5.00"):
+    late.bases(
+        ("late_invoice", "inv-w1", "VAT7.5", "107.50", "7.50", "7.50", None),
+        ("late_invoice", "inv-w2", "VAT7.5", "107.50", "7.50", "7.50", None),
+        ("credit_note", "cn-w", "VAT7.5", total, tax, tax, None),
+    )
+    _debit_doc(late, "cust-2", "inv-w1", "gap-w-d1")
+    _debit_doc(late, "cust-2", "inv-w2", "gap-w-d2")
+    cust = late.w.k("cust-2")
+    gap_item(
+        late, "held:1400:NGN:cn-w", cust, f"-{amount}", origin=f"{CN_PREFIX}cn-w", reason="ar_unapplied_credit_note"
+    )
+    return legacy_of(
+        doc("cn-w", cust, total, tax, credit=True), doc("inv-w1", cust, "107.50"), doc("inv-w2", cust, "107.50")
+    )
+
+
+def test_a_credit_larger_than_every_open_invoice_stays_in_holding_unless_it_may_be_split(engine):
+    late = Late(engine)
+    legacy = credit_world(late, "150.00")
+    result = plan(late, legacy)
+    assert result.entries == [] and result.refused[0].code.startswith("late_credit_no_open_target")
+    result = plan(late, legacy, settings=LateCreditSettings(split_across_targets=True))
+    assert [e.amount for e in result.entries] == [D("107.50"), D("42.50")]
+    absorbed = [e.envelope["facts"]["expected_absorbed"]["VAT7.5"] for e in result.entries]
+    assert absorbed == ["3.580000", "1.420000"]  # cumulative HALF_EVEN: 107.50 x 5 / 150 = 3.58, then the rest
+    assert len({e.envelope["command"]["command_id"] for e in result.entries}) == 2  # one command id per part
+    first, second = result.entries
+    assert (
+        late.release(first.exception_key, first.envelope, seal_sha256=first.envelope["seal_sha256"])["exception_state"]
+        == "open"
+    )
+    out = late.release(second.exception_key, second.envelope, seal_sha256=second.envelope["seal_sha256"])
+    assert out["exception_state"] == "resolved"
+    assert sorted(x.absorbed["VAT7.5"] for x in late.evidence() if x.kind == "credit") == ["1.420000", "3.580000"]
+
+
+def test_the_hold_rule_keeps_every_late_credit_in_holding(engine):
+    late = Late(engine)
+    result = plan(late, credit_world(late, "12.00", "30.00"), settings=LateCreditSettings(target_rule="hold"))
+    assert result.entries == [] and [r.code for r in result.refused] == ["late_credit_held_by_setting"]
+
+
+# ---------------------------------------------------------------------------- held account, seller
+
+
+def test_a_refusal_of_the_owner_preview_such_as_a_held_account_is_listed_not_hidden(engine):
+    late = Late(engine)
+    c1, c2 = late.w.k("cust-1"), late.w.k("cust-2")
+    for cust in (c1, c2):
+        gap_item(late, late_commands.party_gap_key("NGN", cust), cust, "107.50")
+    late.bases(
+        ("late_invoice", "inv-h1", "VAT7.5", "107.50", "7.50", "7.50", None),
+        ("late_invoice", "inv-h2", "VAT7.5", "107.50", "7.50", "7.50", None),
+    )
+
+    class Held(type(late_commands.wired_adapter())):
+        def preview(self, db, tenant, *, command, context=None):
+            if command["source"]["key"] == "inv-h1":
+                late_commands.refuse("late_account_held")  # what _precheck raises for a held opening partition
+            return super().preview(db, tenant, command=command, context=context)
+
+    result = plan(late, legacy_of(doc("inv-h1", c1, "107.50"), doc("inv-h2", c2, "107.50")), adapter=Held())
+    assert [(r.legacy_key, r.code) for r in result.refused] == [("inv-h1", "late_account_held")]
+    assert [e.legacy_key for e in result.entries] == ["inv-h2"]
+
+
+def test_the_seller_is_the_openings_and_a_different_stated_one_is_refused(engine):
+    late = Late(engine)
+    cust = late.w.k("cust-1")
+    gap_item(late, late_commands.party_gap_key("NGN", cust), cust, "107.50")
+    late.bases(("late_invoice", "inv-sl", "VAT7.5", "107.50", "7.50", "7.50", None))
+    legacy = legacy_of(doc("inv-sl", cust, "107.50"))
+    assert plan(late, legacy, seller=SNAPSHOT).entries  # stated and equal to the opening's: accepted
+    with pytest.raises(LedgerRefused) as e:
+        plan(late, legacy, seller=SELLER)
+    assert e.value.code == "seller_differs_from_opening"
+
+
+# ---------------------------------------------------------------------- F11: the legacy SQL reader, the CLI
+
+
+@pytest.fixture
+def legacy_schema(engine):
+    """A throwaway legacy schema with the columns the readers select (the extract's, the census loaders', the line taxes)."""
+    with engine.begin() as conn:
+        for schema in ("ar", "gl", "tax", "legacy_c"):
+            assert not conn.scalar(
+                sa.text("SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = :s)"), {"s": schema}
+            )
+            conn.exec_driver_sql(f"CREATE SCHEMA {schema}")
+        conn.exec_driver_sql(
+            "CREATE TABLE gl.account (account_id uuid PRIMARY KEY, organization_id uuid, deferral_pair_account_id uuid);"
+            "CREATE TABLE tax.tax_code (tax_code_id uuid PRIMARY KEY, organization_id uuid, tax_code varchar(30), "
+            "tax_type varchar(10), tax_collected_account_id uuid);"
+            "CREATE TABLE gl.journal_entry (journal_entry_id uuid PRIMARY KEY, organization_id uuid, currency_code varchar(3), "
+            "status varchar(10), posting_date date, reversal_journal_id uuid);"
+            "CREATE TABLE gl.posted_ledger_line (line_id uuid PRIMARY KEY, organization_id uuid, journal_entry_id uuid, "
+            "account_id uuid, posting_date date, debit_amount numeric, credit_amount numeric, source_module varchar, "
+            "source_document_type varchar, source_document_id uuid);"
+            "CREATE TABLE ar.invoice (invoice_id uuid PRIMARY KEY, organization_id uuid, invoice_number varchar, "
+            "customer_id text, invoice_date date, due_date date, currency_code varchar(3), subtotal numeric, "
+            "tax_amount numeric, total_amount numeric, balance_due numeric, status varchar, "
+            "invoice_type varchar DEFAULT 'STANDARD', dotmac_sub_id text, splynx_id text, journal_entry_id uuid);"
+            "CREATE TABLE ar.customer_payment (payment_id uuid PRIMARY KEY, organization_id uuid, customer_id text, "
+            "gross_amount numeric, payment_date date, reference varchar, currency_code varchar(3), status varchar, "
+            "dotmac_sub_id text, splynx_id text, journal_entry_id uuid);"
+            "CREATE TABLE ar.invoice_line (line_id uuid PRIMARY KEY, invoice_id uuid, line_number int, tax_code_id uuid, "
+            "tax_amount numeric);"
+            "CREATE TABLE ar.invoice_line_tax (line_tax_id uuid PRIMARY KEY, line_id uuid, tax_code_id uuid, "
+            "base_amount numeric, tax_rate numeric, tax_amount numeric, sequence int);"
+            "CREATE TABLE ar.payment_allocation (allocation_id uuid PRIMARY KEY, payment_id uuid, invoice_id uuid, "
+            "allocated_amount numeric, discount_taken numeric, write_off_amount numeric, allocation_date date);"
+            "CREATE TABLE legacy_c.customer (customer_id text, legal_name text, trading_name text, dotmac_sub_id text)"
+        )
+    yield
+    with engine.begin() as conn:
+        for schema in ("ar", "gl", "tax", "legacy_c"):
+            conn.exec_driver_sql(f"DROP SCHEMA {schema} CASCADE")
+
+
+def legacy_engine(engine):
+    return sa.create_engine(engine.url, connect_args={"options": "-c search_path=legacy_c,public"})
+
+
+def seed_legacy(engine, org, customer, invoice_id, note_id=None):
+    collected, deferral, tax_id = uuid4(), uuid4(), uuid4()
+    with engine.begin() as conn:
+        x = conn.execute
+        x(
+            sa.text("INSERT INTO gl.account VALUES (:a, :o, :d), (:d, :o, NULL)"),
+            {"a": collected, "o": org, "d": deferral},
+        )
+        x(
+            sa.text("INSERT INTO tax.tax_code VALUES (:t, :o, 'VAT7.5', 'VAT', :a)"),
+            {"t": tax_id, "o": org, "a": collected},
+        )
+        payment, journal = uuid4(), uuid4()
+        x(
+            sa.text("INSERT INTO gl.journal_entry VALUES (:j, :o, 'NGN', 'POSTED', DATE '2025-12-05', NULL)"),
+            {"j": journal, "o": org},
+        )
+        x(
+            sa.text(
+                "INSERT INTO ar.customer_payment VALUES (:p, :o, :c, 7.50, DATE '2025-12-05', 'R1', 'NGN', 'PAID', NULL, NULL, :j)"
+            ),
+            {"p": payment, "o": org, "c": customer, "j": journal},
+        )
+        x(
+            sa.text(
+                "INSERT INTO ar.payment_allocation VALUES (gen_random_uuid(), :p, :i, 7.50, 0, 0, DATE '2025-12-06')"
+            ),
+            {"p": payment, "i": invoice_id},
+        )
+        x(
+            sa.text(
+                "INSERT INTO ar.invoice VALUES (:i, :o, 'INV-L1', :c, DATE '2025-12-01', DATE '2025-12-31', 'NGN', 100.00, "
+                "7.50, 107.50, 107.50, 'POSTED', 'STANDARD', NULL, NULL, NULL)"
+            ),
+            {"i": invoice_id, "o": org, "c": customer},
+        )
+        line = uuid4()
+        x(
+            sa.text("INSERT INTO ar.invoice_line VALUES (:l, :i, 1, :t, 7.50)"),
+            {"l": line, "i": invoice_id, "t": tax_id},
+        )
+        x(
+            sa.text("INSERT INTO ar.invoice_line_tax VALUES (gen_random_uuid(), :l, :t, 100.00, 0.075, 7.50, 1)"),
+            {"l": line, "t": tax_id},
+        )
+        x(sa.text("INSERT INTO legacy_c.customer VALUES (:c, 'Legacy Customer Ltd', NULL, NULL)"), {"c": customer})
+        if note_id:
+            x(
+                sa.text(
+                    "INSERT INTO ar.invoice VALUES (:i, :o, 'CN-L1', :c, DATE '2025-12-02', NULL, 'NGN', 18.00, 2.00, 20.00, "
+                    "20.00, 'POSTED', 'CREDIT_NOTE', NULL, NULL, NULL)"
+                ),
+                {"i": note_id, "o": org, "c": customer},
+            )
+
+
+def test_the_legacy_reader_derives_identity_residual_and_recorded_tax(engine, legacy_schema):
+    from erp_v2.holdings import late_legacy
+
+    org, other = uuid4(), uuid4()
+    inv, note = str(uuid4()), str(uuid4())
+    seed_legacy(engine, org, "cust-x", inv, note)
+    with legacy_engine(engine).connect() as conn:
+        conn.execute(sa.text("SET TRANSACTION READ ONLY"))
+        facts = late_legacy.read(conn, org, date(2026, 1, 31), {}, {inv, note})
+        wrong = late_legacy.read(conn, other, date(2026, 1, 31), {}, {inv, note})
+        conn.rollback()
+    d, n = facts.docs[inv], facts.docs[note]
+    assert (d.number, d.customer_key, d.total, d.residual, d.tax_total, d.is_credit_note) == (
+        "INV-L1", "cust-x", D("107.50"), D("100.00"), D("7.50"), False,
+    )  # fmt: skip
+    assert [(t.treatment, t.base, t.rate, t.tax) for t in d.taxes] == [("VAT7.5", D("100.00"), D("0.075"), D("7.50"))]
+    assert d.due_at == datetime(2025, 12, 31, tzinfo=UTC) and n.is_credit_note and n.due_at is None
+    assert facts.customer_rows[0]["legal_name"] == "Legacy Customer Ltd"
+    assert facts.fingerprint_sha256 != wrong.fingerprint_sha256  # another organization is another fingerprint (F10)
+
+
+def test_the_cli_plans_then_releases_entry_one_with_its_seal_and_the_receipt_carries_it(
+    engine, legacy_schema, tmp_path, monkeypatch
+):
+    from erp_v2.holdings import cli as holdings_cli
+    from erp_v2.holdings import late_legacy
+    from erp_v2.holdings import release as releasing
+
+    late = Late(engine)
+    cust, org, inv = late.w.k("cust-1"), uuid4(), str(uuid4())
+    gap = late_commands.party_gap_key("NGN", cust)
+    gap_item(late, gap, cust, "100.00")
+    late.bases(("late_invoice", inv, "VAT7.5", "107.50", "7.50", "7.50", None))
+    seed_legacy(engine, org, cust, inv)
+    with legacy_engine(engine).connect() as conn:
+        conn.execute(sa.text("SET TRANSACTION READ ONLY"))
+        fingerprint = late_legacy.read(conn, org, date(2025, 12, 31), {}, {inv}).fingerprint_sha256
+        conn.rollback()
+    with Session(engine) as db:
+        snapshot = db.scalar(
+            sa.text("SELECT DISTINCT snapshot_sha256 FROM erp_ar_opening_admissions WHERE tenant_id = :t"),
+            {"t": late.tenant},
+        )
+    extract = tmp_path / "extract.json"
+    extract.write_text(json.dumps({
+        "ready": True, "snapshot_sha256": snapshot, "legacy_fingerprint_sha256": fingerprint, "cutoff": "2025-12-31",
+        "treatment_map_sha256": None, "late": {"late_file_sha256": SHA},
+    }))  # fmt: skip
+    spec = tmp_path / "spec.json"
+    spec.write_text(json.dumps({
+        "version": 1, "tenant_id": str(late.tenant), "window_id": str(uuid4()), "capture_date": "2025-12-31",
+        "evidence_ref": "e", "params": {}, "receipts": {},
+    }))  # fmt: skip
+    monkeypatch.setattr(holdings_cli, "_engine", lambda: engine)
+    monkeypatch.setattr(holdings_cli.cli_common, "legacy_engine", lambda: legacy_engine(engine))
+    monkeypatch.delenv("ERP_SELLER_LEGAL_NAME", raising=False)
+    out = tmp_path / "out"
+    rc = holdings_cli.main([
+        "late-commands", "plan", "--spec", str(spec), "--receipt", str(tmp_path / "plan.json"), "--operator-ref", "op",
+        "--extract-receipt", str(extract), "--organization-id", str(org), "--out-dir", str(out),
+    ])  # fmt: skip
+    assert rc == 0
+    receipt = json.loads((tmp_path / "plan.json").read_text())
+    manifest = json.loads((out / "manifest.json").read_text())
+    assert receipt["manifest_sha256"] == manifest["manifest_sha256"] and (receipt["debits"], receipt["refused"]) == (
+        1,
+        0,
+    )
+    (entry,) = manifest["entries"]
+    assert entry["amount"] == "100.000000" and entry["overridden"] is False
+    original = releasing.release
+    monkeypatch.setattr(releasing, "release", lambda *a, **kw: original(*a, on_date=DAY, **kw))
+    monkeypatch.setenv(holdings_cli.APPLY_ENV, "1")
+
+    def release(seal, receipt_name):
+        return holdings_cli.main([
+            "release", "--spec", str(spec), "--receipt", str(tmp_path / receipt_name), "--operator-ref", "op", "--apply",
+            "--exception", entry["exception_key"], "--owner-command", str(out / entry["file"]), "--seal-sha", seal,
+            "--actor-party-id", str(late.holder),
+        ])  # fmt: skip
+
+    assert release("0" * 64, "bad.json") == 2  # not the approved seal: nothing recorded
+    assert json.loads((tmp_path / "bad.json").read_text())["refusal"] == "late_command_seal_not_approved"
+    assert late.count(LateItemVat) == 0
+    assert release(entry["seal_sha256"], "ok.json") == 0
+    done = json.loads((tmp_path / "ok.json").read_text())
+    assert done["owner_seal_sha256"] == entry["seal_sha256"] and done["exception_state"] == "resolved"
+    assert late.count(LateItemVat) == 1

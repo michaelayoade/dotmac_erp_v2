@@ -59,7 +59,7 @@ class LegacyDoc:
 @dataclass(frozen=True, slots=True)
 class LegacyFacts:
     docs: Mapping[str, LegacyDoc]
-    customer_names: Mapping[str, str]  # legacy customer key -> the recorded legal or trading name
+    customer_rows: tuple[Mapping[str, Any], ...]  # the legacy customer rows (``CUSTOMER_SQL``) as the opening read them
     fingerprint_sha256: str
 
 
@@ -112,6 +112,10 @@ def build_docs(
             rates = {rate for _, rate, _ in parts}
             if len(rates) != 1:
                 refuse("late_tax_rate_mixed", "one treatment carries different recorded rates on one document")
+            if not 0 <= next(iter(rates)) <= 1:
+                # billing's native snapshots and the legacy tax code carry a FRACTION (0.075); a percent or a flat levy
+                # recorded in the same column is never converted by guess
+                refuse("late_tax_rate_unit", "the recorded rate is not a fraction between 0 and 1")
             per.append(
                 LegacyTax(
                     treatment,
@@ -152,7 +156,6 @@ def read(
     conn: Any,
     organization_id: UUID,
     cutoff: date,
-    carried_keys: list[str],
     treatment_map: Mapping[str, str],
     wanted: set[str],
 ) -> LegacyFacts:
@@ -163,16 +166,12 @@ def read(
     from erp_v2.importer import ar_census
     from erp_v2.importer.ar_opening_cli import CUSTOMER_SQL
 
-    data = vat_extract.read_legacy(conn, organization_id, cutoff, carried_keys)
+    data = vat_extract.read_legacy(conn, organization_id, cutoff, [])  # the carried set is not needed here
     rows = ar_census.load_legacy_rows(conn, datetime(cutoff.year, cutoff.month, cutoff.day, tzinfo=UTC))
     line_taxes = [
         (str(i), str(t), Decimal(str(b)), Decimal(str(r)), Decimal(str(x)))
         for i, t, b, r, x in conn.execute(sa.text(LINE_TAX_SQL), {"i": sorted(wanted)})
     ]
     docs = build_docs(rows["invoices"], rows["allocations"], line_taxes, data.tax, treatment_map, wanted)
-    names: dict[str, str] = {}
-    for row in conn.execute(sa.text(CUSTOMER_SQL)).mappings():
-        name = str(row.get("legal_name") or row.get("trading_name") or "").strip()
-        if name:
-            names[str(row["customer_key"])] = name
-    return LegacyFacts(docs, names, canonical_sha(data.fingerprint))
+    customers = tuple(dict(row) for row in conn.execute(sa.text(CUSTOMER_SQL)).mappings())
+    return LegacyFacts(docs, customers, canonical_sha(data.fingerprint))
