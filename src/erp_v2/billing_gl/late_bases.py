@@ -334,6 +334,84 @@ def key_in_use(db, tenant_id: UUID, kind: str, legacy_key: str) -> bool:
     )
 
 
+# ------------------------------------------------------------------------------------ override difference (G2)
+
+
+def named_difference(kind: str, deferred: Decimal | None, remainder: Decimal | None) -> Decimal | None:
+    """The override-vs-remainder difference of an INVOICE row (deferred - remainder); ``None`` for a credit note.
+
+    A late invoice's remainder is the GL 1455 its row stands for; admitting it moves ``deferred`` into the positions
+    and the remainder out of the not-admitted term, so any difference is what the tie must name (G2). A credit note
+    absorbs from its own 1455 debit and has no such term."""
+    if kind != BASIS_LATE_INVOICE:
+        return None
+    if deferred is None or remainder is None:
+        refuse("override_difference_unrepresentable")
+    return deferred - remainder
+
+
+def override_entries(rows: list[dict[str, Any]]) -> list[dict[str, str]]:
+    """The evidence list stored in the override load's ``counts`` (invoice rows only), in plan order."""
+    out = []
+    for r in rows:
+        if r["basis_kind"] != BASIS_LATE_INVOICE:
+            continue
+        diff = named_difference(r["basis_kind"], Decimal(r["deferred"]), Decimal(r["remainder"]))
+        out.append(
+            {
+                "basis_kind": r["basis_kind"],
+                "legacy_key": r["legacy_key"],
+                "treatment": r["treatment"],
+                "remainder": r["remainder"],
+                "deferred": r["deferred"],
+                "difference": fmt(diff),
+            }
+        )
+    return out
+
+
+def difference_evidenced(row: Any, counts: dict[str, Any] | None) -> bool:
+    """True when the override load's recorded evidence names exactly this invoice row's difference (pure)."""
+    expected = named_difference(row.basis_kind, Decimal(row.deferred), Decimal(row.remainder))
+    for entry in (counts or {}).get("override_differences", []):
+        if (entry.get("basis_kind"), entry.get("legacy_key"), entry.get("treatment")) == (
+            row.basis_kind,
+            row.legacy_key,
+            row.treatment_code,
+        ):
+            return (
+                Decimal(entry["difference"]) == expected
+                and Decimal(entry["remainder"]) == Decimal(row.remainder)
+                and Decimal(entry["deferred"]) == Decimal(row.deferred)
+            )
+    return False
+
+
+def overridden_invoice(row: LateBasis) -> bool:
+    return row.basis_kind == BASIS_LATE_INVOICE and row.finance_override_sha256 is not None
+
+
+def row_difference(db, tenant_id: UUID, row: LateBasis) -> tuple[Decimal, bool]:
+    """(deferred - remainder, whether the recorded override evidence names it) of an overridden invoice row."""
+    load = next(x for x in loads(db, tenant_id) if x.id == row.load_id)
+    return Decimal(row.deferred) - Decimal(row.remainder), difference_evidenced(row, load.counts)
+
+
+def require_difference_evidence(db, tenant_id: UUID, rows: dict[str, LateBasis]) -> dict[str, str]:
+    """Release guard (before any write): an overridden invoice whose deferred differs from its remainder must have that
+    difference named in its override load, or the tie could never close. Returns {treatment: difference} to record."""
+    named: dict[str, str] = {}
+    for treatment, row in sorted(rows.items()):
+        if not overridden_invoice(row):
+            continue
+        diff, evidenced = row_difference(db, tenant_id, row)
+        if not evidenced:
+            refuse("late_override_difference_unevidenced", "the override load does not name its difference")
+        if diff != 0:
+            named[treatment] = fmt(diff)
+    return named
+
+
 # --------------------------------------------------------------------------------------------- apply
 
 
@@ -458,6 +536,11 @@ def plan_override(db, tenant_id: UUID, parsed: dict[str, Any], input_sha: str) -
             refuse("override_key_in_use")
         if entry["deferred"] < 0 or entry["deferred"] > Decimal(found.tax):
             refuse("override_out_of_range")
+        if found.basis_kind == BASIS_LATE_INVOICE and found.remainder is None:
+            refuse("override_difference_unrepresentable")
+        difference = named_difference(
+            found.basis_kind, entry["deferred"], None if found.remainder is None else Decimal(found.remainder)
+        )
         rows.append(
             {
                 "basis_kind": found.basis_kind,
@@ -473,6 +556,7 @@ def plan_override(db, tenant_id: UUID, parsed: dict[str, Any], input_sha: str) -
                 "deferral_account": None if found.deferral_account_id is None else str(found.deferral_account_id),
                 "current_account": None if found.current_account_id is None else str(found.current_account_id),
                 "e38_reason": None,
+                "override_difference": None if difference is None else fmt(difference),
                 "override_evidence_sha256": entry["evidence_sha256"],
                 "override_ref": entry["ref"],
             }
@@ -481,6 +565,9 @@ def plan_override(db, tenant_id: UUID, parsed: dict[str, Any], input_sha: str) -
         "input_sha256": input_sha,
         "generation": existing[-1].generation + 1,
         "named_by": parsed["named_by"],
+        "override_difference_total": fmt(
+            sum((Decimal(r["override_difference"]) for r in rows if r["override_difference"] is not None), ZERO)
+        ),
         "rows": rows,
     }
     return {**body, "counts": {"rows": len(rows)}, "plan_sha256": canonical_sha(body)}
@@ -493,7 +580,13 @@ def apply_override(db, tenant_id: UUID, planned: dict[str, Any], *, operator_ref
     for row in planned["rows"]:  # re-check at apply: the key may have been recorded since the plan
         if key_in_use(db, tenant_id, row["basis_kind"], row["legacy_key"]):
             refuse("override_key_in_use")
+    for row in planned["rows"]:  # the named difference must be exactly deferred - remainder, before any write
+        if row["basis_kind"] == BASIS_LATE_INVOICE and row.get("override_difference") != fmt(
+            Decimal(row["deferred"]) - Decimal(row["remainder"])
+        ):
+            refuse("override_difference_mismatch")
     first = existing[0]
+    entries = override_entries(planned["rows"])
     load = LateBasisLoad(
         tenant_id=tenant_id,
         generation=planned["generation"],
@@ -506,14 +599,22 @@ def apply_override(db, tenant_id: UUID, planned: dict[str, Any], *, operator_ref
         residue_ar_unowned=first.residue_ar_unowned,
         residue_reclass_mismatch=first.residue_reclass_mismatch,
         residue_manual=first.residue_manual,
-        counts={"override_rows": len(planned["rows"])},
+        counts={
+            "override_rows": len(planned["rows"]),
+            "override_differences": entries,
+            "override_difference_total": fmt(sum((Decimal(e["difference"]) for e in entries), ZERO)),
+        },
         loaded_by=operator_ref,
     )
     db.add(load)
     db.flush()
     shas = {(r["basis_kind"], r["legacy_key"], r["treatment"]): r["override_evidence_sha256"] for r in planned["rows"]}
     _insert_rows(db, tenant_id, load, planned["rows"], override_sha=shas)
-    return {"written": len(planned["rows"])}
+    return {
+        "written": len(planned["rows"]),
+        "override_difference_total": load.counts["override_difference_total"],
+        "override_differences": entries,
+    }
 
 
 # ------------------------------------------------------------------------------------------------- CLI
@@ -542,7 +643,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.action in ("apply", "override"):
             operator = cli_common.operator(args.operator_ref)
-        if args.action == "override":
+        if args.action == "override" or (args.action == "plan" and args.overrides is not None):
             if args.overrides is None:
                 refuse("overrides_required")
             raw, sha = cli_common.read_bound(args.overrides)
@@ -553,6 +654,9 @@ def main(argv: list[str] | None = None) -> int:
                     sa.text("SELECT set_config('app.current_tenant', :t, true)"), {"t": str(parsed["tenant_id"])}
                 )
                 planned = plan_override(db, parsed["tenant_id"], parsed, sha)
+                if args.action == "plan":  # writes nothing; names the override-vs-remainder difference per row
+                    db.rollback()
+                    return {"ready": True, "action": "plan_override", **planned}
                 if args.approved_plan_sha != planned["plan_sha256"]:
                     refuse("plan_sha_mismatch")
                 result = apply_override(db, parsed["tenant_id"], planned, operator_ref=operator)

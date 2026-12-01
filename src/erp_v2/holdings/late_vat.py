@@ -133,6 +133,7 @@ def preview_debit(db: Session, tenant: UUID, typed) -> dict[str, LateBasis]:
     basis_tax = {t: Decimal(r.tax) for t, r in rows.items()}
     if {t: v for t, v in command_tax.items() if v != 0} != {t: v for t, v in basis_tax.items() if v != 0}:
         refuse("late_debit_tax_disagrees", "the command's tax per treatment differs from the loaded basis")
+    late_bases.require_difference_evidence(db, tenant, rows)  # G2: an unnamed override difference would break the tie
     return rows
 
 
@@ -221,7 +222,9 @@ def _fact_of(db: Session, tenant: UUID, item) -> UUID:
     return fact_id
 
 
-def _evidence(db: Session, tenant: UUID, item, kind: str, typed, basis_load: UUID, absorbed, closeout) -> Written:
+def _evidence(
+    db: Session, tenant: UUID, item, kind: str, typed, basis_load: UUID, absorbed, closeout, override_difference=None
+) -> Written:
     fact_id = _fact_of(db, tenant, item)
     amount = typed.amount.amount
     body = {
@@ -236,6 +239,8 @@ def _evidence(db: Session, tenant: UUID, item, kind: str, typed, basis_load: UUI
         "absorbed": {t: fmt(a) for t, a in sorted(absorbed.items()) if a != 0},
         "closeout_journal_id": None if closeout is None else str(closeout),
     }
+    if override_difference:  # only when an override moved the deferral: ordinary evidence shas are unchanged
+        body["override_difference"] = dict(sorted(override_difference.items()))
     sha = canonical_sha(body)
     db.add(
         LateItemVat(
@@ -310,7 +315,8 @@ def record_debit(db: Session, tenant: UUID, typed, item, rows: dict[str, LateBas
             db, tenant, position.id, movement_fact_id(item.item_id, treatment),
             vat.Move(treatment, "defer", deferred, ZERO, ZERO, False, "late"), None,
         )  # fmt: skip
-    return _evidence(db, tenant, item, EVIDENCE_DEBIT, typed, _newest_load(db, tenant, rows), {}, None)
+    named = late_bases.require_difference_evidence(db, tenant, rows)
+    return _evidence(db, tenant, item, EVIDENCE_DEBIT, typed, _newest_load(db, tenant, rows), {}, None, named)
 
 
 def record_credit(

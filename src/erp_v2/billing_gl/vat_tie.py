@@ -7,6 +7,7 @@ The GL balance of the deferral accounts (1455, net credit) must equal, exactly:
     Σ R_k over every VAT position (opening, native and late)
   + Σ late-invoice bases not yet admitted (the GL 1455 their remainder still stands for)
   - Σ credit-note bases (their 1455 debit) + Σ the 1455 shares late credits absorbed
+  - the named override difference (deferred - remainder of each admitted, Finance-overridden late invoice; G2)
   + the load's named residue (AR lines without an owner, reclass mismatch, manual) as net credit
   - the payables a6 remaining input deferral (the AP-module lines).
 
@@ -93,6 +94,31 @@ def parts(db: Session, tenant: UUID) -> dict[str, Any] | None:
         ),
         ZERO,
     )
+    # G2: an overridden invoice whose deferred differs from its remainder moves the two sides apart by exactly that
+    # difference on admission. The term is carried only when the override load's evidence names it; an unevidenced
+    # row fails the tie by name (the release refuses to admit such a row, so this is a drift, never a plan).
+    override_rows: list[dict[str, Any]] = []
+    override_difference = ZERO
+    unevidenced = 0
+    for r in effective:
+        if not late_bases.overridden_invoice(r) or r.legacy_key not in admitted:
+            continue
+        diff, evidenced = late_bases.row_difference(db, tenant, r)
+        override_rows.append(
+            {
+                "legacy_key": r.legacy_key,
+                "treatment": r.treatment_code,
+                "remainder": fmt(Decimal(r.remainder)),
+                "deferred": fmt(Decimal(r.deferred)),
+                "difference": fmt(diff),
+                "evidence_sha256": r.finance_override_sha256,
+                "evidenced": evidenced,
+            }
+        )
+        if evidenced:
+            override_difference += diff
+        else:
+            unevidenced += 1
     notes = sum((Decimal(r.journal_1455) for r in effective if r.basis_kind == BASIS_CREDIT_NOTE), ZERO)
     absorbed = ZERO
     for row in db.scalars(
@@ -106,7 +132,7 @@ def parts(db: Session, tenant: UUID) -> dict[str, Any] | None:
         else Decimal(first.residue_ar_unowned) + Decimal(first.residue_reclass_mismatch) + Decimal(first.residue_manual)
     )
     ap = -vat_extract.read_ap_positions(db, tenant, [str(a) for a in sorted(accounts, key=str)]) if accounts else ZERO
-    expected = positions_r + late_invoices - (notes - absorbed) + residue + ap
+    expected = positions_r + late_invoices - (notes - absorbed) - override_difference + residue + ap
     return {
         "loaded": bool(loads),
         "gl_net_credit": gl,
@@ -114,10 +140,13 @@ def parts(db: Session, tenant: UUID) -> dict[str, Any] | None:
         "late_invoices_not_admitted": late_invoices,
         "credit_note_debits": notes,
         "credit_note_absorbed": absorbed,
+        "override_difference": override_difference,
+        "override_difference_rows": override_rows,
+        "override_unevidenced": unevidenced,
         "named_residue": residue,
         "ap_input_deferral": ap,
         "expected": expected,
-        "ok": bool(loads) and gl == expected,
+        "ok": bool(loads) and gl == expected and unevidenced == 0,
     }
 
 
@@ -135,6 +164,8 @@ def check(db: Session, tenant: UUID) -> list[str]:
         return []
     if not p["loaded"]:
         return ["vat_late_bases_not_loaded"]
+    if p["override_unevidenced"]:
+        return ["vat_override_difference_unevidenced"]
     return [] if p["ok"] else ["vat_deferral_tie_failed"]
 
 

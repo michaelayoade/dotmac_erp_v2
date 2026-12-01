@@ -109,7 +109,15 @@ freeze and no repair/backfill rule remain in force.
     treatment are both the `billing_gl.tax_accounts` keys). A credit's declared `source_total` must equal the loaded
     legacy note's total (`late_credit_source_total_differs`).
   - **C5.** `vat-tie` (also the `as_is_v1` check `vat_deferral_tie`): GL 1455 = sum R_k + late bases not yet admitted
-    - credit-note debits not yet absorbed + named residue - AP input deferral.
+    - credit-note debits not yet absorbed + named residue - AP input deferral - the named override difference.
+  - **G2 override difference.** A `vat-late-bases override` of a late invoice whose `deferred` differs from its
+    `remainder` names `override_difference` (deferred - remainder) per row and in total in the override plan
+    (`vat-late-bases plan --overrides O.json` previews it, writing nothing), in the apply receipt and in the load's
+    `counts`. Apply refuses a plan whose difference is not deferred - remainder (`override_difference_mismatch`). The
+    debit release refuses, before any write, an overridden invoice whose load does not name that difference
+    (`late_override_difference_unevidenced`). `vat-tie` carries the term only for admitted, evidenced rows and reports
+    each (key, remainder, deferred, difference, evidence sha); an unevidenced row fails the tie by name
+    (`vat_override_difference_unevidenced`).
   - **Concurrency.** Document VAT state is serialised by an advisory lock (`vat_plan.vat_lock_key`): the mapper takes it in
     `load_doc`/`persist`; the release takes it on a dedicated connection BEFORE its snapshot (a lock taken inside a
     REPEATABLE READ transaction would be granted after the snapshot). Every release wait is bounded by `lock_timeout`
