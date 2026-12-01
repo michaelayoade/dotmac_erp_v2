@@ -351,6 +351,19 @@ def s8_journal(engine, env):
         )
 
 
+EMPTY_2045 = (
+    json.dumps(
+        {
+            "version": 1, "code": "2045", "currency": "NGN", "parties": [], "held": [], "unattributed": [],
+            "opening_residue": "0.00",
+        },
+        indent=2, sort_keys=True,
+    )
+    + "\n"
+).encode()  # fmt: skip
+"""The 2045 file of an S8 apply with no admitted claim (the fake S8 journal here touches 2040 only)."""
+
+
 def s8_receipt_bytes(engine, env, frag_bytes, *, snapshot="1" * 64, **override):
     """An S8 apply receipt as ``claims_opening.core.apply_receipt`` writes it (kind, bindings, journal, fragment sha,
     self sha); ``override`` replaces top-level fields before the self sha is computed."""
@@ -359,6 +372,7 @@ def s8_receipt_bytes(engine, env, frag_bytes, *, snapshot="1" * 64, **override):
         "bindings": {"tenant_id": str(env.tenant_id), "snapshot_sha256": snapshot},
         "journal": {"journal_id": s8_journal(engine, env), "replayed": False},
         "fragment_2040_sha256": hashlib.sha256(frag_bytes).hexdigest(),
+        "attribution_2045_sha256": hashlib.sha256(EMPTY_2045).hexdigest(),
         **override,
     }  # fmt: skip
     body["receipt_sha256"] = canonical_sha(body)
@@ -392,6 +406,7 @@ def sources_for(engine, env, f, *, fragment_amounts=("30.00", "20.00"), snapshot
             unpaid_plan=json.dumps(unpaid).encode(),
             s8_receipt=s8_receipt_bytes(engine, env, frag_bytes, snapshot=snapshot),
             s8_fragment=frag_bytes,
+            s8_attribution=EMPTY_2045,
             absent=["settled_plan"],
         ),
     )
@@ -400,7 +415,7 @@ def sources_for(engine, env, f, *, fragment_amounts=("30.00", "20.00"), snapshot
 def clone(sources, **changes):
     fields = {
         name: getattr(sources, name)
-        for name in ("import_itemised", "unpaid_plan", "settled_plan", "s8_receipt", "s8_fragment")
+        for name in ("import_itemised", "unpaid_plan", "settled_plan", "s8_receipt", "s8_fragment", "s8_attribution")
     }
     return acli.Sources(**{**fields, "absent": sources.absent, **changes})
 
@@ -781,6 +796,7 @@ def test_the_cli_reads_both_databases_read_only_pops_the_dsns_and_writes_only_06
         ("unpaid", sources.unpaid_plan),
         ("s8", sources.s8_receipt),
         ("frag", sources.s8_fragment),
+        ("att", sources.s8_attribution),
     ):
         p = tmp_path / f"{name}.json"
         p.write_bytes(raw)
@@ -820,6 +836,7 @@ def test_the_cli_reads_both_databases_read_only_pops_the_dsns_and_writes_only_06
         "--unpaid-plan", str(files["unpaid"][0]), "--unpaid-plan-sha256", files["unpaid"][1],
         "--s8-receipt", str(files["s8"][0]), "--s8-receipt-sha256", files["s8"][1],
         "--s8-fragment", str(files["frag"][0]), "--s8-fragment-sha256", files["frag"][1],
+        "--s8-attribution", str(files["att"][0]), "--s8-attribution-sha256", files["att"][1],
         "--absent", "settled_plan",
     ]  # fmt: skip
     dest_url = engine.url.render_as_string(hide_password=False)
@@ -837,6 +854,7 @@ def test_the_cli_reads_both_databases_read_only_pops_the_dsns_and_writes_only_06
         "gl-attribution-1410-NGN.json",
         "gl-attribution-2000-NGN.json",
         "gl-attribution-2040-NGN.json",
+        "gl-attribution-2045-NGN.json",
         "gl-attribution-manifest.json",
     ]
     assert all(stat.S_IMODE(p.stat().st_mode) == 0o600 for p in out.iterdir())
@@ -881,6 +899,7 @@ def test_f1_every_source_is_supplied_or_declared_absent_and_the_declaration_is_r
         ("unpaid_plan", ("unpaid_plan",)),
         ("s8_receipt", ("s8_receipt",)),
         ("s8_fragment", ("s8_fragment",)),
+        ("s8_attribution", ("s8_attribution",)),
     ):
         with pytest.raises(LedgerRefused) as e:  # missing and not declared
             run_produce(engine, env, legacy, clone(full, **{f: None for f in fields}))
@@ -904,7 +923,7 @@ def test_f1_every_source_is_supplied_or_declared_absent_and_the_declaration_is_r
 def test_f1_an_s8_reclass_journal_on_2040_without_the_fragment_refuses(engine, legacy, tmp_path):
     env = flip_env(engine, legacy, tmp_path)
     _u, _i, full = sources_for(engine, env, env.f)
-    no_s8 = clone(full, s8_receipt=None, s8_fragment=None, absent=["settled_plan", "s8"])
+    no_s8 = clone(full, s8_receipt=None, s8_fragment=None, s8_attribution=None, absent=["settled_plan", "s8"])
     with pytest.raises(LedgerRefused) as e:
         run_produce(engine, env, legacy, no_s8)
     assert e.value.code == "s8_fragment_required"

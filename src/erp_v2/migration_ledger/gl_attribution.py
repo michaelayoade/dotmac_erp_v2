@@ -135,6 +135,13 @@ def dumps(body: Mapping[str, Any]) -> bytes:
     return (json.dumps(body, indent=2, sort_keys=True) + "\n").encode()
 
 
+def code_receipt_from_s8(raw: bytes, attribution: Mapping[str, Any], summary: Mapping[str, Any]) -> CodeReceipt:
+    """The S8 (claims_opening) 2045 receipt as a manifest entry: ``raw`` is the file's bytes, carried UNCHANGED (its
+    sha256 is the one the S8 apply receipt sealed); ``attribution`` is its parsed body; no source-type rows or
+    flags."""
+    return CodeReceipt("2045", dict(attribution), raw, sha256_bytes(raw), dict(summary), [], [])
+
+
 def build_code_receipt(inp: CodeInputs) -> CodeReceipt:
     code = inp.code
     flags: list[dict[str, str]] = []
@@ -387,8 +394,9 @@ def build_manifest(
     extra: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """``sources`` carries legacy_snapshot / cutoff_receipt / p_attr_receipt / import_itemised / unpaid_plan /
-    settled_plan / s8_receipt / s8_fragment shas (None when the source was not supplied), plus the
-    import_exceptions_sha256 of the cutoff receipt (DR11 A), recorded at the manifest top level."""
+    settled_plan / s8_receipt / s8_fragment / s8_attribution shas (None when the source was not supplied), plus the
+    import_exceptions_sha256 of the cutoff receipt (DR11 A), recorded at the manifest top level. ``receipts`` may
+    include code 2045 (``source: "s8"``, built by ``code_receipt_from_s8``) next to the legacy-derived codes."""
     body: dict[str, Any] = {
         "kind": MANIFEST_KIND,
         "version": 1,
@@ -458,6 +466,7 @@ __all__ = [
     "V2Journal",
     "build_code_receipt",
     "build_manifest",
+    "code_receipt_from_s8",
     "held_2000",
     "parse_fragment",
     "parse_manifest",

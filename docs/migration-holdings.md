@@ -64,6 +64,13 @@ E02/E03c/E07/E08/E11, claims E37). Refusals: `holding_unitemised` unless the ite
 Inputs are sealed receipts: the #72 census `gl_attribution` (1400 and prepayment) and, per other code, a generic
 `holding_gl_attribution` v1 receipt (see `holdings/attribution.parse_gl_attribution`).
 
+2045 (claims, B12): when GL(2045) != 0 the spec must name a 2045 receipt, and it must be listed in the H2 manifest. The
+only 2045 receipt is S8's `attr-2045.json` (`claims_opening apply`); `attribution_cli` takes it as the third part of
+the S8 source (`--s8-attribution`), re-derives every per-claimant amount from the posted reclass journal and lists the
+exact file in the manifest (`codes["2045"]`, `source: "s8"`). Holdings itself is unchanged: the manifest stays the one
+list of admitted receipts. The chain is F5 apply -> H2 -> H5; with the ledger tying to the claims subledger the 2045
+holding has no items. See "GL attribution receipts and the 2045 path" in `docs/migration-ledger.md`.
+
 ## Post-flip tools
 
 * `release --exception <key> --owner-command <file> --actor-party-id <person party uuid>`: (`--actor-party-id` is required; it names the tenant person recorded as the actor of an owner command that needs one, and is audit-bound into the command hash. `--operator-ref` stays audit text.) ONE REPEATABLE READ transaction (serialization retry x3). Locks the
