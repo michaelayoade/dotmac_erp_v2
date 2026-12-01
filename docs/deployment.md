@@ -551,18 +551,29 @@ The ceremony must also cover the AppRole and policy for the new `backup` role.
     `ALTER DEFAULT PRIVILEGES FOR ROLE erp_owner GRANT SELECT ON TABLES, SEQUENCES TO erp_v2_backup` plus
     `... GRANT USAGE ON SCHEMAS TO erp_v2_backup`. BACKUP runs before migrate, so without the default privileges a table or
     schema added by deploy N makes deploy N+1's backup fail.
+  - `GRANT CONNECT ON DATABASE erp_v2 TO erp_v2_backup` explicitly (P0 may find PUBLIC CONNECT already revoked).
   - Read-backs: attributes exactly `LOGIN BYPASSRLS`, no superuser/createdb/createrole/replication; zero memberships (not only
-    `pg_read_all_data`); zero owned objects; the number of SECURITY DEFINER functions in `erp_v2` executable by
+    `pg_read_all_data`); zero owned objects; `erp_v2_backup` holds no table privilege other than SELECT anywhere in `erp_v2`
+    (the isolation invariant names only the three late-item tables); the number of SECURITY DEFINER functions in `erp_v2` executable by
     `erp_v2_backup` is 0, or each is listed for Michael.
   - Rollback order: revoke the grants and default privileges, `DROP OWNED BY erp_v2_backup`, then `DROP ROLE`; read back absent.
-- **H2 (pg_hba).** `pg_hba` is first-match and the postgres image can append a catch-all. Add, both before any catch-all:
-  `host erp_v2 erp_v2_backup <db-net> scram-sha-256` immediately followed by `host all erp_v2_backup all reject` (IPv4 and IPv6),
-  then `pg_reload_conf()`. Read back by first match in `pg_hba_file_rules`: the first rule matching `erp_v2_backup` for any other
-  database or source is `reject`, and the error column is empty.
+- **H2 (pg_hba).** `pg_hba` is first-match, and other apps' per-network `host all all <net>` lines (for example the W6 network) would
+  also precede a pair placed only "before the catch-all". Insert the pair as the **first host-type rules** in `pg_hba.conf`:
+  `host erp_v2 erp_v2_backup <db-net> scram-sha-256` immediately followed by `host all erp_v2_backup all reject` (`all` covers IPv4
+  and IPv6), then `pg_reload_conf()`. Read-backs:
+  - the pair are the two lowest `line_number` host-type rows in `pg_hba_file_rules`, and the error column is empty;
+  - by first match, the first rule matching `erp_v2_backup` for any other database or source is `reject`;
+  - negative probe inside the ceremony: connect as `erp_v2_backup` to database `postgres` from the db network and expect
+    "pg_hba.conf rejects connection".
 - **H3 (recipients).** The public recipients file, root:root 0644, path matching `^/etc/dotmac/backup/[A-Za-z0-9._-]+\.recipients$`
   (no `/` in the name, so no traversal). Read back: its directory is root:root and not group- or other-writable; it holds exactly one
   recipient, equal to the WP10a OPEN-1 recipient; the private key is never on seabone.
 - **H4.** The client image present on the host by the pinned digest.
 
-The restore rehearsal is `scripts/ci_restore_rehearsal.sh` (job `restore-rehearsal`). It is **not yet proven**: it has not run green
-on this PR. The Foundation render check (`foundation-render`) runs only against a committed a2 pin (`deploy/foundation-a2.pin`).
+The restore rehearsal is `scripts/ci_restore_rehearsal.sh` (job `restore-rehearsal`). It ran green in CI run 46596823561 at head
+57784a54 (genesis with the real image, scram, client `pg_dump | age`, decrypt, restore, table/head/row-count equality). It proves the
+grants and age only, not F2's client argv or the S2/S3 bundle. `foundation-render` runs against the committed a2 pin
+(`deploy/foundation-a2.pin`); while the pin is empty it proves nothing and fails on a PR that is not a draft.
+
+**Merge preconditions:** F2 and AB5-F in a released a2; the pin committed; one `foundation-render` run at the final head with no
+NOT PROVEN warning; the P0 values (capture image digest, `postgres_major`); architect diff-check; Michael's go.

@@ -8,7 +8,7 @@
 # a CLIENT container (pg_dump | age); decrypt with the CI-ephemeral key; restore
 # into a fresh database; compare table sets and stamped heads with the image.
 #
-# NOT YET PROVEN: this has not run green. The job runs unconditionally on same-repo
+# Ran green in CI run 46596823561 (head 57784a54). The job runs unconditionally on same-repo
 # changes (no variable gate). The generic recovery-bundle rehearsal
 # (Starter S2/S3) is a separate, later step and is NOT run here.
 set -euo pipefail

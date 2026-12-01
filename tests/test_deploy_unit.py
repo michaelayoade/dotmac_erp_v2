@@ -1207,6 +1207,9 @@ def test_foundation_render_job_is_pinned_in_the_repo_and_has_no_skip_once_pinned
     # No job-level skip: only the steps after an UNPINNED warning are conditional.
     assert not re.search(r"(?m)^    if:", job)
     assert "NOT PROVEN" in job
+    # A non-draft PR with an empty pin fails, and marking ready re-runs CI (r2 N-2).
+    assert 'PR_DRAFT" = "false"' in job and "exit 1" in job
+    assert "ready_for_review" in (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     # The render regexes cover ${NAME:?...} and digit names, and replace the sentinels by key.
     assert "[A-Z_][A-Z0-9_]*" in job
     assert "^source_revision" in job and "^reference" in job
@@ -1218,14 +1221,18 @@ def test_foundation_render_job_is_pinned_in_the_repo_and_has_no_skip_once_pinned
 
 def test_only_the_read_only_late_bases_plan_is_a_job_until_a_recorded_go() -> None:
     # Review b8a2a4b6 H-2 / Michael Q1: the apply and override modes (and the gate
-    # param) are not declared; vat_extract never gets --late-out.
+    # param) are not declared; no job passes --late-out to vat_extract. Matched on the
+    # module name anywhere in a job's command, not on a fixed position (r2 N-5).
     unit = _unit()
-    modes = {j["command"][3] for j in unit["jobs"] if j["command"][2] == "erp_v2.billing_gl.late_bases"}
-    assert modes == {"plan"}
+    for job in unit["jobs"]:
+        argv = job["command"]
+        if any("late_bases" in part or "vat-late-bases" in part for part in argv):
+            assert argv[-1] == "plan", job["name"]
+            assert not {"apply", "override"} & set(argv), job["name"]
+        if any("vat_extract" in part or "vat-extract" in part for part in argv):
+            assert "--late-out" not in {a["flag"] for a in job.get("args", [])}, job["name"]
     assert "billing_gl_vat_late_apply" not in unit["params"]
     assert all(p.get("material") != "ERP_BILLING_GL_VAT_LATE_APPLY" for p in unit["params"].values())
-    (extract,) = [j for j in unit["jobs"] if j["name"] == "billing_gl_vat_extract"]
-    assert "--late-out" not in {a["flag"] for a in extract["args"]}
 
 
 def test_import_jobs_stay_inert_because_the_legacy_dsn_binding_is_pre_staged() -> None:
@@ -1242,6 +1249,11 @@ def test_import_jobs_stay_inert_because_the_legacy_dsn_binding_is_pre_staged() -
     # The import copy of the migration DSN is never written: the docs name no such path.
     docs = (ROOT / "docs" / "deployment.md").read_text(encoding="utf-8")
     assert "kv/import/" not in docs
+    # Host-step read-backs the reviews required (r2 N-1, N-4).
+    assert "first host-type rules" in docs and "line_number" in docs and "rejects connection" in docs
+    assert "GRANT CONNECT ON DATABASE erp_v2 TO erp_v2_backup" in docs
+    assert "no table privilege other than SELECT" in docs
+    assert "46596823561" in docs
 
 
 def test_database_role_kinds_and_openbao_paths_follow_the_review() -> None:

@@ -7,6 +7,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
   contents: read
@@ -63,6 +64,8 @@ jobs:
 
       - name: Read the a2 pin
         id: pin
+        env:
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
         run: |
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import tomllib
@@ -74,6 +77,11 @@ jobs:
           PY
           if ! grep -q 'pinned=true' "$GITHUB_OUTPUT"; then
             echo "::warning title=foundation-render NOT PROVEN::no Foundation a2 pin committed (deploy/foundation-a2.pin); nothing was validated or rendered"
+            # A pull request that is not a draft must not be unpinned (review r2 N-2).
+            if [ "$PR_DRAFT" = "false" ]; then
+              echo "::error::deploy/foundation-a2.pin is empty and this pull request is not a draft"
+              exit 1
+            fi
           fi
 
       - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
