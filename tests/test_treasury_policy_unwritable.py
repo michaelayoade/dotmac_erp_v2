@@ -43,25 +43,79 @@ def test_admin_and_staff_hold_no_settings_permission_and_nothing_names_one():
                 raise AssertionError(spec.code)
 
 
-def test_only_provisioning_code_writes_settings_and_never_the_treasury_domain():
+# Every source file that can write a setting row, with EXACTLY the (domain, key) pairs it may write. Adding a writer or
+# a key is a reviewed edit of this table. No entry may ever name the treasury_policy domain.
+_HOLDING_KEYS = {
+    ("accounting_policy", f"migration.holding_account.{c}")
+    for c in ("1400", "2000", "2040", "2045", "1410", "prepayment")
+}
+SETTINGS_WRITERS = {
+    "journals/policy.py": {("accounting_policy", "functional_currency")},
+    "importer/minting.py": {("accounting_policy", "functional_currency")},  # the import's direct domain_settings insert
+    "billing_gl/settings_cli.py": {
+        ("billing_gl", "tax_accounts"),
+        ("accounting_policy", "ar.prepayment_liability_account"),
+        *_HOLDING_KEYS,
+    },
+}  # fmt: skip
+# Files that merely NAME the table (a copy-wave mapping of table names); they write no key.
+SETTINGS_TABLE_MENTIONS = {"importer/waves.py"}
+_WRITER_PATTERN = re.compile(
+    r"\b(upsert_by_key|ensure_by_key|clear_by_key|reencrypt_secrets)\b|\bDomainSetting\(|\bdomain_settings\b"
+)
+
+
+def _scanned_writers() -> dict[str, str]:
     writers = {}
     for path in SRC.rglob("*.py"):
         if "migrations" in path.parts:
             continue
         text = path.read_text()
-        if re.search(r"\b(upsert_by_key|ensure_by_key|clear_by_key)\b", text):
+        if _WRITER_PATTERN.search(text):
             writers[str(path.relative_to(SRC))] = text
-    # DR7/B6: the one other writer is the allow-listed billing_gl.tax_accounts CLI (an operator command, not a route).
-    assert set(writers) == {"journals/policy.py", "billing_gl/settings_cli.py"}
-    assert "treasury_policy" not in writers["journals/policy.py"]
-    cli_text = writers["billing_gl/settings_cli.py"]
-    assert (
-        "treasury" not in cli_text.lower() and 'ALLOWED: Final = {("billing_gl", "tax_accounts"): "json"}' in cli_text
-    )
+    return writers
+
+
+def test_only_the_listed_files_write_settings_and_never_the_treasury_domain():
+    writers = _scanned_writers()
+    assert set(writers) - SETTINGS_TABLE_MENTIONS == set(SETTINGS_WRITERS)
+    treasury = str(policy.TREASURY_POLICY_DOMAIN)
+    for name, keys in SETTINGS_WRITERS.items():
+        assert treasury not in {domain for domain, _ in keys}, name
+        assert "treasury_policy" not in writers[name] and policy.BANK_FILE_KEY not in writers[name], name
     for path in SRC.rglob("*.py"):
         text = path.read_text()
         if "BANK_FILE_KEY" in text or "TREASURY_POLICY_DOMAIN" in text:
             assert path.name in {"policy.py", "routes.py"}, path  # read-only users of the spec
+
+
+def test_the_settings_cli_allow_list_is_exactly_its_row_in_the_writer_table():
+    from erp_v2.billing_gl import settings_cli
+
+    assert set(settings_cli.ALLOWED) == SETTINGS_WRITERS["billing_gl/settings_cli.py"]
+    assert policy.TREASURY_POLICY_DOMAIN.value not in {domain for domain, _ in settings_cli.ALLOWED}
+
+
+def test_the_settings_cli_refuses_the_treasury_key_behaviourally():
+    import json
+    from uuid import uuid4
+
+    import pytest
+
+    from erp_v2.billing_gl import settings_cli
+
+    raw = json.dumps(
+        {
+            "version": 1,
+            "tenant_id": str(uuid4()),
+            "domain": policy.TREASURY_POLICY_DOMAIN.value,
+            "key": policy.BANK_FILE_KEY,
+            "value": True,
+            "evidence_ref": "x",
+        }
+    ).encode()
+    with pytest.raises(settings_cli.SettingsRefusal, match="setting_not_allow_listed"):
+        settings_cli.parse_spec(raw)
 
 
 def test_the_setting_defaults_off_and_is_a_boolean():
