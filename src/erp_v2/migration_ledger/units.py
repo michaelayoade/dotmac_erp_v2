@@ -185,7 +185,7 @@ def bind_and_parse(
     cutoff the receipt's and the opening's. (The receipt's own sha is pinned by the caller.)"""
     from erp_v2.migration_ledger.opening import parse_import_receipt
 
-    receipt_cutoff = parse_import_receipt(receipt)
+    receipt_cutoff = parse_import_receipt(receipt).cutoff
     census = receipt.get("history_cutoff_census")
     entry = census.get(_SECTION[cls]) if isinstance(census, dict) else None
     if not isinstance(entry, dict) or entry.get("side_file_sha256") != side_file_sha:

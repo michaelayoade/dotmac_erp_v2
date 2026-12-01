@@ -28,9 +28,26 @@ def sealed(mutate=None):
         "residue": residue,
         "residue_sha256": canonical_sha(residue),
         "items_sha256": "1" * 64,
+        "snapshot_sha256": "2" * 64,
+        "tie": {"carried_remaining": report["tie"]["carried_remaining"]},
         "late": {"late_file_sha256": hashlib.sha256(raw).hexdigest(), **vx.late_report(body, residue)},
     }
     return raw, sha, receipt
+
+
+def world_of(parsed, *, applied=True):
+    """What the database would say about the carried invoices: the links and the loaded opening positions."""
+    rows = parsed["carried"]
+    return {
+        "links": [(r["legacy_key"], r["document_id"]) for r in rows],
+        "positions": {
+            (r["document_id"], r["treatment"]): r["deferred"] for r in rows if applied and r["deferred"] is not None
+        },
+    }
+
+
+def plan(parsed, sha, receipt, treatments=TREATMENTS, world=None):
+    return lb.plan(parsed, sha, receipt, treatments=treatments, carried_world=world or world_of(parsed))
 
 
 def load(mutate=None, *, receipt_sha=None):
@@ -49,7 +66,7 @@ def refused(fn, code):
 
 def test_a_clean_file_binds_plans_and_derives_each_row() -> None:
     parsed, sha, receipt = load()
-    planned = lb.plan(parsed, sha, receipt, treatments=TREATMENTS)
+    planned = plan(parsed, sha, receipt)
     rows = {(r["basis_kind"], r["legacy_key"]): r for r in planned["rows"]}
     assert (
         rows[("late_invoice", "gone")]["deferred"] == "4.000000"
@@ -58,14 +75,18 @@ def test_a_clean_file_binds_plans_and_derives_each_row() -> None:
     assert rows[("credit_note", "cn1")]["deferred"] == "5.000000"
     assert rows[("credit_note", "cn2")]["deferred"] is None
     assert rows[("credit_note", "cn2")]["e38_reason"] == "credit_note_1455_inconsistent"
-    assert planned["counts"] == {"rows": 3, "e38": 1, "load": 2} and planned["installation_id"] == "inst-1"
-    again = lb.plan(*load(), treatments=TREATMENTS)
+    assert planned["counts"] == {
+        "rows": 3, "e38": 1, "load": 2, "carried_rows": 1, "carried_loaded": 1, "carried_not_loaded": 0,
+        "carried_remainder_total": "20.000000",
+    }  # fmt: skip
+    assert planned["installation_id"] == "inst-1" and len(planned["carried"]) == 1
+    again = plan(*load())
     assert again["plan_sha256"] == planned["plan_sha256"]  # deterministic
 
 
 def test_the_file_must_be_the_one_the_extract_receipted() -> None:
     parsed, sha, receipt = load(receipt_sha="f" * 64)
-    refused(lambda: lb.plan(parsed, sha, receipt, treatments=TREATMENTS), "late_file_sha_mismatch")
+    refused(lambda: plan(parsed, sha, receipt), "late_file_sha_mismatch")
 
 
 def test_credit_note_and_invoice_totals_must_tie_to_the_residue() -> None:
@@ -79,14 +100,14 @@ def test_credit_note_and_invoice_totals_must_tie_to_the_residue() -> None:
 
     # the receipt carries the file's own sha (so the sha binds) but the residue is the extract's: the totals cannot tie
     parsed, sha, receipt = load(drop_cn)
-    refused(lambda: lb.plan(parsed, sha, receipt, treatments=TREATMENTS), "late_credit_notes_untied")
+    refused(lambda: plan(parsed, sha, receipt), "late_credit_notes_untied")
     parsed, sha, receipt = load(shave_remainder)
-    refused(lambda: lb.plan(parsed, sha, receipt, treatments=TREATMENTS), "late_invoice_remainders_untied")
+    refused(lambda: plan(parsed, sha, receipt), "late_invoice_remainders_untied")
 
 
 def test_a_taxed_treatment_outside_the_settings_refuses_but_a_zero_position_does_not() -> None:
     parsed, sha, receipt = load()
-    refused(lambda: lb.plan(parsed, sha, receipt, treatments=frozenset({"other"})), "treatment_not_in_settings")
+    refused(lambda: plan(parsed, sha, receipt, frozenset({"other"})), "treatment_not_in_settings")
     from test_billing_gl_vat_extract_units import invoice
     from test_late_extract_units import I1, late, line
 
@@ -102,9 +123,11 @@ def test_a_taxed_treatment_outside_the_settings_refuses_but_a_zero_position_does
     residue = report["residue"]
     receipt = {
         "ready": True, "residue": residue, "residue_sha256": canonical_sha(residue), "items_sha256": "1" * 64,
+        "snapshot_sha256": "2" * 64, "tie": {"carried_remaining": report["tie"]["carried_remaining"]},
         "late": {"late_file_sha256": sha},
     }  # fmt: skip
-    planned = lb.plan(lb.parse(raw), sha, lb.parse_receipt(json.dumps(receipt).encode()), treatments=frozenset())
+    parsed = lb.parse(raw)
+    planned = plan(parsed, sha, lb.parse_receipt(json.dumps(receipt).encode()), frozenset())
     (row,) = planned["rows"]
     assert (
         row["treatment"] == "none" and row["tax"] == "0.000000" and row["e38_reason"] == "unattributable"
@@ -121,6 +144,10 @@ def test_the_receipt_must_be_ready_and_its_residue_hash_to_its_sha() -> None:
         lambda: lb.parse_receipt(json.dumps({k: v for k, v in receipt.items() if k != "late"}).encode()),
         "extract_receipt_not_ready",
     )
+    refused(
+        lambda: lb.parse_receipt(json.dumps({k: v for k, v in receipt.items() if k != "tie"}).encode()),
+        "extract_receipt_not_ready",
+    )
 
 
 def test_the_file_parser_is_strict() -> None:
@@ -134,6 +161,12 @@ def test_the_file_parser_is_strict() -> None:
         (lambda b: b["items"].append(dict(b["items"][0])), "duplicate_late_item"),
         (lambda b: b["items"][0].update(deferral_account=None), "invalid_account"),
         (lambda b: b["items"][0].update(tax=1.5), "json_float_refused"),
+        (lambda b: b.pop("carried"), "invalid_late_file"),
+        (lambda b: b.update(version=1), "invalid_late_file"),  # a v1 file is refused
+        (lambda b: b["carried"][0].pop("remainder"), "invalid_carried_row"),
+        (lambda b: b["carried"][0].update(deferred=None), "invalid_carried_row"),  # deferred NULL needs an E38 reason
+        (lambda b: b["carried"][0].update(deferred="99.000000"), "invalid_carried_row"),  # above the tax
+        (lambda b: b["carried"].append(dict(b["carried"][0])), "duplicate_carried_row"),
     ):
         broken = json.loads(json.dumps(body))
         mutate(broken)
@@ -156,3 +189,97 @@ def test_override_parsing_is_strict() -> None:
     ):
         with pytest.raises(LedgerRefused):
             lb.parse_overrides(json.dumps(bad).encode())
+
+
+# ----------------------------------------------------------------------------- G2c: the carried binding (pure)
+
+
+def crow(
+    key="k1",
+    treatment="VAT7.5",
+    *,
+    tax="20.00",
+    remainder="20.00",
+    deferred="20.00",
+    e38=None,
+    sha=None,
+    account=None,
+    doc=None,
+):
+    from uuid import uuid4
+
+    return {
+        "legacy_key": key, "document_id": doc or uuid4(), "treatment": treatment, "tax": D(tax),
+        "remainder": D(remainder),
+        "deferred": None if deferred is None else D(deferred), "e38_reason": e38, "finance_override_sha256": sha,
+        "deferral_account": account, "current_account": account,
+    }  # fmt: skip
+
+
+def bound(rows, *, total=None, positions="loadable", links=None):
+    receipt = {"carried_remaining": D(total) if total is not None else sum((r["remainder"] for r in rows), D(0))}
+    world = {
+        "links": links if links is not None else [(r["legacy_key"], r["document_id"]) for r in rows],
+        "positions": (
+            {(r["document_id"], r["treatment"]): r["deferred"] for r in rows if r["deferred"] is not None}
+            if positions == "loadable"
+            else dict(positions)
+        ),
+    }
+    return lb.bind_carried(rows, receipt, world)
+
+
+def test_a_clean_carried_set_counts_loaded_and_not_loaded_rows() -> None:
+    ok, e38 = crow("a"), crow("b", remainder="6.00", deferred=None, e38="unattributable")
+    out = bound([ok, e38])
+    assert out["counts"] == {
+        "carried_rows": 2, "carried_loaded": 1, "carried_not_loaded": 1, "carried_remainder_total": "26.000000"
+    }  # fmt: skip
+    noload = bound([ok, crow("c", deferred="20.00")], positions={(ok["document_id"], "VAT7.5"): D("20.00")})
+    assert noload["counts"]["carried_not_loaded"] == 1  # a vat-opening plan-time E38: loadable, but no position
+
+
+def test_the_carried_set_must_be_exactly_the_sealed_snapshots_and_tie_the_receipt() -> None:
+    rows = [crow("a"), crow("b")]
+    refused(lambda: bound(rows, links=[(rows[0]["legacy_key"], rows[0]["document_id"])]), "carried_bases_incomplete")
+    refused(
+        lambda: bound(rows[:1], links=[(r["legacy_key"], r["document_id"]) for r in rows]), "carried_bases_incomplete"
+    )
+    refused(lambda: bound(rows, total="39.99"), "carried_remainder_total_mismatch")
+
+
+def test_a_position_must_match_its_row_and_loadable_rows_need_vat_opening_first() -> None:
+    row, e38 = crow("a"), crow("b", deferred=None, e38="unattributable")
+    stray = (crow("z")["document_id"], "VAT7.5")
+    refused(lambda: bound([row], positions={stray: D("1.00")}), "carried_position_unexpected")
+    refused(lambda: bound([row], positions={(row["document_id"], "VAT7.5"): D("19.00")}), "carried_position_mismatch")
+    refused(lambda: bound([e38], positions={(e38["document_id"], "VAT7.5"): D("20.00")}), "carried_position_mismatch")
+    refused(lambda: bound([row], positions={}), "vat_opening_not_applied")
+    assert bound([e38], positions={})["counts"]["carried_not_loaded"] == 1  # nothing loadable: no ordering needed
+
+
+def test_a_carried_override_must_be_a_zero_difference_per_key_and_account() -> None:
+    from uuid import uuid4
+
+    a, b = uuid4(), uuid4()
+    ev = "e" * 64
+    # the whole remainder was on row one; Finance moved it across the key's rows in the SAME account: fine
+    bound(
+        [
+            crow("k", remainder="20.00", deferred="12.00", sha=ev, account=a),
+            crow("k", "VAT2", tax="8.00", remainder="0.00", deferred="8.00", sha=ev, account=a),
+        ]
+    )
+    refused(
+        lambda: bound([crow("k", remainder="20.00", deferred="5.00", sha=ev, account=a)]),
+        "carried_override_difference_nonzero",
+    )
+    refused(  # a key-level net of zero hiding a shift between two deferral accounts
+        lambda: bound(
+            [
+                crow("k", remainder="20.00", deferred="12.00", sha=ev, account=a),
+                crow("k", "VAT2", tax="8.00", remainder="0.00", deferred="8.00", sha=ev, account=b),
+            ]
+        ),
+        "carried_override_difference_nonzero",
+    )

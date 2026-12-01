@@ -109,6 +109,8 @@ AUDIT_REVERSAL_REJECTED: Final = "erp.journal.reversal_rejected"
 AUDIT_PERIOD_OPENED: Final = "erp.period.opened"
 AUDIT_PERIOD_SOFT_CLOSED: Final = "erp.period.soft_closed"
 AUDIT_PERIOD_LOCKED: Final = "erp.period.locked"
+AUDIT_PERIOD_REOPENED: Final = "erp.period.reopened"
+AUDIT_FISCAL_YEAR_LOCKED: Final = "erp.fiscal_year.locked"
 AUDIT_ACTIONS: Final = (
     AUDIT_PREPARED,
     AUDIT_POST_REQUESTED,
@@ -120,6 +122,8 @@ AUDIT_ACTIONS: Final = (
     AUDIT_PERIOD_OPENED,
     AUDIT_PERIOD_SOFT_CLOSED,
     AUDIT_PERIOD_LOCKED,
+    AUDIT_PERIOD_REOPENED,
+    AUDIT_FISCAL_YEAR_LOCKED,
 )
 
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
@@ -1282,6 +1286,32 @@ def open_period(db: Session, *, tenant_id: UUID, period_id: UUID, actor: UUID, n
         raise _map(exc) from exc
 
 
+def audit_fiscal_year_locked(
+    db: Session,
+    *,
+    tenant_id: UUID,
+    actor: UUID,
+    fiscal_year_id: UUID,
+    name: str,
+    periods: int,
+    approval_reference: str,
+    expected_periods: int,
+) -> None:
+    """The year-level audit event of the ``lock-fy`` operator step (each period has its own lock event)."""
+    _audit(
+        db,
+        tenant_id=tenant_id,
+        actor=actor,
+        action=AUDIT_FISCAL_YEAR_LOCKED,
+        entity_type="fiscal_year",
+        entity_id=str(fiscal_year_id),
+        name=name,
+        periods=periods,
+        expected_periods=expected_periods,
+        approval_reference=approval_reference,
+    )
+
+
 def pending_manual_journals(db: Session, tenant_id: UUID, period_id: UUID) -> int:
     return (
         db.scalar(
@@ -1347,8 +1377,19 @@ def soft_close_period(
         raise _map(exc) from exc
 
 
-def lock_period(db: Session, *, tenant_id: UUID, period_id: UUID, actor: UUID, now: datetime | None = None) -> str:
+def lock_period(
+    db: Session,
+    *,
+    tenant_id: UUID,
+    period_id: UUID,
+    actor: UUID,
+    now: datetime | None = None,
+    approval_ref: str | None = None,
+) -> str:
+    """SOFT_CLOSED -> LOCKED. ``approval_ref`` (the ``lock-fy`` operator step) is recorded on accounting's lock event
+    and on the ERP audit event; the route passes none."""
     moment = _now(now)
+    ref = _text(approval_ref, "approval reference", 200) if approval_ref is not None else None
     try:
         _actor(db, tenant_id, actor)
         with db.begin_nested():
@@ -1362,7 +1403,7 @@ def lock_period(db: Session, *, tenant_id: UUID, period_id: UUID, actor: UUID, n
                 scope=_scope(tenant_id),
                 period_id=period_id,
                 actor_ref=str(actor),
-                approval_reference=f"erp.period:{period_id}:lock",
+                approval_reference=f"erp.period:{period_id}:lock" + (f":{ref}" if ref else ""),
                 occurred_at=moment,
             )
             _audit(
@@ -1372,6 +1413,7 @@ def lock_period(db: Session, *, tenant_id: UUID, period_id: UUID, actor: UUID, n
                 action=AUDIT_PERIOD_LOCKED,
                 entity_type="fiscal_period",
                 entity_id=str(period_id),
+                **({"approval_reference": ref} if ref else {}),
             )
             return period.status.value
     except _REFUSABLE as exc:

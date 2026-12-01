@@ -50,6 +50,7 @@ import sqlalchemy as sa
 
 from erp_v2.importer.executor import RowException
 from erp_v2.importer.history_cutoff import REFUSAL_REQUIRED, HistoryCutoffRefused, bind, not_landed_predicate
+from erp_v2.importer.ledger_complete import NO_MODULE_STATUS_REASON
 from erp_v2.importer.spec import TransformSpec
 
 _BATCH = 500
@@ -492,10 +493,7 @@ def _run_family(
                         source_table=spec.source_table,
                         source_key=str(row_id),
                         column="status",
-                        reason=(
-                            f"legacy status {legacy_status!r} has no module status; "
-                            "row imported at the initial status for manual review"
-                        ),
+                        reason=NO_MODULE_STATUS_REASON.format(status=legacy_status),
                     )
                 )
             continue

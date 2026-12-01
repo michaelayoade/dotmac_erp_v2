@@ -5,6 +5,7 @@ rounding-residue correction. Real migrations, the real accounting commands and t
 Hosted CI only (ERP_TEST_POSTGRES_URL), like test_held_drafts_pg.
 """
 
+import dataclasses
 import json
 import os
 from datetime import date
@@ -23,10 +24,19 @@ from dotmac_accounting.contracts import (
     PeriodCloseEvidence,
     PeriodStatus,
 )
-from dotmac_accounting.models import Account, AccountCategory, FiscalPeriod, FiscalYear, JournalEntry, PostedLedgerLine
+from dotmac_accounting.models import (
+    Account,
+    AccountCategory,
+    FiscalPeriod,
+    FiscalYear,
+    JournalEntry,
+    PeriodEvent,
+    PostedLedgerLine,
+)
+from dotmac_kernel.audit import AuditEvent
 from dotmac_kernel.cache import TenantScope
 from dual_control_support import set_dual_control_engine
-from migration_ledger_support import bind_rounding
+from migration_ledger_support import bind_rounding, ledger_receipt_fields
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 from test_journals_pg import NOW, _registries, seed  # noqa: F401  (hosted-Postgres fixtures)
@@ -47,7 +57,7 @@ def engine(_bridge_engine):  # noqa: F811
     return _bridge_engine
 
 
-def world(engine, *, dual: bool = False) -> SimpleNamespace:
+def world(engine, *, dual: bool = False, dec_adjustment: bool = False) -> SimpleNamespace:
     """A tenant with FY2025 (Dec open), FY2026 (Jan open, Feb future) and the accounts the B-9 tools touch."""
     env = seed(engine)
     set_dual_control_engine(engine, env.tenant_id, dual)
@@ -94,7 +104,7 @@ def world(engine, *, dual: bool = False) -> SimpleNamespace:
             name="Dec 2025",
             start_date=date(2025, 12, 1),
             end_date=date(2025, 12, 31),
-            is_adjustment=False,
+            is_adjustment=dec_adjustment,
             status=PeriodStatus.FUTURE,
         )
         db.add(december)
@@ -127,7 +137,7 @@ def opening_inputs(*, two_thousand_sub="-399.00", ias8=True):
     as_of, parsed = opening.parse_tb(tb, SHA)
     sub = {"2000": Decimal(two_thousand_sub), "2040": Decimal("-100"), "1410": Decimal("50"), "1400": Decimal("300")}
     items = (opening.Ias8Item("IAS8-001", "2000", Decimal("1.00"), SHA, "AP overstated at 2025 close"),) if ias8 else ()
-    return opening.OpeningInputs(as_of, parsed, "c" * 64, sub, "d" * 64, items, "e" * 64, "a" * 64, "b" * 64)
+    return opening.OpeningInputs(as_of, parsed, "c" * 64, sub, "d" * 64, items, "e" * 64, "a" * 64, "b" * 64, "f" * 64)
 
 
 def apply_inputs(env, *, dual=False):
@@ -225,6 +235,7 @@ def test_the_opening_refuses_unproven_inputs_before_any_write(engine):
         "e" * 64,
         "a" * 64,
         "b" * 64,
+        "f" * 64,
     )
     with Session(engine) as db:
         with pytest.raises(LedgerRefused) as caught:
@@ -246,6 +257,7 @@ def test_a_second_trial_balance_is_refused_once_an_opening_exists(engine):
         other.ias8_sha256,
         other.recomputed_tb_sha256,
         other.import_receipt_sha256,
+        other.import_exceptions_sha256,
     )
     with Session(engine) as db:
         with pytest.raises(LedgerRefused) as caught:
@@ -253,8 +265,7 @@ def test_a_second_trial_balance_is_refused_once_an_opening_exists(engine):
     assert caught.value.code == "opening_already_posted_with_other_trial_balance"
 
 
-def test_the_opening_needs_an_open_period_and_leaves_nothing_behind(engine):
-    env = world(engine)
+def soft_close_dec(engine, env):
     with Session(engine) as db:
         accounting.soft_close_period(
             db,
@@ -266,10 +277,398 @@ def test_the_opening_needs_an_open_period_and_leaves_nothing_behind(engine):
             occurred_at=NOW,
         )
         db.commit()
+
+
+def dec_state(engine, env):
+    """(status, reopen_token set?, period event kinds, erp.period audit actions) of Dec 2025."""
+    with Session(engine) as db:
+        period = db.get(FiscalPeriod, env.periods["dec25"])
+        events = list(
+            db.scalars(
+                sa.select(PeriodEvent.event_kind).where(
+                    PeriodEvent.tenant_id == env.tenant_id, PeriodEvent.period_id == env.periods["dec25"]
+                )
+            )
+        )
+        audits = list(
+            db.scalars(
+                sa.select(AuditEvent.action).where(
+                    AuditEvent.tenant_id == env.tenant_id, AuditEvent.action.like("erp.period.%")
+                )
+            )
+        )
+        return period.status, period.reopen_token is not None, sorted(events), sorted(audits)
+
+
+def test_a_soft_closed_opening_period_is_reopened_posted_and_reclosed_in_one_apply(engine):
+    env = world(engine)
+    soft_close_dec(engine, env)
+    before = dec_state(engine, env)
+    assert before[0] == PeriodStatus.SOFT_CLOSED
+    out = post_opening(engine, env)
+    assert out == {"opening": 1, "ias8": 1, "replayed": 0, "period_reopened": 1}
+    status, token_left, events, audits = dec_state(engine, env)
+    assert status == PeriodStatus.SOFT_CLOSED and not token_left  # the token is cleared by the re-close
+    assert sorted(events) == sorted([*before[2], "reopen", "soft_close"])  # exactly two new period events
+    assert sorted(audits) == sorted([*before[3], "erp.period.reopened", "erp.period.soft_closed"])  # and their audit
+    assert ledger_net(engine, env, "2000", owner="erp.opening") == Decimal("-400")
+    with Session(engine) as db:
+        closes = db.scalars(
+            sa.select(PeriodEvent).where(
+                PeriodEvent.tenant_id == env.tenant_id,
+                PeriodEvent.period_id == env.periods["dec25"],
+                PeriodEvent.event_kind == "soft_close",
+            )
+        ).all()
+        # the Finance review reference of the re-close is the opening plan sha; the reopen approval ref is too
+        assert sum("1" * 64 in json.dumps(e.evidence) for e in closes) == 1
+        reopens = db.scalars(
+            sa.select(PeriodEvent).where(PeriodEvent.tenant_id == env.tenant_id, PeriodEvent.event_kind == "reopen")
+        ).all()
+        assert [e.approval_reference for e in reopens] == ["1" * 64]
+
+
+def test_a_replay_after_the_reopen_path_does_not_reopen_again(engine):
+    env = world(engine)
+    soft_close_dec(engine, env)
+    post_opening(engine, env)
+    events = dec_state(engine, env)[2]
+    assert post_opening(engine, env) == {"opening": 0, "ias8": 0, "replayed": 2}
+    assert dec_state(engine, env)[2] == events and dec_state(engine, env)[0] == PeriodStatus.SOFT_CLOSED
+
+
+def test_a_failure_after_the_reopen_leaves_the_period_soft_closed_with_no_new_event_or_audit(engine, monkeypatch):
+    env = world(engine)
+    soft_close_dec(engine, env)
+    before = dec_state(engine, env)
+    journals_before = count_journals(engine, env)
+
+    def boom(*a, **kw):
+        raise RuntimeError("injected after the reopen")
+
+    monkeypatch.setattr(accounting, "post_journal", boom)
+    with Session(engine) as db:
+        with pytest.raises(RuntimeError):
+            opening.apply_opening(db, env.tenant_id, opening_inputs(), apply_inputs(env))
+        db.commit()  # even a caller that commits afterwards cannot persist the reopen: the savepoint is gone
+    assert dec_state(engine, env) == before  # SOFT_CLOSED, no token, no extra events, no extra audit
+    assert count_journals(engine, env) == journals_before == 0
+
+
+def test_a_failed_reclose_rolls_back_the_posted_opening_and_the_reopen(engine, monkeypatch):
+    env = world(engine)
+    soft_close_dec(engine, env)
+    before = dec_state(engine, env)
+
+    def refused(*a, **kw):
+        raise JournalRefused("billing_facts_incomplete", "x")
+
+    monkeypatch.setattr(journals, "soft_close_period", refused)
     with Session(engine) as db:
         with pytest.raises(LedgerRefused) as caught:
             opening.apply_opening(db, env.tenant_id, opening_inputs(), apply_inputs(env))
-    assert caught.value.code == "opening_period_not_open" and count_journals(engine, env) == 0
+        db.commit()
+    assert caught.value.code == "opening_period_reclose_refused"
+    assert dec_state(engine, env) == before and count_journals(engine, env) == 0
+
+
+def test_a_locked_period_is_refused_by_name_and_never_reopened(engine):
+    env = world(engine)
+    soft_close_dec(engine, env)
+    with Session(engine) as db:
+        journals.lock_period(
+            db, tenant_id=env.tenant_id, period_id=env.periods["dec25"], actor=env.parties["approver"], now=NOW
+        )
+        db.commit()
+    before = dec_state(engine, env)
+    with Session(engine) as db, pytest.raises(LedgerRefused) as caught:
+        opening.apply_opening(db, env.tenant_id, opening_inputs(), apply_inputs(env))
+    assert caught.value.code == "opening_period_locked"
+    assert dec_state(engine, env) == before and count_journals(engine, env) == 0
+
+
+def test_a_future_opening_period_is_refused_by_name(engine):
+    env = world(engine)
+    with Session(engine) as db:  # the seeded FY2026 February period is FUTURE
+        assert db.get(FiscalPeriod, env.periods[2]).status == PeriodStatus.FUTURE
+    inputs = dataclasses.replace(opening_inputs(), as_of=date(2026, 2, 15), ias8=())
+    with Session(engine) as db, pytest.raises(LedgerRefused) as caught:
+        opening.apply_opening(db, env.tenant_id, inputs, apply_inputs(env))
+    assert caught.value.code == "opening_period_future" and count_journals(engine, env) == 0
+
+
+def test_an_adjustment_opening_period_is_refused_by_name_and_left_alone(engine):
+    env = world(engine, dec_adjustment=True)
+    soft_close_dec(engine, env)
+    before = dec_state(engine, env)
+    with Session(engine) as db, pytest.raises(LedgerRefused) as caught:
+        opening.apply_opening(db, env.tenant_id, opening_inputs(), apply_inputs(env))
+    assert caught.value.code == "opening_period_is_adjustment"
+    assert dec_state(engine, env) == before and count_journals(engine, env) == 0
+
+
+def test_an_already_reopened_period_is_refused_and_left_untouched(engine):
+    env = world(engine)
+    soft_close_dec(engine, env)
+    with Session(engine) as db:
+        accounting.reopen_period(
+            db,
+            scope=TenantScope(env.tenant_id),
+            period_id=env.periods["dec25"],
+            actor_ref="other",
+            approval_reference="other-1",
+            reason="someone else",
+            occurred_at=NOW,
+        )
+        db.commit()
+    before = dec_state(engine, env)
+    assert before[0] == PeriodStatus.REOPENED
+    with Session(engine) as db, pytest.raises(LedgerRefused) as caught:
+        opening.apply_opening(db, env.tenant_id, opening_inputs(), apply_inputs(env))
+    assert caught.value.code == "opening_period_not_open"
+    assert dec_state(engine, env) == before and count_journals(engine, env) == 0
+
+
+def test_a_failure_after_the_reclose_rolls_back_the_post_and_the_reclose(engine):
+    env = world(engine)
+    soft_close_dec(engine, env)
+    with Session(engine) as db:  # January closes: the IAS 8 journal (after the opening and its re-close) must refuse
+        accounting.soft_close_period(
+            db,
+            scope=TenantScope(env.tenant_id),
+            period_id=env.periods[1],
+            evidence=PeriodCloseEvidence((CloseCheck("CHECK1", True, "evidence-1", "e" * 64),)),
+            actor_ref="test",
+            approval_reference="close-1",
+            occurred_at=NOW,
+        )
+        db.commit()
+    before = dec_state(engine, env)
+    with Session(engine) as db:
+        with pytest.raises(LedgerRefused) as caught:
+            opening.apply_opening(db, env.tenant_id, opening_inputs(), apply_inputs(env))
+        db.commit()
+    assert caught.value.code == "ias8_first_period_not_open"
+    assert dec_state(engine, env) == before and count_journals(engine, env) == 0  # reopen, post, re-close all gone
+
+
+def test_the_reopen_door_enforces_its_own_scope(engine):
+    from erp_v2.migration_ledger import period_reopen
+
+    env = world(engine)  # Dec 2025 is OPEN
+    with Session(engine) as db, pytest.raises(LedgerRefused) as caught:
+        period_reopen.reopen_for_opening(
+            db, tenant_id=env.tenant_id, as_of=date(2025, 12, 31), actor=env.parties["approver"],
+            approval_reference="x", now=NOW,
+        )  # fmt: skip
+    assert caught.value.code == "opening_period_not_soft_closed"
+    post_opening(engine, env)
+    soft_close_dec(engine, env)
+    with Session(engine) as db, pytest.raises(LedgerRefused) as caught:
+        period_reopen.reopen_for_opening(
+            db, tenant_id=env.tenant_id, as_of=date(2025, 12, 31), actor=env.parties["approver"],
+            approval_reference="x", now=NOW,
+        )  # fmt: skip
+    assert caught.value.code == "opening_period_reopen_after_opening"
+
+
+def test_the_opening_period_is_not_reopened_once_an_opening_is_posted(engine):
+    env = world(engine)
+    post_opening(engine, env)  # OPEN path
+    soft_close_dec(engine, env)
+    events = dec_state(engine, env)[2]
+    assert post_opening(engine, env) == {"opening": 0, "ias8": 0, "replayed": 2}
+    assert dec_state(engine, env)[2] == events  # no reopen: an opening is already posted
+
+
+# --- lock-fy ---------------------------------------------------------------------------------------------------------
+
+
+def add_nov25(engine, env, *, soft_close=True):
+    """A second FY2025 period (Nov 2025), SOFT_CLOSED by default."""
+    with Session(engine) as db:
+        year = db.scalar(sa.select(FiscalYear).where(FiscalYear.tenant_id == env.tenant_id, FiscalYear.code == "FY25"))
+        nov = FiscalPeriod(
+            tenant_id=env.tenant_id, fiscal_year_id=year.id, period_number=11, name="Nov 2025",
+            start_date=date(2025, 11, 1), end_date=date(2025, 11, 30), is_adjustment=False,
+            status=PeriodStatus.FUTURE,
+        )  # fmt: skip
+        db.add(nov)
+        db.flush()
+        scope = TenantScope(env.tenant_id)
+        accounting.open_period(db, scope=scope, period_id=nov.id, actor_ref="seed", occurred_at=NOW)
+        if soft_close:
+            accounting.soft_close_period(
+                db,
+                scope=scope,
+                period_id=nov.id,
+                evidence=PeriodCloseEvidence((CloseCheck("CHECK1", True, "evidence-1", "e" * 64),)),
+                actor_ref="test",
+                approval_reference="close-1",
+                occurred_at=NOW,
+            )
+        db.commit()
+        return nov.id
+
+
+def fy25_statuses(engine, env):
+    with Session(engine) as db:
+        return sorted(
+            s.value
+            for s in db.scalars(
+                sa.select(FiscalPeriod.status).where(
+                    FiscalPeriod.tenant_id == env.tenant_id, FiscalPeriod.start_date >= date(2025, 1, 1),
+                    FiscalPeriod.end_date <= date(2025, 12, 31),
+                )
+            )
+        )  # fmt: skip
+
+
+def lock_audits(engine, env):
+    with Session(engine) as db:
+        return sorted(
+            db.scalars(
+                sa.select(AuditEvent.action).where(
+                    AuditEvent.tenant_id == env.tenant_id,
+                    AuditEvent.action.in_(("erp.period.locked", "erp.fiscal_year.locked")),
+                )
+            )
+        )
+
+
+def run_lock_fy(engine, env, tmp_path, monkeypatch, *flags, name="L.json", apply_env=True):
+    monkeypatch.setenv("MIGRATION_DATABASE_URL", engine.url.render_as_string(hide_password=False))
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("PLATFORM_DATABASE_URL", raising=False)
+    if apply_env:
+        monkeypatch.setenv("ERP_MIGRATION_LEDGER_APPLY", "1")
+    else:
+        monkeypatch.delenv("ERP_MIGRATION_LEDGER_APPLY", raising=False)
+    receipt = tmp_path / name
+    code = opening_main(["lock-fy", "--tenant-id", str(env.tenant_id), "--fiscal-year", "FY25",
+                         "--actor-party-id", str(env.parties["approver"]), "--receipt", str(receipt),
+                         "--operator-ref", "operator-a", *flags])  # fmt: skip
+    return code, json.loads(receipt.read_text())
+
+
+def test_lock_fy_refuses_unless_every_period_is_soft_closed_and_the_opening_is_posted(engine):
+    from erp_v2.migration_ledger import lock_fy
+
+    env = world(engine)  # Dec 2025 is OPEN, no opening yet
+    add_nov25(engine, env)
+    with Session(engine) as db, pytest.raises(LedgerRefused) as caught:
+        lock_fy.lock_fiscal_year(db, env.tenant_id, "FY25", env.parties["approver"], "REG v1", 2, now=NOW)
+    assert caught.value.code == "fiscal_year_period_not_soft_closed"
+    post_opening(engine, env)  # opening posted, Dec still OPEN
+    with Session(engine) as db, pytest.raises(LedgerRefused) as caught:
+        lock_fy.lock_fiscal_year(db, env.tenant_id, "FY25", env.parties["approver"], "REG v1", 2, now=NOW)
+    assert caught.value.code == "fiscal_year_period_not_soft_closed"
+    soft_close_dec(engine, env)
+    with Session(engine) as db, pytest.raises(LedgerRefused) as caught:
+        lock_fy.lock_fiscal_year(db, env.tenant_id, "FY99", env.parties["approver"], "REG v1", 2, now=NOW)
+    assert caught.value.code == "fiscal_year_not_found"
+    assert fy25_statuses(engine, env) == ["SOFT_CLOSED", "SOFT_CLOSED"] and lock_audits(engine, env) == []
+
+
+def test_lock_fy_refuses_when_the_opening_is_not_posted(engine):
+    from erp_v2.migration_ledger import lock_fy
+
+    env = world(engine)
+    soft_close_dec(engine, env)
+    add_nov25(engine, env)
+    with Session(engine) as db, pytest.raises(LedgerRefused) as caught:
+        lock_fy.lock_fiscal_year(db, env.tenant_id, "FY25", env.parties["approver"], "REG v1", 2, now=NOW)
+    assert caught.value.code == "fiscal_year_opening_not_posted"
+    assert fy25_statuses(engine, env) == ["SOFT_CLOSED", "SOFT_CLOSED"]
+
+
+def test_lock_fy_is_all_or_nothing(engine, monkeypatch):
+    from erp_v2.migration_ledger import lock_fy
+
+    env = world(engine)
+    soft_close_dec(engine, env)
+    add_nov25(engine, env)
+    with Session(engine) as db:  # the opening is posted through the B11 reopen path
+        opening.apply_opening(db, env.tenant_id, opening_inputs(), apply_inputs(env))
+        db.commit()
+    real, calls = journals.lock_period, []
+
+    def second_fails(db, **kw):
+        calls.append(kw["period_id"])
+        if len(calls) == 2:
+            raise JournalRefused("billing_facts_incomplete", "x")
+        return real(db, **kw)
+
+    monkeypatch.setattr(journals, "lock_period", second_fails)
+    with Session(engine) as db:
+        with pytest.raises(LedgerRefused) as caught:
+            lock_fy.lock_fiscal_year(db, env.tenant_id, "FY25", env.parties["approver"], "REG v1", 2, now=NOW)
+        db.commit()
+    assert caught.value.code == "fiscal_year_lock_refused" and len(calls) == 2
+    assert fy25_statuses(engine, env) == ["SOFT_CLOSED", "SOFT_CLOSED"] and lock_audits(engine, env) == []
+
+
+def test_lock_fy_cli_is_dry_run_by_default_and_apply_locks_every_period_with_audit(engine, monkeypatch, tmp_path):
+    env = world(engine)
+    soft_close_dec(engine, env)
+    add_nov25(engine, env)
+    code, out = run_lock_fy(engine, env, tmp_path, monkeypatch, name="n.json")  # not ready: no opening yet
+    assert code == 3 and out["ready"] is False and out["opening_posted"] is False and out["periods"] == 2
+    post_opening(engine, env)
+    code, out = run_lock_fy(engine, env, tmp_path, monkeypatch, name="d.json")  # dry-run: names and counts only
+    assert code == 0 and out["ready"] is True and out["applied"] is False
+    assert out["status_counts"] == {"SOFT_CLOSED": 2} and sorted(out["period_names"]) == ["Dec 2025", "Nov 2025"]
+    assert set(out) == {"mode", "applied", "fiscal_year", "fiscal_year_code", "periods", "expected_periods",
+                        "period_count_matches", "period_names", "status_counts", "not_soft_closed",
+                        "billing_facts_incomplete", "pending_manual_journals", "draft_journals_stranded",
+                        "opening_posted", "ready"}  # fmt: skip
+    assert out["billing_facts_incomplete"] == [] and out["draft_journals_stranded"] == 0
+    assert fy25_statuses(engine, env) == ["SOFT_CLOSED", "SOFT_CLOSED"]  # the dry-run changed nothing
+    # --apply without the environment switch is refused before any receipt or write
+    monkeypatch.delenv("ERP_MIGRATION_LEDGER_APPLY", raising=False)
+    refused = opening_main(["lock-fy", "--tenant-id", str(env.tenant_id), "--fiscal-year", "FY25", "--apply",
+                            "--actor-party-id", str(env.parties["approver"]), "--receipt", str(tmp_path / "x.json"),
+                            "--operator-ref", "operator-a"])  # fmt: skip
+    assert refused == 2 and not (tmp_path / "x.json").exists()
+    assert fy25_statuses(engine, env) == ["SOFT_CLOSED", "SOFT_CLOSED"]
+    # --apply needs the approval reference and the period count
+    code, out = run_lock_fy(engine, env, tmp_path, monkeypatch, "--apply", name="noref.json")
+    assert code == 2 and out["refusal"] == "lock_fy_approval_and_period_count_required"
+    code, out = run_lock_fy(
+        engine,
+        env,
+        tmp_path,
+        monkeypatch,
+        "--apply",
+        "--approval-ref",
+        "REG v9",
+        "--expect-periods",
+        "12",
+        name="n12.json",
+    )
+    assert code == 2 and out["refusal"] == "fiscal_year_period_count_differs"
+    assert fy25_statuses(engine, env) == ["SOFT_CLOSED", "SOFT_CLOSED"]
+    good = ["--apply", "--approval-ref", "REG v9", "--expect-periods", "2"]
+    code, out = run_lock_fy(engine, env, tmp_path, monkeypatch, *good, name="a.json")
+    assert code == 0 and out["applied"] is True and out["locked"] == 2 and out["approval_reference"] == "REG v9"
+    assert fy25_statuses(engine, env) == ["LOCKED", "LOCKED"]
+    assert lock_audits(engine, env) == ["erp.fiscal_year.locked", "erp.period.locked", "erp.period.locked"]
+    with Session(engine) as db:  # the approval is recorded on the year event, each period event and a3's lock events
+        for details in db.scalars(
+            sa.select(AuditEvent.details).where(
+                AuditEvent.tenant_id == env.tenant_id,
+                AuditEvent.action.in_(("erp.period.locked", "erp.fiscal_year.locked")),
+            )
+        ):
+            assert details["approval_reference"] == "REG v9"
+        locks = db.scalars(
+            sa.select(PeriodEvent.approval_reference).where(
+                PeriodEvent.tenant_id == env.tenant_id, PeriodEvent.event_kind == "lock"
+            )
+        ).all()
+        assert len(locks) == 2 and all(x.endswith(":REG v9") for x in locks)
+    code, out = run_lock_fy(engine, env, tmp_path, monkeypatch, *good, name="again.json")  # nothing left to lock
+    assert code == 2 and out["refusal"] == "fiscal_year_period_not_soft_closed"
 
 
 def test_provenance_is_insert_only(engine):
@@ -1409,7 +1808,13 @@ def seed_cli_legacy(engine, env):
 def import_receipt_file(tmp_path, cutoff="2025-12-31", **over):
     """A FIXTURE importer execute receipt in the shape #74 (B-13, history cutoff) emits: ``history_cutoff`` section
     with the ISO date. Replace by a real receipt once #74 lands."""
-    body = {"kind": "execute", "dry_run": False, "complete": True, "history_cutoff": {"history_cutoff": cutoff}}
+    body = {
+        "kind": "execute",
+        "dry_run": False,
+        "complete": False,  # DR11 A: incomplete by design; the opening needs ledger_complete only
+        **ledger_receipt_fields(),
+        "history_cutoff": {"history_cutoff": cutoff},
+    }
     body.update(over)
     path = tmp_path / "import-receipt.json"
     write(path, body)
@@ -1563,7 +1968,11 @@ def test_opening_requires_the_import_receipt_and_its_cutoff_equal_to_the_opening
     for name, over, refusal in (
         ("dry", {"dry_run": True}, "invalid_import_receipt"),
         ("kind", {"kind": "plan"}, "invalid_import_receipt"),
-        ("incomplete", {"complete": False}, "import_receipt_incomplete"),
+        ("ledger_incomplete", {"ledger_complete": False}, "import_receipt_ledger_incomplete"),
+        ("old_receipt", {"ledger_complete": None, "exceptions_sha256": None}, "import_receipt_ledger_incomplete"),
+        ("no_sha", {"exceptions_sha256": None}, "import_receipt_exceptions_sha_missing"),
+        ("edited_checks", {"ledger_checks": None}, "import_receipt_ledger_checks_inconsistent"),
+        ("edited_sha", {"exceptions_sha256": "0" * 64}, "import_receipt_exceptions_sha_inconsistent"),
         ("nocutoff", {"history_cutoff": None}, "import_receipt_history_cutoff_missing"),
     ):
         code, out = plan(tmp_path / name, receipt_over=over)
@@ -1578,6 +1987,139 @@ def test_opening_requires_the_import_receipt_and_its_cutoff_equal_to_the_opening
                          "--import-receipt", str(import_receipt_file(tmp_path)), "--operator-ref", "o"])  # fmt: skip
     assert code == 2 and json.loads(out.read_text())["refusal"] == "invalid_as_of"
     assert count_journals(engine, env) == 0
+
+
+def dr11a_receipt(directory, *, ledger_exception=False, non_ledger_exception=True, cutoff="2025-12-31"):
+    """An importer EXECUTE receipt built from the importer's own DR11 A functions: incomplete by design
+    (`complete` false), ledger-complete unless a LEDGER-family row exception is seeded."""
+    from dataclasses import dataclass, field
+
+    from erp_v2.importer import ledger_complete as lc
+    from erp_v2.importer.executor import RowException
+
+    @dataclass
+    class Rep:
+        destination_table: str
+        read: int = 10
+        history_cutoff: str | None = None
+        history_cutoff_source: int | None = None
+        history_cutoff_excluded: int = 10
+        history_cutoff_undated: int = 0
+        history_cutoff_unit_refused: int = 0
+        history_cutoff_straddle_excluded: int = 0
+        exceptions: list = field(default_factory=list)
+
+        @property
+        def complete(self) -> bool:
+            return not self.exceptions
+
+    reports = []
+    for table in sorted(lc.LEDGER_FAMILY):
+        rep = Rep(table)
+        if table in lc.CUTOFF_TABLES:
+            rep.history_cutoff, rep.history_cutoff_source = cutoff, 20
+        reports.append(rep)
+    exceptions = []
+    if ledger_exception:
+        row = RowException("gl.journal_entry_line", "L1", "account_id", "no account id-map entry for source value")
+        reports[-1].exceptions.append(row)
+        exceptions.append(row)
+    non_executable = []
+    if non_ledger_exception:
+        exceptions.append(RowException("ap.supplier_invoice_line", "A1", "total", "total_mismatch_after_transform"))
+        non_executable = ["mod_tax.tax_returns"]  # a blocked non-ledger spec
+    checks = lc.ledger_checks(
+        dry_run=False, history_cutoff=cutoff, reports=reports, non_executable=non_executable, unsupplied=[],
+        parent_blocked=[], transition_outcomes=(), proven_no_posted_lines=set(), cutoff_side_error=None,
+        cutoff_sections={"straddlers": {"side_file": "r.straddlers.json"}, "subkobo": {"side_file": "r.subkobo.json"}},
+        cutoff_side_sha=SHA, itemised_file_written=True, refusal_sources_incomplete=False, destination_not_empty=False,
+    )  # fmt: skip
+    body = {
+        "kind": "execute", "dry_run": False, "complete": False, "ledger_complete": lc.ledger_complete(checks),
+        "ledger_checks": checks, "history_cutoff": cutoff,
+        "exceptions": [
+            {"source_table": e.source_table, "source_key": e.source_key, "column": e.column, "reason": e.reason}
+            for e in exceptions
+        ],
+        "specs_skipped_non_executable": non_executable, "specs_skipped_unsupplied_run_constants": [],
+        "specs_skipped_parent_not_imported": [],
+        "exceptions_sha256": lc.exceptions_sha256(
+            exceptions, non_executable=non_executable, unsupplied=[], parent_blocked=[]
+        ),
+    }  # fmt: skip
+    path = directory / "dr11a-import-receipt.json"  # not the name cli_files() writes its default fixture to
+    write(path, body)
+    return path, body
+
+
+def test_dr11a_a_non_ledger_exception_still_posts_the_opening_and_a_ledger_exception_refuses_before_any_write(
+    engine, monkeypatch, tmp_path, legacy_schema
+):
+    env = world(engine)
+    seed_cli_legacy(engine, env)
+    url = engine.url.render_as_string(hide_password=False)
+
+    def dsn():
+        monkeypatch.setenv("MIGRATION_DATABASE_URL", url)
+        monkeypatch.setenv("LEGACY_DATABASE_URL", url)
+        monkeypatch.delenv("DATABASE_URL", raising=False)
+
+    # a ledger row exception: ledger_complete is false, so gen-tb and plan refuse BEFORE any database access or write
+    refused = tmp_path / "refused"
+    refused.mkdir()
+    bad_path, bad = dr11a_receipt(refused, ledger_exception=True)
+    assert bad["ledger_complete"] is False and bad["ledger_checks"]["ledger_reports_complete"] is False
+    monkeypatch.delenv("MIGRATION_DATABASE_URL", raising=False)
+    monkeypatch.delenv("LEGACY_DATABASE_URL", raising=False)
+    out = refused / "tb.json"
+    assert opening_main(["gen-tb", "--tenant-id", str(env.tenant_id), "--as-of", "2025-12-31", "--receipt", str(out),
+                         "--import-receipt", str(bad_path), "--operator-ref", "operator-a"]) == 2  # fmt: skip
+    assert json.loads(out.read_text())["refusal"] == "import_receipt_ledger_incomplete"
+    assert count_journals(engine, env) == 0
+
+    # a non-ledger exception and a blocked non-ledger spec: `complete` is false, ledger_complete true, the opening posts
+    good_dir = tmp_path / "good"
+    good_dir.mkdir()
+    good_path, good = dr11a_receipt(good_dir)
+    assert good["complete"] is False and good["ledger_complete"] is True
+    assert all(v is True for v in good["ledger_checks"].values())
+    base = [*cli_files(good_dir, env, [])[:-2], "--import-receipt", str(good_path)]
+    dsn()
+    plan_receipt = good_dir / "plan.json"
+    assert opening_main(["plan", *base, "--receipt", str(plan_receipt), "--operator-ref", "operator-a"]) == 0
+    plan = json.loads(plan_receipt.read_text())
+    assert plan["import_exceptions_sha256"] == good["exceptions_sha256"]  # shown in the plan receipt
+    assert count_journals(engine, env) == 0
+
+    # the plan sha binds the exceptions sha: the same receipt facts with another exceptions sha plan differently
+    other_dir = tmp_path / "other"
+    other_dir.mkdir()
+    other_path, other = dr11a_receipt(other_dir, non_ledger_exception=False)
+    assert other["ledger_complete"] is True and other["exceptions_sha256"] != good["exceptions_sha256"]
+    other_base = [*cli_files(other_dir, env, [])[:-2], "--import-receipt", str(other_path)]
+    dsn()
+    other_plan = other_dir / "plan.json"
+    assert opening_main(["plan", *other_base, "--receipt", str(other_plan), "--operator-ref", "operator-a"]) == 0
+    assert json.loads(other_plan.read_text())["plan_sha256"] != plan["plan_sha256"]
+
+    # apply refuses a plan that was made against another exceptions sha, and writes nothing
+    monkeypatch.setenv("ERP_MIGRATION_LEDGER_APPLY", "1")
+    dsn()
+    mismatch = ["apply", *other_base, "--plan-receipt", str(plan_receipt), "--approved-plan-sha256", plan["plan_sha256"],
+                "--operator-ref", "operator-b", "--apply", "--receipt", str(tmp_path / "mismatch.json")]  # fmt: skip
+    assert opening_main(mismatch) == 2
+    assert json.loads((tmp_path / "mismatch.json").read_text())["refusal"] == "import_exceptions_sha256_mismatch"
+    assert count_journals(engine, env) == 0
+
+    # the matching apply posts the opening
+    dsn()
+    receipt = tmp_path / "applied.json"
+    apply_args = ["apply", *base, "--plan-receipt", str(plan_receipt), "--approved-plan-sha256", plan["plan_sha256"],
+                  "--operator-ref", "operator-b", "--apply", "--receipt", str(receipt)]  # fmt: skip
+    assert opening_main(apply_args) == 0, receipt.read_text()
+    applied = json.loads(receipt.read_text())
+    assert applied["applied"]["opening"] == 1 and applied["import_exceptions_sha256"] == good["exceptions_sha256"]
+    assert count_journals(engine, env) == 1
 
 
 def test_opening_cli_refuses_an_untied_tb_before_touching_the_database(engine, monkeypatch, tmp_path):

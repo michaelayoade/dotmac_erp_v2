@@ -117,6 +117,7 @@ def derive(
     v2_opening_net_credit: Decimal,
     ap_positions: Decimal,
     late_out: dict[str, Any] | None = None,
+    carried_out: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """The sealed input body and the counts-only report. Pure: refuses rather than guesses.
 
@@ -203,6 +204,7 @@ def derive(
     # 3. one item set per carried invoice (zero-tax ones as a zero position)
     items: list[dict[str, Any]] = []
     credit_mismatch = 0
+    carried_meta: dict[str, tuple[UUID, bool, list[tuple[str, Decimal, TaxInfo]]]] = {}
     for c in sorted(carried, key=lambda x: str(x.document_id)):
         invoice = data.invoices.get(c.invoice_key)
         if invoice is None:
@@ -221,6 +223,7 @@ def derive(
         }
         if not tax_by:
             tax_by = {NO_TREATMENT: (ZERO, TaxInfo("", None, None))}
+        carried_meta[c.invoice_key] = (c.document_id, consistent, [(n, *tax_by[n]) for n in sorted(tax_by)])
         for name in sorted(tax_by):
             tax, info = tax_by[name]
             attributable = consistent and c.invoice_key not in unattributable
@@ -272,6 +275,13 @@ def derive(
         "credit_note_applied_invoices": len(credit_applied & carried_keys),
     }
     residue_sha = canonical_sha(residue)
+    # G2c: the sealed per-(key, treatment) carried remainder by the SAME rule as a late invoice. The extract refuses
+    # unless the rows sum to the carried remaining its own GL tie already holds, so the figures cannot be a plug.
+    carried_rows = _carried_rows(carried_meta, remaining, derived_by)
+    if sum((Decimal(r["remainder"]) for r in carried_rows), ZERO) != carried_remaining:
+        refuse("carried_remainders_untied")
+    if carried_out is not None:
+        carried_out["rows"] = carried_rows
     if late_out is not None:
         late_out.update(
             _late_body(
@@ -306,7 +316,7 @@ def derive(
     return body, report
 
 
-LATE_VERSION = 1
+LATE_VERSION = 2  # G2c: v2 adds the sealed ``carried`` section (no v1 file was ever produced)
 
 
 def _late_body(
@@ -402,6 +412,65 @@ def _late_body(
     return {"version": LATE_VERSION, "tenant_id": str(tenant_id), "items": items}
 
 
+def _carried_rows(
+    meta: dict[str, tuple[UUID, bool, list[tuple[str, Decimal, TaxInfo]]]],
+    remaining: dict[str, Decimal],
+    derived_by: dict[tuple[str, str], list[Decimal]],
+) -> list[dict[str, Any]]:
+    """One row per carried (key, treatment): consistent invoice = tax less its derived reclass; inconsistent = the whole
+    remaining on the first row, zero on the others (the rule ``_late_body`` uses for a late invoice)."""
+    rows = []
+    for key in sorted(meta):
+        document_id, consistent, treatments = meta[key]
+        for index, (name, tax, info) in enumerate(treatments):
+            remainder = (
+                tax - sum(derived_by.get((key, name), []), ZERO)
+                if consistent
+                else (remaining.get(key, ZERO) if index == 0 else ZERO)
+            )
+            rows.append(
+                {
+                    "legacy_key": key,
+                    "document_id": str(document_id),
+                    "treatment": name,
+                    "tax": fmt(tax),
+                    "remainder": fmt(remainder),
+                    "deferral_account": info.deferral if tax != 0 else None,
+                    "current_account": info.current if tax != 0 else None,
+                }
+            )
+    return rows
+
+
+def finalize_late(
+    late_body: dict[str, Any], carried_rows: list[dict[str, Any]], items_body: dict[str, Any]
+) -> dict[str, Any]:
+    """LATE.json v2: the late items plus the ``carried`` section. ``deferred`` and ``e38_reason`` are exactly what
+    ``vat_opening.derive`` gives the matching (override-applied) ITEMS.json item; ITEMS.json itself is untouched."""
+    parsed = vat_opening.parse(seal(items_body)[0])
+    state: dict[tuple[str, str], tuple[Decimal | None, str | None, str | None]] = {}
+    for item in parsed["items"]:
+        deferred, reason = vat_opening.derive(item)
+        override = item["finance_override"]
+        state[(str(item["document_id"]), item["treatment"])] = (
+            deferred,
+            reason,
+            None if override is None else override["evidence_sha256"],
+        )
+    out = []
+    for row in carried_rows:
+        deferred, reason, sha = state[(row["document_id"], row["treatment"])]
+        out.append(
+            {
+                **row,
+                "deferred": None if deferred is None else fmt(deferred),
+                "e38_reason": reason,
+                "finance_override_sha256": sha,
+            }
+        )
+    return {**late_body, "version": LATE_VERSION, "carried": out}
+
+
 def _tax_by(invoice: Invoice, data: Legacy, treatment) -> dict[str, tuple[Decimal, TaxInfo]]:
     """The deferrable tax of an invoice per treatment (the one code path for carried, late and credit-note items)."""
     tax_by: dict[str, tuple[Decimal, TaxInfo]] = {}
@@ -424,8 +493,15 @@ def _loadable(item: dict[str, Any]) -> bool:
     return vat_opening.derive(parsed)[1] is None
 
 
-def apply_overrides(body: dict[str, Any], raw: bytes) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Finance's overrides: a separate, named input with evidence. An override that matches no item refuses."""
+def apply_overrides(
+    body: dict[str, Any], raw: bytes, *, remainders: dict[tuple[str, str], Decimal]
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Finance's overrides: a separate, named input with evidence. An override that matches no item refuses.
+
+    G2c (M1, as v2489): an override may only re-attribute within its key. ``remainders`` are the sealed carried
+    remainders per (document id, treatment); per (key, deferral account) the overridden deferral must equal them
+    (``override_difference_nonzero``) and every E38 row of a named key must be named (``override_key_incomplete``).
+    Required: the guard cannot be omitted."""
     doc = strict_json(raw)
     if not isinstance(doc, dict) or set(doc) != {"version", "named_by", "overrides"} or doc["version"] != 1:
         refuse("invalid_overrides")
@@ -452,6 +528,27 @@ def apply_overrides(body: dict[str, Any], raw: bytes) -> tuple[dict[str, Any], d
             "evidence_sha256": sha_text(entry["evidence_sha256"], "invalid_overrides"),
             "ref": text(entry["ref"], "invalid_overrides"),
         }
+    from erp_v2.billing_gl import late_bases  # lazy: late_bases imports this module
+
+    documents = {doc for doc, _ in seen}
+    for doc, treatment in index:
+        if doc in documents and (doc, treatment) not in seen and not _loadable(index[(doc, treatment)]):
+            refuse("override_key_incomplete")
+    rows = []
+    for doc, treatment in sorted(seen):
+        item = index[(doc, treatment)]
+        if (doc, treatment) not in remainders:
+            refuse("override_unmatched")
+        rows.append(
+            (
+                "carried",
+                doc,
+                item["deferral_account"],
+                Decimal(item["finance_override"]["deferred"]),
+                remainders[(doc, treatment)],
+            )
+        )
+    late_bases.refuse_unbalanced(rows, "override_difference_nonzero")
     return body, {"named_by": named_by, "count": len(seen), "sha256": hashlib.sha256(raw).hexdigest()}
 
 
@@ -527,7 +624,12 @@ def late_report(body: dict[str, Any], residue: dict[str, Any]) -> dict[str, Any]
     invoices = [i for i in body["items"] if i["basis_kind"] == "late_invoice"]
     cn_total = sum((Decimal(i["journal_1455"]) for i in notes), ZERO)
     inv_total = sum((Decimal(i["remainder"]) for i in invoices), ZERO)
+    carried = body.get("carried", [])
     return {
+        "carried_rows": len(carried),
+        "carried_loadable": sum(1 for r in carried if r["deferred"] is not None),
+        "carried_e38": sum(1 for r in carried if r["deferred"] is None),
+        "carried_remainder_total": fmt(sum((Decimal(r["remainder"]) for r in carried), ZERO)),
         "credit_notes": len({i["legacy_key"] for i in notes}),
         "credit_note_1455_debit_total": fmt(cn_total),
         "late_invoices": len({i["legacy_key"] for i in invoices}),
@@ -795,6 +897,7 @@ def main(argv: list[str] | None = None) -> int:
             ap_positions = read_ap_positions(db, tenant, data.deferral_accounts)
             db.rollback()
         late_body: dict[str, Any] = {}
+        carried_out: dict[str, Any] = {}
         body, report = derive(
             tenant,
             carried,
@@ -803,6 +906,7 @@ def main(argv: list[str] | None = None) -> int:
             v2_opening_net_credit=v2_opening,
             ap_positions=ap_positions,
             late_out=late_body if fd_late is not None else None,
+            carried_out=carried_out,
         )
         base = {
             "cutoff": cutoff.isoformat(),
@@ -818,7 +922,11 @@ def main(argv: list[str] | None = None) -> int:
             raise _Acknowledge
         overrides = None
         if args.overrides:
-            body, overrides = apply_overrides(body, args.overrides.read_bytes())
+            body, overrides = apply_overrides(
+                body,
+                args.overrides.read_bytes(),
+                remainders={(r["document_id"], r["treatment"]): Decimal(r["remainder"]) for r in carried_out["rows"]},
+            )
         data_bytes, sha = seal(body)
         with Session(dest) as db:  # the preview runs the same two gates as the real plan, from the destination
             db.execute(sa.text("SET TRANSACTION READ ONLY"))
@@ -833,6 +941,7 @@ def main(argv: list[str] | None = None) -> int:
         os.write(fd_out, data_bytes)
         late = None
         if fd_late is not None:
+            late_body = finalize_late(late_body, carried_out["rows"], body)
             late_body = {**late_body, "installation_id": capture[0], "source_system": capture[1]}
             late_bytes, late_sha = seal(late_body)
             os.write(fd_late, late_bytes)

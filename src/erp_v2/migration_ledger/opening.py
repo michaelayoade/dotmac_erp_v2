@@ -27,7 +27,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
-from typing import Any, Final
+from typing import Any, Final, NamedTuple
 from uuid import UUID, uuid5
 
 import sqlalchemy as sa
@@ -36,6 +36,7 @@ from sqlalchemy.orm import Session
 from erp_v2.migration_ledger import models as m
 from erp_v2.migration_ledger.common import (
     OPENING_PERIOD,
+    SHA_RE,
     ZERO,
     canonical_sha,
     day,
@@ -80,6 +81,7 @@ class OpeningInputs:
     ias8_sha256: str
     recomputed_tb_sha256: str  # canonical sha of the TB generated from the legacy snapshot (mandatory binding)
     import_receipt_sha256: str  # sha of the importer execute receipt whose history cutoff equals ``as_of`` (B-13)
+    import_exceptions_sha256: str  # the receipt's ``exceptions_sha256``: exactly what did not land (DR11 A)
 
 
 # --- parsing ---------------------------------------------------------------------------------------------------
@@ -166,19 +168,44 @@ def require_declared_tb_matches(declared: dict[str, Decimal], generated: dict[st
         refuse("opening_tb_differs_from_legacy", "regenerate the TB with gen-tb; never declare one that differs")
 
 
-def parse_import_receipt(raw: object) -> date:
-    """The history cutoff of the B-13 importer EXECUTE receipt (applied and complete). ``history_cutoff`` is read as an
-    ISO date string or as the receipt section ``{"history_cutoff": "<date>", ...}`` (the shape #74 emits today)."""
+class ImportReceiptFacts(NamedTuple):
+    """What the opening and attribution tools take from an importer execute receipt (DR11 option A)."""
+
+    cutoff: date
+    exceptions_sha256: str
+
+
+def parse_import_receipt(raw: object) -> ImportReceiptFacts:
+    """The history cutoff and ``exceptions_sha256`` of an applied, LEDGER-COMPLETE B-13 importer execute receipt.
+
+    DR11 option A: ``ledger_complete`` (strict boolean) replaces ``complete`` as the precondition; ``complete`` is not
+    read at all, and a receipt without the new fields (an old one) is refused: there is no fallback. The receipt must
+    also carry ``ledger_checks`` (exactly the check keys, all true) and an ``exceptions_sha256`` that matches its own
+    ``exceptions`` and blocked-spec lists.
+    ``history_cutoff`` is read as an ISO date string or as the receipt section ``{"history_cutoff": "<date>", ...}``
+    (the shape #74 emits today)."""
     if not isinstance(raw, dict) or raw.get("kind") != "execute" or raw.get("dry_run") is not False:
         refuse("invalid_import_receipt", "an applied importer execute receipt is required")
-    if raw.get("complete") is not True:
-        refuse("import_receipt_incomplete")
+    if raw.get("ledger_complete") is not True:
+        refuse("import_receipt_ledger_incomplete")
     cutoff = raw.get("history_cutoff")
     if isinstance(cutoff, dict):
         cutoff = cutoff.get("history_cutoff")
     if not isinstance(cutoff, str):
         refuse("import_receipt_history_cutoff_missing")
-    return day(cutoff, "import_receipt_history_cutoff_invalid")
+    exceptions_sha = raw.get("exceptions_sha256")
+    if not isinstance(exceptions_sha, str) or not SHA_RE.fullmatch(exceptions_sha):
+        refuse("import_receipt_exceptions_sha_missing")
+    # Tamper evidence (defence in depth; the opening proof recomputed from legacy stays the real control): the
+    # receipt's verdict must be backed by its own checks, and its sha by its own exception list.
+    from erp_v2.importer import ledger_complete as lc
+
+    checks = raw.get("ledger_checks")
+    if not isinstance(checks, dict) or set(checks) != set(lc.CHECK_KEYS) or any(v is not True for v in checks.values()):
+        refuse("import_receipt_ledger_checks_inconsistent")
+    if lc.exceptions_sha256_from_receipt(raw) != exceptions_sha:
+        refuse("import_receipt_exceptions_sha_inconsistent")
+    return ImportReceiptFacts(day(cutoff, "import_receipt_history_cutoff_invalid"), exceptions_sha)
 
 
 def require_as_of_matches_cutoff(as_of: date, cutoff: date) -> None:
@@ -242,6 +269,8 @@ def require_proof(proof: dict[str, Any]) -> None:
 
 
 def plan_sha256(inputs: OpeningInputs, proof: dict[str, Any]) -> str:
+    if not SHA_RE.fullmatch(inputs.import_exceptions_sha256):
+        refuse("import_receipt_exceptions_sha_missing")
     return canonical_sha(
         {
             "as_of": inputs.as_of.isoformat(),
@@ -250,6 +279,7 @@ def plan_sha256(inputs: OpeningInputs, proof: dict[str, Any]) -> str:
             "ias8_sha256": inputs.ias8_sha256,
             "recomputed_tb_sha256": inputs.recomputed_tb_sha256,
             "import_receipt_sha256": inputs.import_receipt_sha256,
+            "import_exceptions_sha256": inputs.import_exceptions_sha256,
             "proof": proof,
         }
     )
@@ -368,6 +398,7 @@ def _post(
     reference: str,
     lines: list[tuple[UUID, Decimal, Decimal]],
     now: datetime,
+    reopen_token: UUID | None = None,
 ) -> UUID:
     from dotmac_accounting import service as accounting
     from dotmac_accounting.contracts import CreateJournal, JournalKind, JournalLineInput, JournalStatus, SourceIdentity
@@ -417,6 +448,7 @@ def _post(
             idempotency_key=f"{key}:post",
             idempotency_expires_at=None,
             posted_at=now,
+            reopen_token=reopen_token,
         )
     if journal.status != JournalStatus.POSTED:
         refuse("journal_not_posted")
@@ -471,6 +503,43 @@ def _record(
 # not in the opening journal; the per-currency ties (``control_ties_per_currency``) and the B-14 holding depend on it.
 
 
+def _reopen_for_opening(db: Session, tenant: UUID, as_of: date, apply: ApplyInputs, now: datetime) -> UUID:
+    from erp_v2.journals import service as journals
+    from erp_v2.migration_ledger import period_reopen
+
+    try:
+        _period_id, token = period_reopen.reopen_for_opening(
+            db,
+            tenant_id=tenant,
+            as_of=as_of,
+            actor=apply.approver_party_id,
+            approval_reference=apply.plan_sha256,  # the approved opening plan sha
+            now=now,
+        )
+        return token
+    except journals.JournalRefused as exc:
+        refuse("opening_period_reopen_refused", exc.code)
+
+
+def _reclose_after_opening(db: Session, tenant: UUID, period, apply: ApplyInputs, now: datetime) -> None:
+    """ERP's own soft-close (billing facts + no pending manual journals + a Finance review reference = the plan sha)."""
+    from erp_v2.journals import service as journals
+
+    try:
+        status = journals.soft_close_period(
+            db,
+            tenant_id=tenant,
+            period_id=period.id,
+            actor=apply.approver_party_id,
+            review_ref=apply.plan_sha256,
+            now=now,
+        )
+    except journals.JournalRefused as exc:
+        refuse("opening_period_reclose_refused", exc.code)
+    if status != "SOFT_CLOSED":
+        refuse("opening_period_reclose_refused", "status")
+
+
 def apply_opening(db: Session, tenant: UUID, inputs: OpeningInputs, apply: ApplyInputs) -> dict[str, Any]:
     """Post the opening journal, then each IAS 8 journal. Everything is refused unless the proof holds; a repeat is a
     replay. Runs in one SAVEPOINT: a refusal leaves no row and no journal."""
@@ -492,8 +561,19 @@ def apply_opening(db: Session, tenant: UUID, inputs: OpeningInputs, apply: Apply
         period = _period_for(db, tenant, inputs.as_of)
         if period.is_adjustment:
             refuse("opening_period_is_adjustment")
-        if period.status != PeriodStatus.OPEN and not state["opening_posted"]:
-            refuse("opening_period_not_open", "open the period, post, then soft-close and lock it")
+        reopen_token = None
+        if not state["opening_posted"]:
+            if period.status == PeriodStatus.SOFT_CLOSED:
+                # B11: the importer lands legacy SOFT_CLOSED periods as SOFT_CLOSED. Reopen exactly this period, only
+                # now (no opening posted yet), inside this savepoint; it is re-closed below, so a failure anywhere
+                # rolls the reopen back with everything else.
+                reopen_token = _reopen_for_opening(db, tenant, inputs.as_of, apply, now)
+            elif period.status == PeriodStatus.LOCKED:
+                refuse("opening_period_locked", "a locked period is never reopened")
+            elif period.status == PeriodStatus.FUTURE:
+                refuse("opening_period_future", "open the period first")
+            elif period.status != PeriodStatus.OPEN:
+                refuse("opening_period_not_open")
         have = existing(db, tenant)
         if not state["opening_posted"]:
             lines = [
@@ -514,6 +594,7 @@ def apply_opening(db: Session, tenant: UUID, inputs: OpeningInputs, apply: Apply
                 reference=apply.evidence_ref[:255],
                 lines=lines,
                 now=now,
+                reopen_token=reopen_token,
             )
             _record(
                 db,
@@ -529,6 +610,9 @@ def apply_opening(db: Session, tenant: UUID, inputs: OpeningInputs, apply: Apply
                 now=now,
             )
             posted["opening"] = 1
+            if reopen_token is not None:
+                _reclose_after_opening(db, tenant, period, apply, now)
+                posted["period_reopened"] = 1
         else:
             posted["replayed"] += 1
         for item in inputs.ias8:
