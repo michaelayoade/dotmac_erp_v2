@@ -195,8 +195,8 @@ def test_a_credit_takes_the_oldest_open_invoice_that_can_absorb_it_and_the_relea
     gap_item(late, "held:1400:NGN:cn-g2", cust, "-12.00", origin=f"{CN_PREFIX}cn-g2", reason="ar_unapplied_credit_note")
     legacy = legacy_of(doc("cn-g2", cust, "30.00", "5.00", credit=True), doc("late-inv-g2", cust, "107.50"))
     result = plan(late, legacy)
-    assert [(r.kind, r.legacy_key, r.code) for r in result.refused] == [
-        ("debit", "late-inv-g2", "late_item_already_recorded")
+    assert result.refused == [] and [(n.kind, n.legacy_key, n.reason) for n in result.not_releasable] == [
+        ("debit", "late-inv-g2", "already_recorded")
     ]
     (entry,) = result.entries
     facts, command = entry.envelope["facts"], entry.envelope["command"]
@@ -711,7 +711,7 @@ def test_the_legacy_reader_derives_identity_residual_and_recorded_tax(engine, le
     with legacy_engine(engine).connect() as conn:
         conn.execute(sa.text("SET TRANSACTION READ ONLY"))
         facts = late_legacy.read(conn, org, date(2026, 1, 31), {}, {inv, note})
-        wrong = late_legacy.read(conn, other, date(2026, 1, 31), {}, {inv, note})
+        wrong = late_legacy.read(conn, other, date(2026, 1, 31), {}, set())
         conn.rollback()
     d, n = facts.docs[inv], facts.docs[note]
     assert (d.number, d.customer_key, d.total, d.residual, d.tax_total, d.is_credit_note) == (

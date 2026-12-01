@@ -242,8 +242,6 @@ def release_once(
         command = unseal(
             db, tenant, key=key, item_id=item.exception.id, party=item.party, command=command, expected_seal=seal_sha256
         )
-    elif getattr(adapter, "requires_seal", False):
-        refuse("owner_command_unsealed", "this owner takes only a sealed command from late-commands plan")
     elif _sealed(command):
         refuse("seal_sha_required", "a sealed owner command is released with the approved seal sha")
     if getattr(adapter, "uses_actor", False):
@@ -253,6 +251,8 @@ def release_once(
         if "actor_ref" in command:
             refuse("invalid_owner_command", "actor_ref is not part of the owner command file")
         command = {**command, "actor_ref": str(actor_party_id)}
+    if seal_sha256 is None and getattr(adapter, "requires_seal", False):
+        refuse("owner_command_unsealed", "this owner takes only a sealed command from late-commands plan")
     extra: dict[str, Any] = {}
     if getattr(adapter, "wants_context", False):
         extra = {"context": ReleaseContext(on_date, now, operator)}
