@@ -19,6 +19,21 @@ postable account that is not a control or tax-role account:
 | `migration.holding_account.1410` | Staff-loan migration clearing |
 | `migration.writeoff_offset_codes` | empty = any postable non-control, non-tax-role, non-holding account |
 
+### The holding accounts are settings with defaults (DR6/B5)
+
+Each `migration.holding_account.<code>` is also a tenant setting (domain `accounting_policy`) whose default is the name in
+the table above. The value used is, in order: the run-spec param, else the tenant setting, else that default. So:
+
+- if the default names exist after the import, nothing needs configuring;
+- otherwise Finance maps each key to an **existing** account, through `python -m erp_v2.billing_gl.settings_cli` (see
+  `docs/billing-gl-mapper.md`) or a run-spec param. The CLI applies the same check as the plan: exactly one active, postable
+  account that is not a control, tax-role or prepayment account, shared only where allowed;
+- nothing here ever creates an account, and a key that resolves to nothing usable refuses `holding_account_invalid`
+  (the key is named in the detail). An unreadable stored value refuses instead of degrading to the default.
+
+The resolved accounts are in the plan body, so the plan sha binds them: a setting changed between plan and apply fails the
+binding. `ar.prepayment_liability_account` has no run-spec override; it is mapped only through the settings CLI.
+
 Runtime kernel settings (`erp_v2/ledger_settings.py`, domain `accounting_policy`): `ar.prepayment_liability_account`
 (default "Customer prepayments"), `ar.prepaid_funding_account` (unset: T6). Other sharing refuses `holding_account_invalid`.
 
