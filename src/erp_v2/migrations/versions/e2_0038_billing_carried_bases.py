@@ -22,7 +22,7 @@ from alembic import op
 
 from erp_v2.billing_gl.models import CARRIED_BASES_TABLE, LATE_LOADS_TABLE
 
-revision = "e2_0038_billing_vat_carried_bases"
+revision = "e2_0038_billing_carried_bases"
 down_revision = "e2_0037_billing_v7_dispositions"
 branch_labels = None
 depends_on = None

@@ -271,7 +271,7 @@ def test_downgrade_refuses_while_a_v7_skip_row_or_evidence_exists(engine):
         assert (
             c.scalar(
                 sa.text("SELECT count(*) FROM alembic_version WHERE version_num = :v"),
-                {"v": "e2_0038_billing_vat_carried_bases"},
+                {"v": "e2_0038_billing_carried_bases"},
             )
             == 1
         )
@@ -339,7 +339,7 @@ def test_the_carried_bases_downgrade_refuses_while_rows_exist(engine):
         assert (
             c.scalar(
                 sa.text("SELECT count(*) FROM alembic_version WHERE version_num = :v"),
-                {"v": "e2_0038_billing_vat_carried_bases"},
+                {"v": "e2_0038_billing_carried_bases"},
             )
             == 1
         )

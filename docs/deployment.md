@@ -385,7 +385,7 @@ this does not authorize adjusting balances or switching traffic.
   when an R8 late item is planned: `vat-extract ... --late-out LATE.json`, then `vat-late-bases plan|apply` (migration
   role, `ERP_BILLING_GL_VAT_LATE_APPLY=1`), then per item `holding release --actor-party-id <opening_late_item_recorder
   holder>`; `vat-tie` proves the deferral tie. Grant the role to a named person only when the first 1400 release is planned.
-- R8 G2c (carried VAT bases) adds the head `e2_0038_billing_vat_carried_bases` (after `e2_0037`): one additive table
+- R8 G2c (carried VAT bases) adds the head `e2_0038_billing_carried_bases` (after `e2_0037`): one additive table
   `erp_billing_vat_carried_bases` with the e2_0036 posture (FORCE RLS, `REVOKE ALL FROM PUBLIC, app_user, platform_api`,
   `GRANT SELECT TO app_user`, insert only by a BYPASSRLS session role, UPDATE and DELETE refused; the downgrade refuses
   while rows exist). Written once by `vat-late-bases apply` (generation 1); LATE.json is now version 2. F7 order: T2

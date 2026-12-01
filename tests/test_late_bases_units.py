@@ -268,11 +268,10 @@ def test_a_carried_override_must_be_a_zero_difference_per_key_and_account() -> N
         [
             crow("k", remainder="20.00", deferred="12.00", sha=ev, account=a),
             crow("k", "VAT2", tax="8.00", remainder="0.00", deferred="8.00", sha=ev, account=a),
-        ],
-        positions={},
+        ]
     )
     refused(
-        lambda: bound([crow("k", remainder="20.00", deferred="5.00", sha=ev, account=a)], positions={}),
+        lambda: bound([crow("k", remainder="20.00", deferred="5.00", sha=ev, account=a)]),
         "carried_override_difference_nonzero",
     )
     refused(  # a key-level net of zero hiding a shift between two deferral accounts
@@ -280,8 +279,7 @@ def test_a_carried_override_must_be_a_zero_difference_per_key_and_account() -> N
             [
                 crow("k", remainder="20.00", deferred="12.00", sha=ev, account=a),
                 crow("k", "VAT2", tax="8.00", remainder="0.00", deferred="8.00", sha=ev, account=b),
-            ],
-            positions={},
+            ]
         ),
         "carried_override_difference_nonzero",
     )
