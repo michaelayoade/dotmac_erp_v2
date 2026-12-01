@@ -368,6 +368,7 @@ def _post(
     reference: str,
     lines: list[tuple[UUID, Decimal, Decimal]],
     now: datetime,
+    reopen_token: UUID | None = None,
 ) -> UUID:
     from dotmac_accounting import service as accounting
     from dotmac_accounting.contracts import CreateJournal, JournalKind, JournalLineInput, JournalStatus, SourceIdentity
@@ -417,6 +418,7 @@ def _post(
             idempotency_key=f"{key}:post",
             idempotency_expires_at=None,
             posted_at=now,
+            reopen_token=reopen_token,
         )
     if journal.status != JournalStatus.POSTED:
         refuse("journal_not_posted")
@@ -471,6 +473,42 @@ def _record(
 # not in the opening journal; the per-currency ties (``control_ties_per_currency``) and the B-14 holding depend on it.
 
 
+def _reopen_for_opening(db: Session, tenant: UUID, period, as_of: date, apply: ApplyInputs, now: datetime) -> UUID:
+    from erp_v2.journals import service as journals
+
+    try:
+        return journals.reopen_period(
+            db,
+            tenant_id=tenant,
+            period_id=period.id,
+            actor=apply.approver_party_id,
+            approval_reference=apply.plan_sha256,  # the approved opening plan sha
+            reason=f"FY opening (B-9r) as of {as_of.isoformat()}",
+            now=now,
+        )
+    except journals.JournalRefused as exc:
+        refuse("opening_period_reopen_refused", exc.code)
+
+
+def _reclose_after_opening(db: Session, tenant: UUID, period, apply: ApplyInputs, now: datetime) -> None:
+    """ERP's own soft-close (billing facts + no pending manual journals + a Finance review reference = the plan sha)."""
+    from erp_v2.journals import service as journals
+
+    try:
+        status = journals.soft_close_period(
+            db,
+            tenant_id=tenant,
+            period_id=period.id,
+            actor=apply.approver_party_id,
+            review_ref=apply.plan_sha256,
+            now=now,
+        )
+    except journals.JournalRefused as exc:
+        refuse("opening_period_reclose_refused", exc.code)
+    if status != "SOFT_CLOSED":
+        refuse("opening_period_reclose_refused", "status")
+
+
 def apply_opening(db: Session, tenant: UUID, inputs: OpeningInputs, apply: ApplyInputs) -> dict[str, Any]:
     """Post the opening journal, then each IAS 8 journal. Everything is refused unless the proof holds; a repeat is a
     replay. Runs in one SAVEPOINT: a refusal leaves no row and no journal."""
@@ -492,8 +530,19 @@ def apply_opening(db: Session, tenant: UUID, inputs: OpeningInputs, apply: Apply
         period = _period_for(db, tenant, inputs.as_of)
         if period.is_adjustment:
             refuse("opening_period_is_adjustment")
-        if period.status != PeriodStatus.OPEN and not state["opening_posted"]:
-            refuse("opening_period_not_open", "open the period, post, then soft-close and lock it")
+        reopen_token = None
+        if not state["opening_posted"]:
+            if period.status == PeriodStatus.SOFT_CLOSED:
+                # B11: the importer lands legacy SOFT_CLOSED periods as SOFT_CLOSED. Reopen exactly this period, only
+                # now (no opening posted yet), inside this savepoint; it is re-closed below, so a failure anywhere
+                # rolls the reopen back with everything else.
+                reopen_token = _reopen_for_opening(db, tenant, period, inputs.as_of, apply, now)
+            elif period.status == PeriodStatus.LOCKED:
+                refuse("opening_period_locked", "a locked period is never reopened")
+            elif period.status == PeriodStatus.FUTURE:
+                refuse("opening_period_future", "open the period first")
+            elif period.status != PeriodStatus.OPEN:
+                refuse("opening_period_not_open")
         have = existing(db, tenant)
         if not state["opening_posted"]:
             lines = [
@@ -514,6 +563,7 @@ def apply_opening(db: Session, tenant: UUID, inputs: OpeningInputs, apply: Apply
                 reference=apply.evidence_ref[:255],
                 lines=lines,
                 now=now,
+                reopen_token=reopen_token,
             )
             _record(
                 db,
@@ -529,6 +579,9 @@ def apply_opening(db: Session, tenant: UUID, inputs: OpeningInputs, apply: Apply
                 now=now,
             )
             posted["opening"] = 1
+            if reopen_token is not None:
+                _reclose_after_opening(db, tenant, period, apply, now)
+                posted["period_reopened"] = 1
         else:
             posted["replayed"] += 1
         for item in inputs.ias8:

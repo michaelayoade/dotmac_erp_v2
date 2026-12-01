@@ -125,6 +125,8 @@ def test_audit_action_values_and_permission_codes_are_unchanged():
         "erp.period.opened",
         "erp.period.soft_closed",
         "erp.period.locked",
+        "erp.period.reopened",  # additive: the governed opening-apply reopen (B11)
+        "erp.fiscal_year.locked",  # additive: the lock-fy operator step
     )
     assert supplier_payments.AUDIT_ACTIONS == (
         "erp.finance.supplier_payment.prepared",
