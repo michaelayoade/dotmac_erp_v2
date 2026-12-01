@@ -236,7 +236,7 @@ def _check_holding(db, tenant_id: UUID, key: str, value: object) -> None:
             _refuse("holding_account_shared")
 
 
-def _check_late_credit(key: str, value: object) -> None:
+def _check_late_credit(key: str, raw: object, value: object) -> None:
     from erp_v2.holdings import late_settings
 
     allowed = {
@@ -244,7 +244,7 @@ def _check_late_credit(key: str, value: object) -> None:
         "order": {late_settings.ORDER_OLDEST, late_settings.ORDER_NEWEST},
     }
     if key == "split_across_targets":
-        if type(value) is not bool:
+        if type(raw) is not bool or type(value) is not bool:  # the kernel coerces "yes"/1; this flag is a real bool
             _refuse("invalid_value")
     elif value not in allowed[key]:
         _refuse("invalid_value")
@@ -290,7 +290,7 @@ def _validated(db, spec: SettingSpecInput):
     elif rule.check == "prepayment":
         _check_prepayment(db, spec.tenant_id, value)
     elif rule.check == "late_credit":
-        _check_late_credit(spec.key, value)
+        _check_late_credit(spec.key, spec.value, value)
     else:
         _check_holding(db, spec.tenant_id, spec.key, value)
     return domain, value, rule

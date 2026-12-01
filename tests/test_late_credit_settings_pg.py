@@ -62,7 +62,7 @@ def test_the_three_keys_are_set_through_the_cli_with_plan_apply_and_compare_and_
         report = observe(engine, spec, write=False)
         assert (report["change"], stored(engine, late, key)) == ("create", None)  # a plan writes nothing
         assert observe(engine, spec, write=True, expected="absent")["change"] == "create"
-        assert stored(engine, late, key) == value
+        assert stored(engine, late, key) in (value, str(value).lower())  # the kernel stores a bool as 'true'
         assert observe(engine, spec, write=True, expected=report["value_sha256"])["change"] == "unchanged"
     other = spec_of(late, "target_rule", "oldest_open_covering")
     with pytest.raises(cli.SettingsRefusal) as e:  # reviewed against another stored value
@@ -96,9 +96,11 @@ def test_a_change_after_a_late_credit_was_recorded_is_refused_but_a_first_create
     monkeypatch.setattr(cli, "_late_credit_in_use", lambda db, tenant: True)
     assert observe(engine, spec, write=True, expected="absent")["change"] == "create"  # first create: always allowed
     spec = spec_of(late, "target_rule", "oldest_open_covering")
-    current = observe(engine, spec, write=False)["current_value_sha256"]
+    with pytest.raises(cli.SettingsRefusal) as e:  # already in the plan, so the reviewer sees it before apply
+        observe(engine, spec, write=False)
+    assert str(e.value) == "settings_change_after_use"
     with pytest.raises(cli.SettingsRefusal) as e:
-        observe(engine, spec, write=True, expected=current)
+        observe(engine, spec, write=True, expected=cli.value_sha256("hold"))
     assert str(e.value) == "settings_change_after_use" and stored(engine, late, "target_rule") == "hold"
 
 
