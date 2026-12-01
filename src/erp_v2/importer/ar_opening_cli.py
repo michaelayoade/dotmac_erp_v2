@@ -36,7 +36,7 @@ import hashlib
 import json
 import os
 import re
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 from uuid import NAMESPACE_URL, UUID, uuid5
 
@@ -741,14 +741,27 @@ def _run(args) -> dict:
         engine.dispose()
 
 
-def main(argv=None) -> int:
+def _instant(value: str) -> str:
+    """B10: an explicit ISO-8601 instant with an offset, kept verbatim (the plan sha binds the exact value). There is
+    deliberately no now() default: plan and apply must be given the same typed values."""
+
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("an ISO-8601 instant with an offset is required") from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise argparse.ArgumentTypeError("an ISO-8601 instant with an offset is required")
+    return value
+
+
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m erp_v2.importer.ar_opening_cli")
     parser.add_argument("command", choices=("census", "mint", "plan", "apply"))
     for name in ("manifest", "snapshot-file", "receipt"):
         parser.add_argument("--" + name, required=True, type=Path)
     parser.add_argument("--cutoff", required=True, help="capture cutoff (ISO-8601 with offset), e.g. the opening date")
-    parser.add_argument("--captured-at", default=datetime.now(UTC).isoformat())
-    parser.add_argument("--occurred-at", default=datetime.now(UTC).isoformat())
+    parser.add_argument("--captured-at", required=True, type=_instant, help="capture instant (ISO-8601 with offset)")
+    parser.add_argument("--occurred-at", required=True, type=_instant, help="command instant (ISO-8601 with offset)")
     parser.add_argument("--source-schema-heads", default="")
     parser.add_argument("--source-authority-ref", default="")
     parser.add_argument("--migration-authority-ref", default="", help="dotmac-debt-register v<N> of Michael's go")
@@ -756,7 +769,11 @@ def main(argv=None) -> int:
     parser.add_argument("--coupled-watermark", default="")
     parser.add_argument("--applied-by", default="ar_opening_cli")
     parser.add_argument("--functional-currency", default="NGN", help="currency of journals no document owns")
-    args = parser.parse_args(argv)
+    return parser
+
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
     try:
         if args.command in ("mint", "apply"):
             _require(os.environ.get("ERP_AR_OPENING_APPLY") == "1", "explicit_apply_authorization_required")
