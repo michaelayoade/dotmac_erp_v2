@@ -259,7 +259,7 @@ def test_b12_5_the_holdings_plan_still_refuses_a_missing_manifest_entry_and_a_mi
     assert e.value.code == "gl_attribution_not_in_manifest"
     with pytest.raises(HoldingRefused) as e:  # no 2045 in the spec while GL(2045) != 0
         holdings_plan(engine, plan_spec(env, out_dir, codes=("2000", "2040", "1410")))
-    assert e.value.code == "gl_attribution_required:2045"
+    assert e.value.code == "gl_attribution_required"  # the detail names 2045
 
 
 # --- 6. staleness ------------------------------------------------------------------------------------------------
