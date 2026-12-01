@@ -545,6 +545,13 @@ def test_a_credit_larger_than_every_open_invoice_stays_in_holding_unless_it_may_
     assert result.entries == [] and result.refused[0].code.startswith("late_credit_no_open_target")
     result = plan(late, legacy, settings=LateCreditSettings(split_across_targets=True))
     assert [e.amount for e in result.entries] == [D("107.50"), D("42.50")]
+    left = [
+        (e.envelope["facts"]["remaining_after_part"], e.envelope["facts"]["unabsorbable_share"]) for e in result.entries
+    ]
+    assert left == [
+        ({"VAT7.5": "1.420000"}, None),
+        ({"VAT7.5": "0.000000"}, {"VAT7.5": "0.000000"}),
+    ]  # final part only (L3)
     absorbed = [e.envelope["facts"]["expected_absorbed"]["VAT7.5"] for e in result.entries]
     assert absorbed == ["3.580000", "1.420000"]  # cumulative HALF_EVEN: 107.50 x 5 / 150 = 3.58, then the rest
     assert len({e.envelope["command"]["command_id"] for e in result.entries}) == 2  # one command id per part
@@ -561,7 +568,8 @@ def test_a_credit_larger_than_every_open_invoice_stays_in_holding_unless_it_may_
 def test_the_hold_rule_keeps_every_late_credit_in_holding(engine):
     late = Late(engine)
     result = plan(late, credit_world(late, "12.00", "30.00"), settings=LateCreditSettings(target_rule="hold"))
-    assert result.entries == [] and [r.code for r in result.refused] == ["late_credit_held_by_setting"]
+    assert result.entries == [] and result.refused == []  # by policy, so listed as not releasable (L4)
+    assert [(n.kind, n.legacy_key, n.reason) for n in result.not_releasable] == [("credit", "cn-w", "held_by_setting")]
 
 
 # ---------------------------------------------------------------------------- held account, seller

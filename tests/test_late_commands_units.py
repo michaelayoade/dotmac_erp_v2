@@ -103,6 +103,15 @@ def test_the_command_id_is_a_uuid5_over_window_key_and_kind() -> None:
     assert len({one, late_commands.command_id(window, "inv-1", "credit"), late_commands.command_id(window, "inv-2", "debit"), late_commands.command_id(uuid4(), "inv-1", "debit")}) == 4  # fmt: skip
 
 
+def test_a_split_credit_part_id_is_seeded_with_the_amount_already_credited() -> None:
+    window, target = uuid4(), uuid4()
+    first = late_commands.credit_command_id(window, "cn", "item", target, D("0"))
+    again = late_commands.credit_command_id(window, "cn", "item", target, D("0.00"))
+    later = late_commands.credit_command_id(window, "cn", "item", target, D("107.50"))
+    assert first == again and first != later  # a re-planned part on the same target is another command
+    assert later != late_commands.credit_command_id(window, "cn", "item", uuid4(), D("107.50"))
+
+
 def test_the_party_gap_key_is_the_one_attribution_itemises() -> None:
     assert late_commands.party_gap_key("NGN", "cust-9") == attribution._key("partygap", "1400", "NGN", "cust-9")
 

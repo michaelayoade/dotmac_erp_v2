@@ -309,7 +309,10 @@ class NotReleasable:
 
 
 # a refusal that is really "already done": listed as not releasable, not as a failure
-NOT_RELEASABLE_CODES: Final = {"late_item_already_recorded": "already_recorded"}
+NOT_RELEASABLE_CODES: Final = {
+    "late_item_already_recorded": "already_recorded",
+    "late_credit_held_by_setting": "held_by_setting",  # the tenant's target rule is ``hold``: by policy, not a failure
+}
 # the refusals that come from the legacy tax lines or amounts (counted by code for the rehearsal, F6)
 TAX_REFUSALS: Final = frozenset(
     {
@@ -408,6 +411,7 @@ class Plan:
                     **(
                         {
                             "absorbed": facts["expected_absorbed"],
+                            "remaining_after_part": facts["remaining_after_part"],
                             "unabsorbable_share": facts["unabsorbable_share"],
                             "target_document_id": facts["target_document_id"],
                         }
@@ -480,6 +484,12 @@ def _money(amount: Decimal, currency: str) -> Money:
 
 def command_id(window_id: UUID, legacy_key: str, kind: str) -> str:
     return str(uuid5(COMMAND_NS, f"{window_id}:{legacy_key}:{kind}"))
+
+
+def credit_command_id(window_id: UUID, note_key: str, item_key: str, target: UUID, before: Decimal) -> str:
+    """One id per credit part: seeded with the amount of the note already credited (recorded or planned) before this
+    part, so a re-planned part on a target an earlier part used can never collide with that earlier command."""
+    return command_id(window_id, note_key, f"credit:{item_key}:{target}:{fmt(before)}")
 
 
 def _evidence(binding: Binding, doc: LegacyDoc, kind: str) -> tuple[str, str]:
@@ -736,7 +746,7 @@ def _plan_credit(ctx: _Ctx, item: Item, note_key: str, rows: Mapping[str, LateBa
     candidates = [t for t in _open_targets(ctx, account) if t not in ctx.targets]
     if not candidates:
         refuse("late_credit_no_open_invoice", "the party has no open invoice to credit (it stays in holding)")
-    _, prior_shares = ctx.adapter.prior_credits(ctx.db, ctx.tenant, note_key)
+    prior_amount, prior_shares = ctx.adapter.prior_credits(ctx.db, ctx.tenant, note_key)
     deferred = {t: Decimal(r.deferred) for t, r in rows.items()}
     # restored on any refusal: a half-planned split must reserve nothing
     saved = (dict(ctx.reserved), set(ctx.targets), dict(ctx.note_planned))
@@ -764,7 +774,13 @@ def _plan_credit(ctx: _Ctx, item: Item, note_key: str, rows: Mapping[str, LateBa
                         evidence_ref=ref,
                         evidence_digest=digest,
                         actor_ref=PLACEHOLDER_ACTOR,
-                        command_id=command_id(ctx.window_id, note_key, f"credit:{item.key}:{target}"),
+                        command_id=credit_command_id(
+                            ctx.window_id,
+                            note_key,
+                            item.key,
+                            target,
+                            prior_amount + ctx.note_planned.get(note_key, (ZERO, {}))[0],
+                        ),
                         occurred_at=ctx.cutoff_at,
                     )
                     body = _roundtrip(ctx, "credit", typed)
@@ -779,7 +795,11 @@ def _plan_credit(ctx: _Ctx, item: Item, note_key: str, rows: Mapping[str, LateBa
             facts["target_document_id"] = str(target)
             facts["expected_absorbed"] = {t: fmt(s) for t, s in sorted(taken.items())}
             # F7: the 1455 of the part of the note that is NOT being applied here stays unabsorbed (shown, not hidden)
-            facts["unabsorbable_share"] = {t: fmt(deferred[t] - after[t]) for t in sorted(deferred)}
+            # remaining_after_part is the note's 1455 not yet absorbed once this part is recorded; it is the final
+            # unabsorbable share only on the LAST part of the item (None before), so a split never misleads
+            left = {t: fmt(deferred[t] - after[t]) for t in sorted(deferred)}
+            facts["remaining_after_part"] = left
+            facts["unabsorbable_share"] = left if remaining - part == 0 else None
             ctx.reserved[item.key] = ctx.reserved.get(item.key, ZERO) + part
             ctx.targets.add(target)
             ctx.note_planned[note_key] = (
@@ -819,6 +839,10 @@ def build_plan(
     adapter: Any = None,
 ) -> Plan:
     """The whole plan on one (read-only) session: every debit, then every credit, in key order. Pure of the clock.
+
+    Assumption (L5): one open holding item per legacy credit note (``ar_unapplied_credit_note:<note id>``). A second
+    item naming the same note is planned against the note's recorded and planned credits (cumulative shares) and may
+    be refused (``late_credit_exceeds_note``), never merged.
 
     ``seller`` is optional: the seller is derived from what the opening recorded; one that is given must equal it."""
     adapter = adapter or wired_adapter()
@@ -902,7 +926,11 @@ def build_plan(
         try:
             plan.entries.extend(_plan_credit(ctx, item, note_key, by_kind[BASIS_CREDIT_NOTE].get(note_key, {})))
         except (HoldingRefused, LedgerRefused, BillingError) as exc:
-            plan.refused.append(Refused("credit", note_key, item.key, _code(exc)))
+            code = _code(exc)
+            if code in NOT_RELEASABLE_CODES:
+                plan.not_releasable.append(NotReleasable("credit", note_key, item.key, NOT_RELEASABLE_CODES[code]))
+            else:
+                plan.refused.append(Refused("credit", note_key, item.key, code))
     plan.entries.sort(key=lambda e: (e.kind != "debit", e.legacy_key))  # all debits, then credits; key order within
     plan.coverage()  # the invariant is enforced by construction: a broken one refuses here, before anything is written
     return plan

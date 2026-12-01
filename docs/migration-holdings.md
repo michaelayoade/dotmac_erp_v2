@@ -108,3 +108,21 @@ function, and nets, type, `s_j` are recomputed from the lines.
 
 The gate wiring (`holdings.ties.holding_tie` and the `verify` receipt as gate items 2/3, class rows), the control-code
 tightening and the supplier-invoice V1 guard adoption (S9), the AR release (R8).
+
+
+## Late-item owner commands (R8 G1): `late-commands plan`
+
+`python -m erp_v2.holdings.cli late-commands plan ...` derives one sealed owner command per releasable 1400 late item
+(read only; files 0600 in a new 0700 directory) and a manifest whose sha is what is approved. `release` takes the entry's
+file as `--owner-command` and its `seal_sha256` as `--seal-sha`; the 1400 owner refuses anything unsealed.
+
+- **Release order.** Release entries in manifest order. A credit split across several invoices (setting
+  `holdings_late_credit` `split_across_targets`) is several entries of one item; their shares are cumulative, so the
+  parts must be released in the order the manifest lists them. A part released out of order is refused
+  (`late_command_shares_changed`), recording nothing.
+- **Split parts.** `remaining_after_part` is the note's 1455 not yet absorbed once that part is recorded;
+  `unabsorbable_share` is given on the last part of an item only.
+- **One item per note.** The plan assumes one open holding item per legacy credit note. A second item naming the same
+  note is planned against the credits already recorded and planned for it, and is refused if it does not fit.
+- **Held by setting.** With `target_rule` `hold` every late credit is listed as not releasable (`held_by_setting`).
+- Every basis key and every open 1400 item appears once in the manifest `coverage`, with its outcome or reason.
