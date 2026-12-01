@@ -396,6 +396,9 @@ def _apply_opening(
         )
         existing = get_opening_window(db, scope=scope)
         if existing is None:
+            # DR3/B2: name any grant app_admin lacks BEFORE the first write (read-only; grants nothing, no migration).
+            missing = role_guard.provision_grant_problems(db.connection())
+            _require(not missing, "app_admin_grants_missing:" + ";".join(missing))
             db.execute(sa.text("SET LOCAL ROLE app_admin"))
             window = OpeningWindowV1(
                 scope=scope,

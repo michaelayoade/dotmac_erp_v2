@@ -2,7 +2,12 @@
 """Holding configuration (B14.2): account keys from the run-spec, validated against the tenant chart.
 
 Each ``migration.holding_account.<code>`` value is an account CODE or exact account NAME that must resolve to exactly
-one active, postable account that is neither a control account nor a tax-role account. A holding account may be shared
+one active, postable account that is neither a control account nor a tax-role account. The value is, in order: the
+run-spec param, else the tenant SETTING of the same key (DR6/B5; default = the name in ``DEFAULTS``). So when the default
+names exist after import they are used as they are; otherwise Finance maps each key to an existing account by setting
+(or param). Nothing here creates an account: a key that resolves to nothing usable refuses ``holding_account_invalid``.
+The resolved accounts (id and code) are part of the plan body, so the plan sha binds them: a setting changed between
+plan and apply fails the plan-sha binding. The settings are written only through ``billing_gl.settings_cli``. A holding account may be shared
 only across the code groups ``SHARING`` allows; any other sharing refuses ``holding_account_invalid``.
 """
 
@@ -15,14 +20,21 @@ from uuid import UUID
 from dotmac_accounting.contracts import AccountKind
 from dotmac_accounting.models import Account
 from dotmac_kernel.setting_scopes import SettingScope
-from dotmac_kernel.settings_resolver import StrictSettingResolutionError, resolve_strict
+from dotmac_kernel.settings_models import SettingValueType
+from dotmac_kernel.settings_resolver import SettingSpec, StrictSettingResolutionError, register_specs, resolve_strict
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from erp_v2.holdings.errors import refuse
 from erp_v2.holdings.models import HOLDING_CODES, PREPAYMENT
 from erp_v2.ledger_roles import CONTROL_ACCOUNT_CODES, tax_role_account_ids
-from erp_v2.ledger_settings import PREPAID_FUNDING_SPEC, PREPAYMENT_SPEC, account_ref_matches
+from erp_v2.ledger_settings import (
+    LEDGER_POLICY_DOMAIN,
+    PREPAID_FUNDING_SPEC,
+    PREPAYMENT_SPEC,
+    account_ref_matches,
+    account_ref_validator,
+)
 
 KEY_PREFIX: Final = "migration.holding_account."
 # Control accounts the tie covers. 1400 and 2045 are in CONTROL_ACCOUNT_CODES since S9b (the union is kept explicit);
@@ -36,6 +48,26 @@ DEFAULTS: Final = {
     "2045": "Employee liabilities migration clearing",
     "1410": "Staff-loan migration clearing",
 }
+
+HOLDING_SPECS: Final = {
+    code: SettingSpec(
+        domain=LEDGER_POLICY_DOMAIN,
+        key=f"{KEY_PREFIX}{code}",
+        value_type=SettingValueType.string,
+        default=DEFAULTS[code],
+        label=f"Migration holding account for {code}",
+        description=(
+            "Existing active, postable, non-control account (code or exact name) that holds the migration "
+            "difference for this control code. The default name is used when that account exists after import; "
+            "otherwise map it to an existing account. No account is created."
+        ),
+        required_at=None,
+        inherits=False,
+        validator=account_ref_validator,
+    )
+    for code in DEFAULTS
+}
+register_specs(list(HOLDING_SPECS.values()))
 # Allowed sharing: {1400, prepayment}; {2040, 2045}. Every other code owns its account.
 SHARING: Final = (frozenset({"1400", PREPAYMENT}), frozenset({"2040", "2045"}))
 
@@ -103,6 +135,18 @@ class HoldingConfig:
         }
 
 
+def holding_reference(db: Session, tenant: UUID, code: str, params: dict[str, Any]) -> object:
+    """The run-spec param, else the tenant setting (default = the name in ``DEFAULTS``); an unreadable stored value
+    refuses rather than degrading to the default."""
+    key = f"{KEY_PREFIX}{code}"
+    if key in params:
+        return params[key]
+    try:
+        return resolve_strict(db, HOLDING_SPECS[code], scope=SettingScope.tenant(tenant))
+    except StrictSettingResolutionError:
+        return refuse("holding_account_invalid", f"{key}: stored setting is not readable")
+
+
 def resolve_config(db: Session, tenant: UUID, params: dict[str, Any]) -> HoldingConfig:
     """Resolve and validate the holding accounts from the run-spec ``params`` (keys ``migration.holding_account.<c>``)."""
     unknown = [k for k in params if k.startswith(KEY_PREFIX) and k[len(KEY_PREFIX) :] not in HOLDING_CODES]
@@ -111,7 +155,7 @@ def resolve_config(db: Session, tenant: UUID, params: dict[str, Any]) -> Holding
     tax_roles = tax_role_account_ids(db, tenant)
     resolved: dict[str, AccountRef] = {}
     for code in HOLDING_CODES:
-        ref = resolve_account(db, tenant, params.get(f"{KEY_PREFIX}{code}", DEFAULTS[code]), what=f"{KEY_PREFIX}{code}")
+        ref = resolve_account(db, tenant, holding_reference(db, tenant, code, params), what=f"{KEY_PREFIX}{code}")
         if ref.code in TIE_CONTROL_CODES or str(ref.id) in tax_roles:
             refuse("holding_account_invalid", f"{KEY_PREFIX}{code}: a control or tax-role account cannot hold")
         resolved[code] = ref

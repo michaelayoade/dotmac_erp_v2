@@ -99,6 +99,14 @@ def parts(db: Session, tenant: UUID) -> dict[str, Any] | None:
         sa.select(LateItemVat).where(LateItemVat.tenant_id == tenant, LateItemVat.kind == EVIDENCE_CREDIT)
     ):
         absorbed += sum((Decimal(v) for v in (row.absorbed or {}).values()), ZERO)
+    # G2: an override may only re-attribute within its key and deferral account. The formula carries NO term for it;
+    # a key that nets non-zero (loaded around the guard) is a named drift, reported for information and failing the tie.
+    override_drift = {
+        f"{kind}:{key}:{account}": fmt(diff)
+        for (kind, key, account), diff in late_bases.balance_differences(
+            late_bases.effective_override_rows(effective)
+        ).items()
+    }
     first = loads[0] if loads else None
     residue = (
         ZERO
@@ -114,10 +122,11 @@ def parts(db: Session, tenant: UUID) -> dict[str, Any] | None:
         "late_invoices_not_admitted": late_invoices,
         "credit_note_debits": notes,
         "credit_note_absorbed": absorbed,
+        "override_drift": override_drift,
         "named_residue": residue,
         "ap_input_deferral": ap,
         "expected": expected,
-        "ok": bool(loads) and gl == expected,
+        "ok": bool(loads) and gl == expected and not override_drift,
     }
 
 
@@ -135,7 +144,12 @@ def check(db: Session, tenant: UUID) -> list[str]:
         return []
     if not p["loaded"]:
         return ["vat_late_bases_not_loaded"]
-    return [] if p["ok"] else ["vat_deferral_tie_failed"]
+    reasons = []
+    if p["override_drift"]:
+        reasons.append("vat_override_difference_nonzero")
+    if p["gl_net_credit"] != p["expected"]:
+        reasons.append("vat_deferral_tie_failed")
+    return reasons
 
 
 def main(argv: list[str] | None = None) -> int:
