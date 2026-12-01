@@ -128,7 +128,7 @@ expected_heads = [
   "cu_0001_customer_accounts",
   "do_0001_documents",
   "dt_0001_durable_timers",
-  "e2_0037_billing_v7_dispositions",
+  "e2_0038_billing_carried_bases",
   "ex_0002_claim_liabilities",
   "fi_0002_selectable_planes",
   "fm_0001_forms",

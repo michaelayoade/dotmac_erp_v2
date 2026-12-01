@@ -140,6 +140,13 @@
       "erp_v2.holdings.cli",
       "apply"
     ],
+    "holdings_late_commands_plan": [
+      "python",
+      "-m",
+      "erp_v2.holdings.cli",
+      "late-commands",
+      "plan"
+    ],
     "holdings_plan": [
       "python",
       "-m",

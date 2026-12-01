@@ -991,6 +991,7 @@ def test_per_mode_materials_are_the_hand_reviewed_ones() -> None:
         "billing_gl_vat_opening_apply": [mig],
         "billing_gl_vat_late_bases_plan": [mig],
         "billing_gl_vat_tie": [mig],  # read-only; one tenant
+        "holdings_late_commands_plan": [mig, leg],  # read-only; reads the legacy source for late items
         "billing_gl_settings_plan": [mig],  # plan only; the settings write (apply) is not declared
         "governance_sod_verification": [mig],  # read-only; one tenant
         "ledger_exceptions_gate": [mig],
@@ -1280,3 +1281,28 @@ def test_isolation_covers_every_table_privilege_but_select() -> None:
         assert {"INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"} <= set(by_code[code]["privileges"])
         assert "SELECT" not in by_code[code]["privileges"]
     assert by_code["backup_no_write_late_item_vat"]["role"] == "erp_v2_backup"
+
+
+def test_no_settings_apply_material_or_flag_and_no_lock_fy_anywhere() -> None:
+    # Review 0bfbad89 D-1 / D-2: the governed settings write and the irreversible lock-fy
+    # mode are unreachable through any declared job.
+    unit = _unit()
+    assert "ERP_SETTINGS_APPLY" not in json.dumps(unit)
+    assert "ERP_SETTINGS_APPLY" not in json.dumps(_spec())
+    apply_only = {"--approved-spec-sha256", "--expected-current-sha256"}
+    for job in unit["jobs"]:
+        assert "lock-fy" not in job["command"], job["name"]
+        if any("settings_cli" in part for part in job["command"]):
+            flags = {a["flag"] for a in job.get("args", [])}
+            assert not (apply_only | {"--operator-ref"}) & flags, job["name"]
+    for param in unit["params"].values():
+        assert param.get("material") != "ERP_SETTINGS_APPLY"
+
+
+def test_late_commands_is_a_plan_only_holdings_job() -> None:
+    # Main #94 added `holdings late-commands plan` (read-only; it reads the legacy source),
+    # which the per-module DSN guard forced into the descriptor. Only `plan` is declared.
+    jobs = [j for j in _unit()["jobs"] if "late-commands" in j["command"]]
+    assert [j["command"][-1] for j in jobs] == ["plan"]
+    assert sorted(jobs[0]["materials"]) == ["LEGACY_DATABASE_URL", "MIGRATION_DATABASE_URL"]
+    assert not jobs[0].get("apply_command")
