@@ -69,6 +69,7 @@ def real_carried(engine, w):
 
 def estate_for(carried):
     """The test estate (a late invoice, two credit notes) over the REAL carried invoices, each a clean 20.00 deferral."""
+    carried = [vx.Carried(c.invoice_key, c.document_id, D("120.00"), c.currency) for c in carried]  # open <= total
     gl = [line("INVOICE", c.invoice_key, "20.00") for c in carried] + [
         line("INVOICE", "gone", "4.00"),
         line("INVOICE", "cn1", "-5.00"),

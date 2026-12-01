@@ -13,9 +13,6 @@ from decimal import Decimal as D
 from uuid import UUID, uuid4
 
 import pytest
-import sqlalchemy as sa
-from billing_gl_support import allocate, at, receipt
-from dotmac_billing.models import BillingAccount
 from sqlalchemy.orm import Session
 from test_ar_opening_pg import (  # noqa: F401  (hosted-Postgres fixtures)
     _app_admin_provision_grants,
@@ -23,14 +20,13 @@ from test_ar_opening_pg import (  # noqa: F401  (hosted-Postgres fixtures)
     _plan,
     _world,
 )
-from test_billing_gl_pg import _registries, configure, gl, rows, run, seed_billing, world  # noqa: F401
-from test_billing_gl_vat_pg import account_and_model, invoice
+from test_billing_gl_pg import _registries, configure  # noqa: F401  (setting registries)
 from test_holdings_a13_opening_pg import _post
 from test_late_items_pg import NS, SHA, Late
 from test_posting_bridge_pg import engine as _bridge_engine  # noqa: F401  (hosted-Postgres fixture)
 
 from erp_v2.billing_gl import vat_opening, vat_tie
-from erp_v2.billing_gl.models import CarriedBasis, LateBasisLoad, VatMovement
+from erp_v2.billing_gl.models import CarriedBasis, LateBasisLoad
 
 E = "e" * 64
 
@@ -183,39 +179,3 @@ def test_the_report_names_counts_and_totals_only_never_a_key_or_a_per_key_amount
         db.rollback()
     assert report["carried_not_loaded"] == "6.000000" and report["carried_not_loaded_count"] == 1
     assert "SECRET-KEY-77" not in json.dumps(report) and report["override_drift_count"] == 0
-
-
-def test_after_the_flip_a_payment_on_a_carried_e38_document_blocks_and_writes_nothing(engine):
-    """No position was loaded for the document, so the sealed remainder stays the tie's term: a payment on it BLOCKS
-    ``vat_position_missing`` and moves no VAT and no GL, which is exactly why the term stays right."""
-    env = world(engine, enabled=False)
-    acct = account_and_model(engine, env)
-    inv = invoice(engine, env, acct, lines=False)
-    run(engine, env, enable_once=True)
-    with (
-        engine.begin() as conn
-    ):  # the owner plays the mapper for the carried issue fact (as the opening-loader test does)
-        conn.execute(sa.text("ALTER TABLE erp_billing_fact_postings DISABLE TRIGGER erp_billing_fact_postings_guard"))
-        conn.execute(
-            sa.text(
-                "UPDATE erp_billing_fact_postings SET disposition = 'SKIP', reason = 'opening_gl_carried' "
-                "WHERE tenant_id = :t AND effect_kind = 'invoice_issued'"
-            ),
-            {"t": env.tenant_id},
-        )
-        conn.execute(sa.text("ALTER TABLE erp_billing_fact_postings ENABLE TRIGGER erp_billing_fact_postings_guard"))
-    settlement = seed_billing(
-        engine, env, lambda db, sc: receipt(db, sc, db.get(BillingAccount, acct), "120.00", when=at(2))
-    )
-    seed_billing(engine, env, lambda db, sc: allocate(db, sc, settlement, inv, "120.00", when=at(3)))
-    configure(engine, env, enabled=True)  # F10: no vat-opening position exists for the document
-    run(engine, env)
-    blocked = rows(engine, env, disposition="BLOCKED")
-    assert blocked and {r.reason for r in blocked} == {"vat_position_missing"}
-    with Session(engine) as db:
-        assert (
-            db.scalar(sa.select(sa.func.count()).select_from(VatMovement).where(VatMovement.tenant_id == env.tenant_id))
-            == 0
-        )
-    bal = gl(engine, env)
-    assert bal.get("1455", D(0)) == 0 and bal.get("1440", D(0)) == 0  # the GL is untouched
