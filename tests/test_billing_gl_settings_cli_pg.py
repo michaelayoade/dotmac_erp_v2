@@ -22,6 +22,8 @@ from test_posting_bridge_pg import engine as _bridge_engine  # noqa: F401  (host
 from erp_v2.billing_gl import settings
 from erp_v2.billing_gl import settings_cli as cli
 from erp_v2.billing_gl.feature import AUDIT_SETTING_SET
+from erp_v2.billing_gl.models import LateBasis, LateBasisLoad, VatPosition
+from erp_v2.holdings.models import HoldingAccount
 
 POLICY = "accounting_policy"
 HOLD = "migration.holding_account."
@@ -214,6 +216,73 @@ def test_an_update_of_a_mapping_in_use_refuses_but_a_first_create_does_not(engin
     assert _stored(engine, env) == first.value
     fresh = _vat_world(engine)  # a tenant with nothing yet may still create
     assert _run(engine, _spec(fresh), write=True)["change"] == "create"
+
+
+def _frozen_update_refuses(engine, env, code="settings_change_after_use"):
+    first = _spec(env)
+    assert _run(engine, first, write=True)["change"] == "create"
+    _account(engine, env, "1456", "Other deferred VAT")
+    with pytest.raises(cli.SettingsRefusal, match=code):
+        _run(engine, _spec(env, _vat(env, "1440", "1456")), write=True)
+    assert _stored(engine, env) == first.value
+
+
+def test_an_existing_vat_position_freezes_updates(engine):
+    env = _vat_world(engine)
+    with Session(engine) as db:
+        db.add(
+            VatPosition(
+                tenant_id=env.tenant_id, document_id=uuid.uuid4(), treatment_code="standard_rated", origin="native",
+                total=100, deferred=0, open_initial=0, source="test",
+            )
+        )  # fmt: skip
+        db.commit()
+    _frozen_update_refuses(engine, env)
+
+
+def test_an_existing_late_basis_freezes_updates(engine):
+    env = _vat_world(engine)
+    sha = "b" * 64
+    with Session(engine) as db:
+        load = LateBasisLoad(
+            tenant_id=env.tenant_id, generation=1, extract_items_sha256=sha, late_file_sha256=sha, residue_sha256=sha,
+            plan_sha256=sha, installation_id="legacy-snapshot-1", source_system="legacy-erp", residue_ar_unowned=0,
+            residue_reclass_mismatch=0, residue_manual=0, counts={}, loaded_by="t",
+        )  # fmt: skip
+        db.add(load)
+        db.flush()
+        db.add(
+            LateBasis(
+                tenant_id=env.tenant_id, load_id=load.id, basis_kind="credit_note", installation_id="legacy-snapshot-1",
+                source_system="legacy-erp", legacy_key="cn-1", treatment_code="standard_rated", total=107.5, tax=3,
+                journal_1455=3, remainder=None, deferred=3, deferral_account_id=env.accounts["1455"],
+                current_account_id=env.accounts["1440"], e38_reason=None, finance_override_sha256=None,
+                legacy_ref="cn-1",
+            )
+        )  # fmt: skip
+        db.commit()
+    _frozen_update_refuses(engine, env)
+
+
+def test_applied_holdings_freeze_the_prepayment_key_and_pin_the_holding_key(engine):
+    env = _vat_world(engine)
+    _account(engine, env, "2105", "Customer prepayments")
+    _account(engine, env, "2106", "Other prepayments")
+    _account(engine, env, "2901", "AP migration clearing")
+    _account(engine, env, "2903", "Other AP clearing")
+    key = "ar.prepayment_liability_account"
+    assert _run(engine, _spec(env, "Customer prepayments", domain=POLICY, key=key), write=True)["change"] == "create"
+    assert _run(engine, _spec(env, "2901", domain=POLICY, key=f"{HOLD}2000"), write=True)["change"] == "create"
+    with Session(engine) as db:  # a holdings run persisted its resolved accounts
+        db.add(HoldingAccount(tenant_id=env.tenant_id, control_code="2000", holding_account_id=env.accounts["2901"],
+                              plan_sha256="c" * 64))  # fmt: skip
+        db.commit()
+    with pytest.raises(cli.SettingsRefusal, match="settings_change_after_use"):
+        _run(engine, _spec(env, "Other prepayments", domain=POLICY, key=key), write=True)
+    with pytest.raises(cli.SettingsRefusal, match="holding_account_pinned"):
+        _run(engine, _spec(env, "2903", domain=POLICY, key=f"{HOLD}2000"), write=True)
+    assert _stored(engine, env, POLICY, f"{HOLD}2000") == "2901"
+    assert _run(engine, _spec(env, "2903", domain=POLICY, key=f"{HOLD}1410"), write=True)["change"] == "create"
 
 
 def test_missing_tenant_refuses(engine):

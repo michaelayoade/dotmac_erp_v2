@@ -27,7 +27,9 @@ DSN is environment-only (``MIGRATION_DATABASE_URL``; ``DATABASE_URL`` and ``PLAT
 receipt is 0600, created exclusively (no symlink, ``O_NOFOLLOW``) before any read or write, fsynced, and never carries
 the tenant id or a value. Apply refuses if the stored value changed after the plan was reviewed
 (``current_changed_since_review``). An UPDATE of a mapping that is already in use (the mapper enabled, or VAT
-positions or late bases exist) refuses ``settings_change_after_use``; a first CREATE is always allowed.
+positions or late bases exist) refuses ``settings_change_after_use`` (for the prepayment key, applied holdings
+count too); an UPDATE of a holding key whose account a holdings run already persisted refuses
+``holding_account_pinned``. A first CREATE is always allowed.
 Re-applying the stored value is a no-op.
 """
 
@@ -255,8 +257,23 @@ def _validated(db, spec: SettingSpecInput):
     return domain, value, rule
 
 
-def _in_use(db, tenant_id: UUID) -> bool:
-    """The mapping is live: the mapper is enabled, or a VAT position or late basis exists."""
+def _pinned(db, tenant_id: UUID, code: str) -> bool:
+    """A holdings run already persisted this control code's holding account (``erp_migration_holding_accounts``)."""
+    from sqlalchemy import select
+
+    from erp_v2.holdings.models import HoldingAccount
+
+    return (
+        db.scalar(
+            select(HoldingAccount.id).where(HoldingAccount.tenant_id == tenant_id, HoldingAccount.control_code == code)
+        )
+        is not None
+    )
+
+
+def _in_use(db, tenant_id: UUID, *, holdings: bool = False) -> bool:
+    """The mapping is live: the mapper is enabled, or a VAT position or late basis exists. For the prepayment key,
+    applied holdings (holding rows or persisted holding accounts) also count."""
     from dotmac_kernel.settings_resolver import resolve_value
     from sqlalchemy import select
 
@@ -265,10 +282,10 @@ def _in_use(db, tenant_id: UUID) -> bool:
 
     if resolve_value(db, bg_settings.DOMAIN, "enabled", tenant_id=tenant_id, default=False) is True:
         return True
-    return any(
-        db.scalar(select(model.id).where(model.tenant_id == tenant_id).limit(1)) is not None
-        for model in (VatPosition, LateBasis)
-    )
+    from erp_v2.holdings.models import Holding, HoldingAccount
+
+    models = (VatPosition, LateBasis, *((Holding, HoldingAccount) if holdings else ()))
+    return any(db.scalar(select(model.id).where(model.tenant_id == tenant_id).limit(1)) is not None for model in models)
 
 
 def _write_audit(db, *, spec: SettingSpecInput, action: str, new_sha: str, spec_sha256: str, operator_ref: str) -> None:
@@ -326,8 +343,14 @@ def observe(
         action = "unchanged"
     else:
         action = "update"
-    if action == "update" and rule.freeze_after_use and _in_use(db, spec.tenant_id):
+    if (
+        action == "update"
+        and rule.freeze_after_use
+        and _in_use(db, spec.tenant_id, holdings=rule.check == "prepayment")
+    ):
         _refuse("settings_change_after_use")
+    if action == "update" and rule.check == "holding" and _pinned(db, spec.tenant_id, spec.key[len(_HOLDING_PREFIX) :]):
+        _refuse("holding_account_pinned")  # a flip run already persisted this code's account
     if write and action != "unchanged":
         upsert_by_key(
             db,

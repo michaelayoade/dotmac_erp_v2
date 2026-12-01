@@ -58,6 +58,9 @@ SETTINGS_WRITERS = {
         *_HOLDING_KEYS,
     },
 }  # fmt: skip
+# NOTE: the key sets for journals/policy.py and importer/minting.py are DECLARATIVE (what those files are reviewed to
+# write); only the CLI's row is checked against code (its imported ALLOWED), so a change there needs a reviewed
+# edit here.
 # Files that merely NAME the table (a copy-wave mapping of table names); they write no key.
 SETTINGS_TABLE_MENTIONS = {"importer/waves.py"}
 _WRITER_PATTERN = re.compile(
