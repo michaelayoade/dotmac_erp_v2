@@ -182,6 +182,7 @@ class OpeningLateItemAdapter:
 
     control_code = "1400"
     uses_actor = True  # release_once injects ``actor_ref`` (the --actor-party-id) into the command
+    requires_seal = True  # a 1400 owner command is a sealed file from ``late-commands plan``, never hand-typed
     wants_context = True  # and the posting day, clock and operator (the close-out journal)
 
     # -- locks (pure, from the raw command; taken by ``release.release`` before the snapshot) ---------------
@@ -190,10 +191,17 @@ class OpeningLateItemAdapter:
 
         return late_vat.lock_keys(tenant, late_commands.bare_of(command))  # a sealed file locks what its command locks
 
-    def planned_shares(self, db: Session, tenant: UUID, typed: RecordOpeningLateCreditV1) -> dict[str, Decimal]:
+    def planned_shares(
+        self, db: Session, tenant: UUID, typed: RecordOpeningLateCreditV1,
+        planned: tuple[Decimal, Mapping[str, Decimal]] | None = None,
+    ) -> dict[str, Decimal]:  # fmt: skip
         """The 1455 shares a credit would absorb (read only): the release's own cumulative HALF_EVEN ``vat.shares``,
         so ``late-commands plan`` and its release-time check never carry a second implementation."""
-        return late_vat.credit_shares(db, tenant, typed)[0]
+        return late_vat.credit_shares(db, tenant, typed, planned)[0]
+
+    def prior_credits(self, db: Session, tenant: UUID, key: str) -> tuple[Decimal, dict[str, Decimal]]:
+        """What recorded credits of one legacy note already absorbed (amount, shares per treatment). Read only."""
+        return late_vat._prior_credits(db, tenant, key)
 
     # -- sealed owner commands (G1): ``late-commands plan`` writes them, the release opens them ------------
     def unseal(

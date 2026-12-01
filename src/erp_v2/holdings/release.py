@@ -225,7 +225,7 @@ def release_once(
 
     ``seal_sha256`` (G1): the approved seal of a sealed owner command (``late-commands plan``). The command must then be
     that sealed file, and the owner re-verifies, inside this transaction, that it matches the database facts it was derived
-    from; the bare command it returns is what is released. Without it the command is used as given (library callers)."""
+    from; the bare command it returns is what is released. An owner that ``requires_seal`` (1400) refuses a command without it; other owners use the command as given."""
     operator = text(operator, "operator_ref_required")
     # F4: no preview/approve split exists for a release yet, so a single-operator release is refused while the D-9
     # policy is ON (default OFF: no runtime change).
@@ -242,6 +242,8 @@ def release_once(
         command = unseal(
             db, tenant, key=key, item_id=item.exception.id, party=item.party, command=command, expected_seal=seal_sha256
         )
+    elif getattr(adapter, "requires_seal", False):
+        refuse("owner_command_unsealed", "this owner takes only a sealed command from late-commands plan")
     elif _sealed(command):
         refuse("seal_sha_required", "a sealed owner command is released with the approved seal sha")
     if getattr(adapter, "uses_actor", False):
