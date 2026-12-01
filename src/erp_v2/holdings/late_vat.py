@@ -46,7 +46,7 @@ from erp_v2.billing_gl.models import (
 from erp_v2.holdings import posting
 from erp_v2.holdings.errors import refuse
 from erp_v2.holdings.models import KIND_LATE_VAT_CLOSEOUT, LATE_VAT_NS, late_closeout_document_id
-from erp_v2.migration_ledger.common import canonical_sha, fmt
+from erp_v2.migration_ledger.common import LedgerRefused, canonical_sha, fmt
 
 ZERO: Final = Decimal(0)
 REF_PREFIX: Final = "late:"
@@ -94,6 +94,13 @@ def _usable(rows: dict[str, LateBasis]) -> dict[str, LateBasis]:
     return rows
 
 
+def _require_difference_evidence(db: Session, tenant: UUID, rows: dict[str, LateBasis]) -> dict[str, str]:
+    try:
+        return late_bases.require_difference_evidence(db, tenant, rows)
+    except LedgerRefused as exc:
+        refuse(exc.code, str(exc))
+
+
 def _namespace(source) -> tuple[str, str]:
     return source.installation_id, source.source_system
 
@@ -133,7 +140,7 @@ def preview_debit(db: Session, tenant: UUID, typed) -> dict[str, LateBasis]:
     basis_tax = {t: Decimal(r.tax) for t, r in rows.items()}
     if {t: v for t, v in command_tax.items() if v != 0} != {t: v for t, v in basis_tax.items() if v != 0}:
         refuse("late_debit_tax_disagrees", "the command's tax per treatment differs from the loaded basis")
-    late_bases.require_difference_evidence(db, tenant, rows)  # G2: an unnamed override difference would break the tie
+    _require_difference_evidence(db, tenant, rows)  # G2: an unnamed override difference would break the tie
     return rows
 
 
@@ -315,7 +322,7 @@ def record_debit(db: Session, tenant: UUID, typed, item, rows: dict[str, LateBas
             db, tenant, position.id, movement_fact_id(item.item_id, treatment),
             vat.Move(treatment, "defer", deferred, ZERO, ZERO, False, "late"), None,
         )  # fmt: skip
-    named = late_bases.require_difference_evidence(db, tenant, rows)
+    named = _require_difference_evidence(db, tenant, rows)
     return _evidence(db, tenant, item, EVIDENCE_DEBIT, typed, _newest_load(db, tenant, rows), {}, None, named)
 
 
