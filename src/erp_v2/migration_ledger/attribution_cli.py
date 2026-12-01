@@ -1,23 +1,29 @@
-"""GL attribution receipts for 2000, 2040 and 1410: the B-14 ``gl_attribution`` inputs (GL-ATTRIBUTION-RECEIPTS-SPEC).
+"""GL attribution receipts for 2000, 2040, 1410 and (from S8) 2045: the B-14 ``gl_attribution`` inputs.
+
+Spec: GL-ATTRIBUTION-RECEIPTS-SPEC.
 
     python -m erp_v2.migration_ledger.attribution_cli --tenant-id T --capture-date D \\
         --snapshot-manifest M --snapshot-sha256 S --cutoff-receipt C [--cutoff-receipt-sha256 X] \\
         --p-attr-receipt P --p-attr-receipt-sha256 X [--import-itemised F --import-itemised-sha256 X] \\
         [--unpaid-plan F --unpaid-plan-sha256 X] [--settled-plan F --settled-plan-sha256 X] \\
-        [--s8-receipt F --s8-receipt-sha256 X --s8-fragment F --s8-fragment-sha256 X] --out-dir DIR
+        [--s8-receipt F --s8-receipt-sha256 X --s8-fragment F --s8-fragment-sha256 X \\
+         --s8-attribution F --s8-attribution-sha256 X] --out-dir DIR
 
 Read only on BOTH databases (legacy ``SET TRANSACTION READ ONLY``; destination REPEATABLE READ READ ONLY, an explicit
 tenant filter on every v2 read). DSNs come from ``LEGACY_DATABASE_URL`` and ``MIGRATION_DATABASE_URL`` and are popped
 from the environment. It writes only files (0600, exclusive create): one receipt per (code, functional currency) in the
 exact ``parse_gl_attribution`` v1 shape and the ``gl-attribution-manifest``. It prints the manifest sha and the per-code
-shas, nothing else. Integrity faults refuse (fix forward); everything that cannot be attributed becomes an itemised
-E37 holding item through the receipt, never a refusal.
+shas, nothing else. The 2045 receipt is S8's (``claims_opening apply``): its exact bytes are written and listed in the
+manifest only after the producer re-derived every amount from the posted ledger (B12). Integrity faults refuse (fix
+forward); everything that cannot be attributed becomes an itemised E37 holding item through the receipt, never a
+refusal.
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import sys
 from collections import defaultdict
@@ -34,7 +40,7 @@ from dotmac_accounting.models import Account, JournalEntry, PostedLedgerLine
 from sqlalchemy.orm import Session
 
 from erp_v2.claims_opening import reclass
-from erp_v2.holdings.attribution import Party
+from erp_v2.holdings.attribution import Party, parse_gl_attribution
 from erp_v2.holdings.models import (
     KIND_HOLDING_POST,
     KIND_RELEASE_POST,
@@ -171,10 +177,14 @@ def _party_kinds_2040(db: Session, tenant: UUID) -> None:
 SOURCE_NAMES = ("import_itemised", "unpaid_plan", "settled_plan", "s8")
 
 
+S8_PARTS = ("s8_receipt", "s8_fragment", "s8_attribution")
+
+
 class Sources:
     """The sha-bound input bytes of the producer. Every source is supplied OR declared absent (``--absent <name>``):
     an undeclared missing source refuses ``source_required:<name>`` (a silently missing source would leave refused
-    items unexplained while their register rows stay open). The S8 source is the receipt plus its fragment, together."""
+    items unexplained while their register rows stay open). The S8 source is the receipt, its fragment and the 2045
+    attribution, together."""
 
     def __init__(
         self,
@@ -184,10 +194,11 @@ class Sources:
         settled_plan: bytes | None = None,
         s8_receipt: bytes | None = None,
         s8_fragment: bytes | None = None,
+        s8_attribution: bytes | None = None,
         absent: Iterable[str] = (),
     ) -> None:
         self.import_itemised, self.unpaid_plan, self.settled_plan = import_itemised, unpaid_plan, settled_plan
-        self.s8_receipt, self.s8_fragment = s8_receipt, s8_fragment
+        self.s8_receipt, self.s8_fragment, self.s8_attribution = s8_receipt, s8_fragment, s8_attribution
         self.absent = frozenset(absent)
 
     def sha(self, name: str) -> str | None:
@@ -199,7 +210,7 @@ class Sources:
         if unknown:
             refuse(f"absent_source_unknown:{sorted(unknown)[0]}")
         for name in SOURCE_NAMES:
-            parts = ("s8_receipt", "s8_fragment") if name == "s8" else (name,)
+            parts = S8_PARTS if name == "s8" else (name,)
             supplied = [getattr(self, part) is not None for part in parts]
             if name in self.absent:
                 if any(supplied):
@@ -217,8 +228,10 @@ def _s8_journals(db: Session, tenant: UUID) -> list[str]:
     return reclass.reclass_journal_ids(db, tenant)
 
 
-def _check_s8_receipt(raw: bytes, fragment_sha: str | None, *, tenant: UUID, snapshot_sha: str, v2_journals: list[str]):
-    """The S8 apply receipt is bound by kind, self sha, tenant, snapshot and the v2 reclass journal id."""
+def _check_s8_receipt(
+    raw: bytes, fragment_sha: str | None, *, tenant: UUID, snapshot_sha: str, v2_journals: list[str]
+) -> dict[str, Any]:
+    """The S8 apply receipt is bound by kind, self sha, tenant, snapshot and the v2 reclass journal id. Returns it."""
     s8 = strict_json(raw, "invalid_s8_receipt")
     if not isinstance(s8, dict) or s8.get("kind") != "claims-opening":
         refuse("s8_receipt_invalid")
@@ -236,6 +249,83 @@ def _check_s8_receipt(raw: bytes, fragment_sha: str | None, *, tenant: UUID, sna
     posted = journal.get("journal_id") if isinstance(journal, dict) else None
     if len(v2_journals) > 1 or (posted is None) != (not v2_journals) or (v2_journals and str(posted) != v2_journals[0]):
         refuse("s8_receipt_not_bound")
+    return s8
+
+
+Lines2045 = list[tuple[str, "str | None", Decimal]]  # (journal id, description, debit - credit) per posted line group
+
+
+def _lines_2045(db: Session, tenant: UUID) -> Lines2045:
+    """Every posted ledger line on the tenant's 2045 account(s), grouped by (journal, description). No account is
+    required to exist: a tenant without 2045 simply has no lines."""
+    rows = db.execute(
+        sa.select(
+            PostedLedgerLine.journal_id,
+            PostedLedgerLine.description,
+            sa.func.sum(PostedLedgerLine.debit - PostedLedgerLine.credit),
+        )
+        .join(Account, (Account.tenant_id == PostedLedgerLine.tenant_id) & (Account.id == PostedLedgerLine.account_id))
+        .where(PostedLedgerLine.tenant_id == tenant, Account.tenant_id == tenant, Account.code == rules.S8_CODE)
+        .group_by(PostedLedgerLine.journal_id, PostedLedgerLine.description)
+    ).all()
+    return [(str(j), None if d is None else str(d), Decimal(n)) for j, d, n in rows]
+
+
+def check_2045_ledger(lines: Lines2045, journal_id: str | None, parties: dict[str, Decimal], gl_net: Decimal) -> None:
+    """The ledger is the control (B12 section 3.3 step 4): every posted 2045 line belongs to the S8 reclass journal; per
+    ``claimant:<party>`` description the net equals the file's party ``gl`` and the party sets are equal; the parties
+    sum to the 2045 net. Nothing is absorbed: a difference refuses by name."""
+    foreign = {j for j, _d, _n in lines if journal_id is None or j != journal_id}
+    if foreign:
+        refuse("attribution_2045_foreign_postings", f"{len(foreign)} foreign journals")
+    prefix = reclass.CLAIMANT_PREFIX
+    ledger: dict[str, Decimal] = defaultdict(lambda: ZERO)
+    for _j, description, n in lines:
+        if description is None or not description.startswith(prefix):
+            refuse("attribution_2045_party_mismatch", "a 2045 line without the claimant prefix")
+        ledger[_canonical(description.removeprefix(prefix))] += n
+    wanted = {_canonical(k): v for k, v in parties.items()}
+    if len(wanted) != len(parties) or dict(ledger) != wanted:
+        refuse("attribution_2045_party_mismatch")
+    if sum(parties.values(), ZERO) != gl_net:
+        refuse("attribution_2045_gl_mismatch")
+
+
+def _check_s8_attribution(
+    db: Session, tenant: UUID, s8: dict[str, Any], raw: bytes, *, functional: str
+) -> tuple[dict[str, Any], dict[str, Decimal]]:
+    """B12: the 2045 file is the one the S8 receipt sealed, has the exact shape, and equals the posted ledger.
+    Returns (parsed body, party key -> gl)."""
+    sha = sha256_bytes(raw)
+    if s8.get("attribution_2045_sha256") != sha:
+        refuse("s8_attribution_not_bound")
+    try:
+        att, _sha = parse_gl_attribution(raw)
+    except LedgerRefused:
+        return refuse("s8_attribution_invalid")
+    if (
+        att.code != rules.S8_CODE
+        or att.currency != functional
+        or att.explained
+        or att.unattributed
+        or att.opening_residue != 0
+        or any(p.kind != "employee" for p in att.gl)
+    ):
+        refuse("s8_attribution_invalid")
+    journal = s8.get("journal")
+    journal_id = journal.get("journal_id") if isinstance(journal, dict) else None
+    parties = {p.key: v for p, v in att.gl.items()}
+    lines = _lines_2045(db, tenant)
+    gl_net = sum((n for _j, _d, n in lines), ZERO)
+    check_2045_ledger(lines, None if journal_id is None else str(journal_id), parties, gl_net)
+    return json.loads(raw), parties
+
+
+def _check_s8_absent(db: Session, tenant: UUID) -> None:
+    """``--absent s8`` is allowed only with GL(2045) = 0 and no claim-reclass journal (the 2045 twin of
+    ``s8_fragment_required``)."""
+    if _s8_journals(db, tenant) or any(n != 0 for _j, _d, n in _lines_2045(db, tenant)):
+        refuse("s8_required_for_2045")
 
 
 def _legacy_account_check(legacy: sa.Connection, accounts: list[str], code: str) -> None:
@@ -322,17 +412,19 @@ def produce(
     fragment: dict[str, Decimal] | None = None
     held_2040: list[core.HeldRow] = []
     fragment_unkeyed = 0
+    s8_2045: tuple[dict[str, Any], dict[str, Decimal]] | None = None
     if sources.s8_fragment is not None:
         fragment, held_2040, fragment_unkeyed = core.parse_fragment(
             strict_json(sources.s8_fragment, "invalid_claims_fragment")
         )
-        _check_s8_receipt(
+        s8_body = _check_s8_receipt(
             sources.s8_receipt or b"",
             sources.sha("s8_fragment"),
             tenant=tenant,
             snapshot_sha=str(shas.get("legacy_snapshot")),
             v2_journals=_s8_journals(db, tenant),
         )
+        s8_2045 = _check_s8_attribution(db, tenant, s8_body, sources.s8_attribution or b"", functional=functional)
 
     receipts: dict[str, core.CodeReceipt] = {}
     reasons_unclassified: dict[str, int] = {}
@@ -374,15 +466,30 @@ def produce(
         receipt_parties = {p["key"] for p in receipts[code].body["parties"]}
         receipts[code].summary["owner_sub_parties"] = len(sub_keys)
         receipts[code].summary["party_overlap"] = len(receipt_parties & sub_keys)  # S11: the keys must meet
+    if s8_2045 is None:
+        _check_s8_absent(db, tenant)
+    else:
+        body_2045, parties_2045 = s8_2045
+        sub_keys = _owner_sub_keys(db, tenant, rules.S8_CODE, functional)
+        raw_2045 = sources.s8_attribution or b""
+        receipts[rules.S8_CODE] = core.code_receipt_from_s8(
+            raw_2045,
+            body_2045,
+            {
+                "source": "s8",
+                "s8_receipt_sha256": sources.sha("s8_receipt"),
+                "parties": len(parties_2045),
+                "gl_total": core.fmt2(-sum(parties_2045.values(), ZERO)),
+                "owner_sub_parties": len(sub_keys),
+                "party_overlap": len(set(parties_2045) & sub_keys),
+            },
+        )
     _check_opening(db, tenant, cutoff)
     if positions.v2_posted_sha(db, tenant) != v2_sha:
         refuse("moved_during_attribution")  # a tripwire, see the note above
     manifest_sources = {
         **{k: shas.get(k) for k in ("legacy_snapshot", "cutoff_receipt", "p_attr_receipt", "import_exceptions_sha256")},
-        **{
-            name: sources.sha(name)
-            for name in ("import_itemised", "unpaid_plan", "settled_plan", "s8_receipt", "s8_fragment")
-        },
+        **{name: sources.sha(name) for name in ("import_itemised", "unpaid_plan", "settled_plan", *S8_PARTS)},
     }
     manifest = core.build_manifest(
         tenant_scope=hashlib.sha256(str(tenant).encode()).hexdigest(),
@@ -424,6 +531,17 @@ def _bound(path: Path | None, sha: str | None, name: str) -> bytes | None:
     return data
 
 
+def _bound_attribution(path: Path | None, sha: str | None) -> bytes | None:
+    """The 2045 file read like every bound input, except that a sha that differs from the argument refuses
+    ``s8_attribution_not_bound``."""
+    try:
+        return _bound(path, sha, "s8_attribution")
+    except LedgerRefused as exc:
+        if exc.code == "input_sha_mismatch":
+            refuse("s8_attribution_not_bound")
+        raise
+
+
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="erp_v2.migration_ledger.attribution_cli")
     p.add_argument("--tenant-id", required=True)
@@ -434,7 +552,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--cutoff-receipt-sha256", required=True)
     p.add_argument("--p-attr-receipt", type=Path, required=True)
     p.add_argument("--p-attr-receipt-sha256", required=True)
-    for name in ("import-itemised", "unpaid-plan", "settled-plan", "s8-receipt", "s8-fragment"):
+    for name in ("import-itemised", "unpaid-plan", "settled-plan", "s8-receipt", "s8-fragment", "s8-attribution"):
         p.add_argument(f"--{name}", type=Path)
         p.add_argument(f"--{name}-sha256")
     p.add_argument(
@@ -475,6 +593,7 @@ def run(args: argparse.Namespace) -> dict[str, str]:
         settled_plan=_bound(args.settled_plan, args.settled_plan_sha256, "settled_plan"),
         s8_receipt=_bound(args.s8_receipt, args.s8_receipt_sha256, "s8_receipt"),
         s8_fragment=_bound(args.s8_fragment, args.s8_fragment_sha256, "s8_fragment"),
+        s8_attribution=_bound_attribution(args.s8_attribution, args.s8_attribution_sha256),
         absent=args.absent,
     )
     if not args.out_dir.is_dir():

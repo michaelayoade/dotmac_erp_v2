@@ -254,3 +254,32 @@ the F8 gate input):
 * A failed post-commit write of the side file is caught: the receipt is still written and the run is marked incomplete.
 * A transform manifest with no `import.unposted_wht` in its binding is a pre-B-13 manifest: `remove` is the only legal
   default (the binding is under the manifest sha256).
+
+## GL attribution receipts and the 2045 path (`attribution_cli`, B12)
+
+`python -m erp_v2.migration_ledger.attribution_cli` writes one receipt per code and the `gl-attribution-manifest`. The
+legacy-derived codes are `attribution_rules.CODES` (2000, 2040, 1410; unchanged). The 2045 receipt is not derived from
+the legacy snapshot: it is the file `claims_opening apply` writes (`attr-2045.json`) and seals in its apply receipt as
+`attribution_2045_sha256`. Without it the holdings plan cannot pass once any claim is admitted (GL(2045) != 0 needs a
+receipt, and a receipt must be listed in the manifest).
+
+* **The S8 source is three parts**, supplied together or declared absent: `--s8-receipt`, `--s8-fragment`,
+  `--s8-attribution` (each with its `--...-sha256`). A part that is not supplied refuses `source_required:<part>`;
+  `--absent s8` covers all three and a supplied part under it refuses `absent_source_supplied:s8`.
+* **Checks** (read-only REPEATABLE READ session, before any output; each refuses by name):
+  1. the S8 receipt bindings (kind, self sha, tenant, snapshot, fragment sha, the single reclass journal id);
+  2. `s8_attribution_not_bound`: the file's sha must equal both the `--s8-attribution-sha256` argument and the S8
+     receipt's `attribution_2045_sha256`;
+  3. `s8_attribution_invalid`: `parse_gl_attribution` v1, code 2045, the functional currency, no `held`, no
+     `unattributed`, `opening_residue` 0.00, every party an `employee`;
+  4. the ledger is the control: `attribution_2045_foreign_postings` (a posted 2045 line outside the S8 reclass journal),
+     `attribution_2045_party_mismatch` (per `claimant:<party>` description the net must equal the file's party `gl`, and
+     the party sets must be equal), `attribution_2045_gl_mismatch` (the parties must sum to the 2045 net);
+  5. `s8_required_for_2045`: `--absent s8` is allowed only with GL(2045) = 0 and no claim-reclass journal.
+* **Output**: the file's exact bytes as `gl-attribution-2045-<ccy>.json` (sha equals the S8 receipt's
+  `attribution_2045_sha256`), `codes["2045"]` in the manifest (`source: "s8"`, `s8_receipt_sha256`, `parties`,
+  `gl_total`, `owner_sub_parties`, `party_overlap`) and `sources.s8_attribution`. Nothing is posted, corrected or
+  deleted; a difference refuses and is never absorbed.
+* Holdings and `claims_opening` are unchanged. H2 -> H5: the holdings spec lists the 2045 file next to 2000, 2040 and
+  1410 plus the manifest; the manifest's `v2_posted_sha256` still makes any later posting fail the plan
+  (`attribution_manifest_stale`).

@@ -35,6 +35,9 @@ P_ATTR_RECEIPT_SHA256: Final = "0daa2c133a52fc0f2d77c50191fa128462c71f483e817842
 SPEC_ID: Final = "GL-ATTRIBUTION-RECEIPTS-SPEC a7272e01 amended 1206b40e (K2, K3)"
 
 CODES: Final = ("2000", "2040", "1410")
+S8_CODE: Final = (
+    "2045"  # not in CODES: its receipt is S8's (claims_opening), re-derived from the ledger, never legacy-derived
+)
 PARTY_KIND: Final = {"2000": "supplier", "2040": "employee", "1410": "employee"}
 OWNER_RULES: Final = {
     "2000": (

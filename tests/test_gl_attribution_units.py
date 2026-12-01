@@ -418,6 +418,14 @@ def test_f1_sources_require_declaration_unit():
             {"absent": ["import_itemised", "unpaid_plan", "settled_plan"], "s8_receipt": b"{}"},
             "source_required:s8_fragment",
         ),
+        (
+            {
+                "absent": ["import_itemised", "unpaid_plan", "settled_plan"],
+                "s8_receipt": b"{}",
+                "s8_fragment": b"{}",
+            },
+            "source_required:s8_attribution",
+        ),
     ):
         with pytest.raises(LedgerRefused) as e:
             acli.Sources(**kwargs).require()
