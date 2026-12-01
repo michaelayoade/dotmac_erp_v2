@@ -159,7 +159,7 @@ manifest per currency (the seam for B-14's `ar_opening_credit`; cross-check agai
 is held). T2/T3 are the B-15 mapper, not here. M3 `batch_controls` is NOT built (see the PR description).
 
 Writer role (R5): `e2_0029` creates `erp_billing_opening_writer` (or verifies an existing one: login, superuser,
-bypassrls, createrole, createdb, replication or any membership is refused; PostgreSQL below 15 is refused) and grants
+bypassrls, createrole, createdb, replication or any membership is refused; PostgreSQL below 16 is refused) and grants
 exactly the R5 list (20 INSERT tables, 9 SELECT-only, `UPDATE(generation)` on `opening_windows`, `UPDATE(id)` on
 `billing_accounts`, kernel `idempotency_records` / `outbox_events` SELECT+INSERT). It grants NO membership, not to the
 migrator. The operator (`erp_owner`)'s `SET ROLE` membership is a Michael root step for the window only
@@ -212,12 +212,22 @@ Review af472276 hardening (architect findings):
   never INHERIT or ADMIN). This is safe in graph C because `app_admin` does not reach `erp_owner`, so the
   `writer_admin_reachable` guard still passes (the earlier concern came from the reversed test graph). After the seal:
   `REVOKE erp_billing_opening_writer FROM erp_owner;`, plus the writer's INSERT grants (F9).
-- App_admin provision grants (DR3/B2): a fresh ERP genesis gives `app_admin` only `USAGE` on `mod_billing` (bi_0001),
-  and no migration grants it more (main stays deployable). Window-only, as `erp_owner`:
-  `GRANT SELECT ON ALL TABLES IN SCHEMA mod_billing TO app_admin; GRANT INSERT ON mod_billing.opening_windows TO app_admin;
-  GRANT SELECT ON ALL TABLES IN SCHEMA public TO app_admin;`, revoked after the seal. Apply now checks this read-only
-  before any write and refuses `app_admin_grants_missing:<grant>;...` naming each missing grant (for example
-  `INSERT ON mod_billing.opening_windows`) instead of the generic permission error. It grants nothing itself.
+- App_admin provision grants (DR3/B2, review F1/F5): **only on the dedicated v2 cluster (graph C, after the move to it,
+  "L2"), never on the shared `dotmac-erp` cluster.** The AR-opening apply is not run on the shared cluster at all.
+  Provision needs a CLOSED set of grants (`ar_opening_role.PROVISION_GRANTS`, proved minimal by the PG test that provisions,
+  imports and seals holding only these): `USAGE ON SCHEMA mod_billing`, `INSERT` and `SELECT` on
+  `mod_billing.opening_windows`, and `SELECT` on `mod_billing.opening_import_receipts`. A fresh genesis gives `app_admin`
+  only the schema `USAGE` (bi_0001), and no migration grants more (main stays deployable). `app_admin` ALREADY holds other
+  privileges on `public` tables from genesis (kernel 0007, 0009, 0011/0012 for the outbox claim/settle functions, 0018,
+  0031), so the window grant is a **delta against its own snapshot**, never `GRANT/REVOKE ... ON ALL TABLES`:
+  1. Snapshot `app_admin`'s ACL and record its sha256 (A0): `SELECT n.nspname, c.relname, a.privilege_type FROM pg_class c
+     JOIN pg_namespace n ON n.oid = c.relnamespace CROSS JOIN LATERAL aclexplode(c.relacl) a WHERE a.grantee =
+     'app_admin'::regrole ORDER BY 1, 2, 3` (plus the schema ACL of `mod_billing`), hashed as one text.
+  2. As `erp_owner` grant ONLY the members of `PROVISION_GRANTS` that the preflight reports missing.
+  3. After the seal, revoke exactly that delta (the pairs granted in step 2) and nothing else.
+  4. Read back: the ACL sha equals A0. Any difference is a stop.
+  Apply checks the set read-only before any write and refuses `app_admin_grants_missing:<grant>;...` naming each missing
+  grant (for example `INSERT ON mod_billing.opening_windows`) instead of the generic permission error. It grants nothing.
 - Non-functional currency: `plan` refuses any partition whose currency is not NGN (`ar_opening_fx_unsupported`) before
   anything is imported or sealed, until the P-4/P-7 ruling.
 - Merge precondition (deploy): `e2_0029` runs the role guard on every target. Probe production and rehearsal read-only

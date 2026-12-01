@@ -88,6 +88,26 @@ first open date after it with the original date in the description; `hold` BLOCK
 `closed_period_policy`, `settle_seconds`, `resummarize_days`, `history_floor`. Read by key from B-14:
 `ar.prepayment_liability_account`, `ar.prepaid_funding_account` (account id, code or exact name).
 
+### Settings CLI (DR7/B6; the stated exception to "values in the UI")
+
+No settings surface is mounted, so these settings are written by one governed operator command,
+`python -m erp_v2.billing_gl.settings_cli plan|apply` (a raw SQL upsert is refused). It is the explicit M-5 deviation from
+"values in the UI", limited to an allow-list in code: `billing_gl.tax_accounts`, `accounting_policy`
+`ar.prepayment_liability_account` and the six `migration.holding_account.<code>` keys. Properties:
+
+- Dry-run by default (`plan`); `apply` needs `ERP_SETTINGS_APPLY=1`, `--approved-spec-sha256`, `--operator-ref` and
+  `--expected-current-sha256` (the plan's `current_value_sha256`, or `absent`): a value written after the review is never
+  overwritten (`current_changed_since_review`).
+- The value passes the kernel's `validate_spec_value`, then the consumer's own checks: a VAT account must be an active,
+  postable tenant account that is not a control, migration-holding or prepayment account, `current` differs from `deferral`,
+  and the treatment is one of the tax module's codes (`standard_rated`, `zero_rated`, `exempt`, `out_of_scope`).
+  The prepayment and holding keys apply `holdings.config.resolve_account` and the control, tax-role, prepayment and sharing rules.
+- An UPDATE of a mapping already in use (the mapper enabled, or VAT positions or late bases exist) refuses
+  `settings_change_after_use`; a first CREATE is allowed. After that point changes go through the UI or the Finance flow.
+- `MIGRATION_DATABASE_URL` only (`DATABASE_URL` and `PLATFORM_DATABASE_URL` are refused); the receipt is 0600, exclusive,
+  symlink-safe and fsynced. Output and receipt show key names and value sha256 only: never a value, an account id or the
+  tenant id. Audit: the kernel settings history row and the `erp.billing_gl.setting_set` event.
+
 ## Tables (W4)
 
 `erp_billing_fact_postings` and `erp_billing_fact_windows`, FORCE RLS. `app_user` has SELECT, INSERT and a column-limited
