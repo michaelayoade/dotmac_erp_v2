@@ -134,6 +134,15 @@ def _decode_inner(value: Any, tp: Any, path: str) -> Any:
     return None
 
 
+def debit_command(**fields: Any) -> RecordOpeningLateDebitV1:
+    """Construct the typed debit command (this module is the only one that names the billing command types)."""
+    return RecordOpeningLateDebitV1(**fields)
+
+
+def credit_command(**fields: Any) -> RecordOpeningLateCreditV1:
+    return RecordOpeningLateCreditV1(**fields)
+
+
 @dataclasses.dataclass(frozen=True, slots=True)
 class LateCommand:
     kind: str
@@ -173,11 +182,38 @@ class OpeningLateItemAdapter:
 
     control_code = "1400"
     uses_actor = True  # release_once injects ``actor_ref`` (the --actor-party-id) into the command
+    requires_seal = True  # a 1400 owner command is a sealed file from ``late-commands plan``, never hand-typed
     wants_context = True  # and the posting day, clock and operator (the close-out journal)
 
     # -- locks (pure, from the raw command; taken by ``release.release`` before the snapshot) ---------------
     def lock_keys(self, tenant: UUID, command: Mapping[str, Any]) -> list[str]:
-        return late_vat.lock_keys(tenant, command)
+        from erp_v2.holdings import late_commands
+
+        return late_vat.lock_keys(tenant, late_commands.bare_of(command))  # a sealed file locks what its command locks
+
+    def planned_shares(
+        self, db: Session, tenant: UUID, typed: RecordOpeningLateCreditV1,
+        planned: tuple[Decimal, Mapping[str, Decimal]] | None = None,
+    ) -> dict[str, Decimal]:  # fmt: skip
+        """The 1455 shares a credit would absorb (read only): the release's own cumulative HALF_EVEN ``vat.shares``,
+        so ``late-commands plan`` and its release-time check never carry a second implementation."""
+        return late_vat.credit_shares(db, tenant, typed, planned)[0]
+
+    def prior_credits(self, db: Session, tenant: UUID, key: str) -> tuple[Decimal, dict[str, Decimal]]:
+        """What recorded credits of one legacy note already absorbed (amount, shares per treatment). Read only."""
+        return late_vat._prior_credits(db, tenant, key)
+
+    # -- sealed owner commands (G1): ``late-commands plan`` writes them, the release opens them ------------
+    def unseal(
+        self, db: Session, tenant: UUID, *, key: str, item_id: UUID, party: Party | None, command: Mapping[str, Any],
+        expected_seal: str,
+    ) -> Mapping[str, Any]:  # fmt: skip
+        """The bare owner command of a sealed file, after the seal, the approved seal sha and every database fact of the
+        file are verified in THIS transaction. Any difference refuses (``late_command_*``)."""
+        from erp_v2.holdings import late_commands
+
+        envelope = late_commands.open_envelope(command, expected_seal=expected_seal)
+        return late_commands.verify_facts(db, tenant, key=key, item_id=item_id, party=party, envelope=envelope)
 
     # -- checks -----------------------------------------------------------------------------------------
     def _account_id(self, db: Session, tenant: UUID, cmd: LateCommand) -> UUID:

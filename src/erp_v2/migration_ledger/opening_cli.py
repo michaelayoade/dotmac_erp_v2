@@ -9,6 +9,10 @@
     ERP_MIGRATION_LEDGER_APPLY=1 python -m erp_v2.migration_ledger.opening_cli apply ... --plan-receipt P.json \
         --approved-plan-sha256 <plan_sha256 in P.json> --receipt A.json --operator-ref <who> --apply
 
+    python -m erp_v2.migration_ledger.opening_cli lock-fy --tenant-id <uuid> --fiscal-year <code> \
+        --actor-party-id <uuid> --receipt L.json --operator-ref <who> \
+        [--apply --approval-ref <ref> --expect-periods N]   # dry-run unless --apply
+
     python -m erp_v2.migration_ledger.opening_cli gen-tb --tenant-id <uuid> --as-of YYYY-MM-DD \
         --import-receipt IMPORT.json --receipt TB.json --operator-ref <who>
 
@@ -37,7 +41,7 @@ import sqlalchemy as sa
 from sqlalchemy.orm import Session
 
 from erp_v2.migration_ledger import cli_common as cli
-from erp_v2.migration_ledger import legacy_subledger, opening
+from erp_v2.migration_ledger import legacy_subledger, lock_fy, opening
 from erp_v2.migration_ledger.common import (
     ZERO,
     canonical_sha,
@@ -139,9 +143,45 @@ def _gen_tb(args) -> dict[str, Any]:
     return opening.tb_file_body(as_of, tb)  # exactly the parse_tb schema: the receipt IS the TB file
 
 
+def _lock_fy(args) -> dict[str, Any]:
+    """Lock every period of the named fiscal year (irreversible): dry-run unless ``--apply`` (plus the env switch)."""
+    if not args.tenant_id or not args.fiscal_year or not args.actor_party_id:
+        refuse("lock_fy_args_required")
+    tenant = uuid_text(args.tenant_id, "invalid_tenant_id")
+    actor = uuid_text(args.actor_party_id, "invalid_actor_party_id")
+    cli.operator(args.operator_ref)
+    eng = cli.engine()
+    cli.install_registries()
+    try:
+        with Session(eng) as db:
+            if not args.apply:
+                db.execute(sa.text("SET TRANSACTION READ ONLY"))
+            if not db.scalar(sa.text("SELECT is_active FROM tenants WHERE id = :t"), {"t": tenant}):
+                refuse("tenant_missing_or_inactive")
+            if not args.apply:
+                out = {
+                    "mode": "lock-fy",
+                    "applied": False,
+                    **lock_fy.check(db, tenant, args.fiscal_year, args.expect_periods),
+                }
+                db.rollback()
+                return out
+            cli.require_apply(args.apply)
+            if not args.approval_ref or args.expect_periods is None:
+                refuse("lock_fy_approval_and_period_count_required")
+            ref = text(args.approval_ref, "approval_ref_required", 200)
+            out = lock_fy.lock_fiscal_year(db, tenant, args.fiscal_year, actor, ref, args.expect_periods)
+            db.commit()
+            return {"mode": "lock-fy", "applied": True, **out}
+    finally:
+        eng.dispose()
+
+
 def _run(args) -> dict[str, Any]:
     if args.mode == "gen-tb":
         return _gen_tb(args)
+    if args.mode == "lock-fy":
+        return _lock_fy(args)
     if not (args.spec and args.tb and args.ias8 and args.import_receipt):
         refuse("plan_inputs_required")
     applying = args.mode == "apply"
@@ -235,12 +275,20 @@ def _run(args) -> dict[str, Any]:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="python -m erp_v2.migration_ledger.opening_cli")
-    parser.add_argument("mode", choices=("plan", "apply", "gen-tb"))
+    parser.add_argument("mode", choices=("plan", "apply", "gen-tb", "lock-fy"))
     for name in ("spec", "tb", "ias8", "import_receipt"):
         parser.add_argument(f"--{name.replace('_', '-')}", type=Path)
     parser.add_argument("--receipt", required=True, type=Path)
     parser.add_argument("--tenant-id")
     parser.add_argument("--as-of")
+    parser.add_argument("--fiscal-year", help="lock-fy: the fiscal year CODE (every period is locked; irreversible)")
+    parser.add_argument(
+        "--approval-ref", help="lock-fy --apply: the approval, e.g. dotmac-debt-register v<N> (required)"
+    )
+    parser.add_argument(
+        "--expect-periods", type=int, help="lock-fy --apply: the period count the dry-run printed (required)"
+    )
+    parser.add_argument("--actor-party-id", help="lock-fy: the acting Finance party (an active party of the tenant)")
     parser.add_argument("--plan-receipt", type=Path)
     parser.add_argument("--approved-plan-sha256")
     parser.add_argument("--operator-ref", required=True)
@@ -250,7 +298,9 @@ def main(argv=None) -> int:
         args.receipt,
         lambda: _run(args),
         "opening",
-        pre=(lambda: cli.require_apply(args.apply)) if args.mode == "apply" else None,
+        pre=(lambda: cli.require_apply(args.apply))
+        if args.mode == "apply" or (args.mode == "lock-fy" and args.apply)
+        else None,
     )
 
 

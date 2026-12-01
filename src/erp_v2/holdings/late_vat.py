@@ -155,12 +155,21 @@ def _prior_credits(db: Session, tenant: UUID, key: str) -> tuple[Decimal, dict[s
     return sum((Decimal(r.amount) for r in rows), ZERO), shares
 
 
-def credit_shares(db: Session, tenant: UUID, typed) -> tuple[dict[str, Decimal], dict[str, LateBasis]]:
+def credit_shares(
+    db: Session, tenant: UUID, typed, planned: tuple[Decimal, Mapping[str, Decimal]] | None = None
+) -> tuple[dict[str, Decimal], dict[str, LateBasis]]:
+    """``planned``: (amount, shares per treatment) of earlier credits of the SAME note that are planned but not yet
+    recorded (``late-commands plan`` with a split credit); the release itself never passes it."""
     rows = _usable(late_bases.effective(db, tenant, BASIS_CREDIT_NOTE, *_namespace(typed.source), typed.source.key))
     if {Decimal(r.total) for r in rows.values()} != {typed.source_total.amount}:
         # Billing pins every sibling credit to the FIRST command's source_total; nothing else ties it to the legacy note.
         refuse("late_credit_source_total_differs", "the declared note total differs from the loaded legacy note")
     prior_amount, prior_shares = _prior_credits(db, tenant, typed.source.key)
+    if planned is not None:
+        prior_amount += planned[0]
+        prior_shares = {
+            t: prior_shares.get(t, ZERO) + planned[1].get(t, ZERO) for t in set(prior_shares) | set(planned[1])
+        }
     try:
         taken = vat.shares(
             {t: Decimal(r.deferred) for t, r in rows.items()},

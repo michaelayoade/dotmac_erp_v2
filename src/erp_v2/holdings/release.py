@@ -219,8 +219,13 @@ def release_once(
     on_date: date,
     now: datetime | None = None,
     actor_party_id: UUID | None = None,
+    seal_sha256: str | None = None,
 ) -> dict[str, Any]:
-    """One attempt, inside a transaction the caller opened at REPEATABLE READ and will commit or roll back."""
+    """One attempt, inside a transaction the caller opened at REPEATABLE READ and will commit or roll back.
+
+    ``seal_sha256`` (G1): the approved seal of a sealed owner command (``late-commands plan``). The command must then be
+    that sealed file, and the owner re-verifies, inside this transaction, that it matches the database facts it was derived
+    from; the bare command it returns is what is released. An owner that ``requires_seal`` (1400) refuses a command without it; other owners use the command as given."""
     operator = text(operator, "operator_ref_required")
     # F4: no preview/approve split exists for a release yet, so a single-operator release is refused while the D-9
     # policy is ON (default OFF: no runtime change).
@@ -230,6 +235,15 @@ def release_once(
     item = lock_item(db, tenant, key)
     code = item.reclass.control_code
     adapter = adapters.get(code) or refuse("release_owner_unavailable")
+    if seal_sha256 is not None:
+        unseal = getattr(adapter, "unseal", None)
+        if unseal is None:
+            refuse("owner_command_unsealable", "this owner takes no sealed command")
+        command = unseal(
+            db, tenant, key=key, item_id=item.exception.id, party=item.party, command=command, expected_seal=seal_sha256
+        )
+    elif _sealed(command):
+        refuse("seal_sha_required", "a sealed owner command is released with the approved seal sha")
     if getattr(adapter, "uses_actor", False):
         # The actor is ERP-supplied (the CLI's --actor-party-id), never read from the owner command file.
         if actor_party_id is None:
@@ -237,6 +251,8 @@ def release_once(
         if "actor_ref" in command:
             refuse("invalid_owner_command", "actor_ref is not part of the owner command file")
         command = {**command, "actor_ref": str(actor_party_id)}
+    if seal_sha256 is None and getattr(adapter, "requires_seal", False):
+        refuse("owner_command_unsealed", "this owner takes only a sealed command from late-commands plan")
     extra: dict[str, Any] = {}
     if getattr(adapter, "wants_context", False):
         extra = {"context": ReleaseContext(on_date, now, operator)}
@@ -316,7 +332,14 @@ def release_once(
             outcome="admitted", evidence_sha256=receipt.sha256,
         )  # fmt: skip
     return {"ready": True, "kind": KIND_RELEASE, "exception_state": "resolved" if remaining == 0 else "open",
-            "remaining": fmt(remaining), "journal_id": str(result.journal_id), "owner_receipt_sha256": receipt.sha256, "owner_command_sha256": command_sha}  # fmt: skip
+            "remaining": fmt(remaining), "journal_id": str(result.journal_id), "owner_receipt_sha256": receipt.sha256, "owner_command_sha256": command_sha,
+            **({} if seal_sha256 is None else {"owner_seal_sha256": seal_sha256})}  # fmt: skip
+
+
+def _sealed(command: Mapping[str, Any]) -> bool:
+    from erp_v2.holdings import late_commands
+
+    return late_commands.is_envelope(command)
 
 
 def _postcondition(db: Session, tenant: UUID, adapter: HoldingOwnerAdapter, code: str, control: cfg.AccountRef) -> None:
@@ -352,6 +375,7 @@ def release(
     operator: str,
     on_date: date | None = None,
     actor_party_id: UUID | None = None,
+    seal_sha256: str | None = None,
     lock_timeout: str = LOCK_TIMEOUT,
 ) -> dict[str, Any]:
     adapters = adapters or default_adapters()
@@ -374,6 +398,7 @@ def release(
                     operator=operator,
                     on_date=day,
                     actor_party_id=actor_party_id,
+                    seal_sha256=seal_sha256,
                 )
                 db.commit()
                 return out
