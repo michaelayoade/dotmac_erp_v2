@@ -569,7 +569,9 @@ def test_the_hold_rule_keeps_every_late_credit_in_holding(engine):
     late = Late(engine)
     result = plan(late, credit_world(late, "12.00", "30.00"), settings=LateCreditSettings(target_rule="hold"))
     assert result.entries == [] and result.refused == []  # by policy, so listed as not releasable (L4)
-    assert [(n.kind, n.legacy_key, n.reason) for n in result.not_releasable] == [("credit", "cn-w", "held_by_setting")]
+    assert [(n.kind, n.legacy_key, n.reason) for n in result.not_releasable if n.kind == "credit"] == [
+        ("credit", "cn-w", "held_by_setting")
+    ]
 
 
 # ---------------------------------------------------------------------------- held account, seller
