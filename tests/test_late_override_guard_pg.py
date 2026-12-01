@@ -260,10 +260,11 @@ def test_the_cli_plan_writes_nothing_and_its_sha_is_the_one_override_applies(eng
             {**entry("late_invoice", "inv-m", "VAT2", "2.50"), "deferred": "2.50"},
         ],
     }))  # fmt: skip
-    monkeypatch.setenv("MIGRATION_DATABASE_URL", engine.url.render_as_string(hide_password=False))
     monkeypatch.delenv("DATABASE_URL", raising=False)
 
     def run(action, *extra, env=True):
+        # the CLI pops the migration URL on use: set it for every run
+        monkeypatch.setenv("MIGRATION_DATABASE_URL", engine.url.render_as_string(hide_password=False))
         (monkeypatch.setenv if env else monkeypatch.delenv)(
             *((lb.APPLY_ENV, "1") if env else (lb.APPLY_ENV,)), **({} if env else {"raising": False})
         )
