@@ -71,7 +71,7 @@ CHECK_KEYS: Final = (
     "ledger_tables_executable",
     "cutoff_census_balanced",
     "cutoff_side_files_written",
-    "itemised_file_written",
+    "itemised_file_written_and_balanced",
     "refusal_sources_complete",
     "destination_guard_passed",
     "ledger_transition_exceptions_zero",
@@ -112,17 +112,53 @@ def exceptions_sha256(
     """sha256 over a sorted canonical list of every row exception plus the blocked spec names (order-independent).
 
     A duplicate exception is kept (a sorted list, not a set), so a repeated fault changes the digest."""
-    rows = sorted([e.source_table, e.source_key, e.column, e.reason] for e in exceptions)
-    blocked = sorted(
-        [kind, name]
-        for kind, names in (
-            ("non_executable", non_executable),
-            ("unsupplied", unsupplied),
-            ("parent_blocked", parent_blocked),
-        )
-        for name in names
+    return _digest(
+        [[e.source_table, e.source_key, e.column, e.reason] for e in exceptions],
+        {
+            "non_executable": list(non_executable),
+            "unsupplied": list(unsupplied),
+            "parent_blocked": list(parent_blocked),
+        },
     )
-    return canonical_sha({"version": 1, "exceptions": rows, "blocked": blocked})
+
+
+def _digest(rows: list[list[str]], blocked: Mapping[str, Sequence[str]]) -> str:
+    return canonical_sha(
+        {
+            "version": 1,
+            "exceptions": sorted(rows),
+            "blocked": sorted([kind, name] for kind, names in blocked.items() for name in names),
+        }
+    )
+
+
+# Receipt keys that carry the blocked spec names (the importer writes them; the parser recomputes the sha from them).
+RECEIPT_BLOCKED_KEYS: Final = {
+    "non_executable": "specs_skipped_non_executable",
+    "unsupplied": "specs_skipped_unsupplied_run_constants",
+    "parent_blocked": "specs_skipped_parent_not_imported",
+}
+_EXCEPTION_FIELDS: Final = ("source_table", "source_key", "column", "reason")
+
+
+def exceptions_sha256_from_receipt(raw: Mapping[str, Any]) -> str | None:
+    """Recompute ``exceptions_sha256`` from a receipt's own ``exceptions`` and blocked-spec lists; ``None`` when the
+    receipt lacks them or they are malformed (the caller refuses)."""
+    rows = raw.get("exceptions")
+    if not isinstance(rows, list):
+        return None
+    flat: list[list[str]] = []
+    for row in rows:
+        if not isinstance(row, Mapping) or not all(isinstance(row.get(f), str) for f in _EXCEPTION_FIELDS):
+            return None
+        flat.append([row[f] for f in _EXCEPTION_FIELDS])
+    blocked: dict[str, list[str]] = {}
+    for kind, key in RECEIPT_BLOCKED_KEYS.items():
+        names = raw.get(key)
+        if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+            return None
+        blocked[kind] = names
+    return _digest(flat, blocked)
 
 
 def census_balanced(report: _Report) -> bool:
@@ -219,7 +255,7 @@ def ledger_checks(
             and isinstance(subkobo, Mapping)
             and subkobo.get("side_file") is not None
         ),
-        "itemised_file_written": itemised_file_written is True,
+        "itemised_file_written_and_balanced": itemised_file_written is True,
         "refusal_sources_complete": not refusal_sources_incomplete,
         "destination_guard_passed": not destination_not_empty,
         "ledger_transition_exceptions_zero": refusing == 0,
@@ -232,10 +268,14 @@ def ledger_complete(checks: Mapping[str, bool]) -> bool:
 
 
 def itemised_written(transforms_section: Mapping[str, Any]) -> bool:
-    """The supplier-invoice transforms' itemised bridge file: written when the transforms ran, nothing to write when
-    they did not. A write error is never complete."""
+    """The supplier-invoice transforms' itemised bridge file is written (no write error) AND its partition balances
+    (legacy = carried + transformed + queued), or the transforms did not run. A non-empty queue is allowed: it is the
+    as-is ruling. An unbalanced partition means the file misses items, so it is never complete."""
     if "itemised_file_error" in transforms_section:
         return False
     if transforms_section.get("ran") is False:
         return True
-    return transforms_section.get("itemised_file") is not None
+    if transforms_section.get("itemised_file") is None:
+        return False
+    partition = transforms_section.get("partition")
+    return isinstance(partition, Mapping) and partition.get("balanced") is True

@@ -26,7 +26,7 @@ from dotmac_accounting.contracts import (
 from dotmac_accounting.models import Account, AccountCategory, FiscalPeriod, FiscalYear, JournalEntry, PostedLedgerLine
 from dotmac_kernel.cache import TenantScope
 from dual_control_support import set_dual_control_engine
-from migration_ledger_support import bind_rounding
+from migration_ledger_support import bind_rounding, ledger_receipt_fields
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 from test_journals_pg import NOW, _registries, seed  # noqa: F401  (hosted-Postgres fixtures)
@@ -1415,8 +1415,7 @@ def import_receipt_file(tmp_path, cutoff="2025-12-31", **over):
         "kind": "execute",
         "dry_run": False,
         "complete": False,  # DR11 A: incomplete by design; the opening needs ledger_complete only
-        "ledger_complete": True,
-        "exceptions_sha256": "f" * 64,
+        **ledger_receipt_fields(),
         "history_cutoff": {"history_cutoff": cutoff},
     }
     body.update(over)
@@ -1575,6 +1574,8 @@ def test_opening_requires_the_import_receipt_and_its_cutoff_equal_to_the_opening
         ("ledger_incomplete", {"ledger_complete": False}, "import_receipt_ledger_incomplete"),
         ("old_receipt", {"ledger_complete": None, "exceptions_sha256": None}, "import_receipt_ledger_incomplete"),
         ("no_sha", {"exceptions_sha256": None}, "import_receipt_exceptions_sha_missing"),
+        ("edited_checks", {"ledger_checks": None}, "import_receipt_ledger_checks_inconsistent"),
+        ("edited_sha", {"exceptions_sha256": "0" * 64}, "import_receipt_exceptions_sha_inconsistent"),
         ("nocutoff", {"history_cutoff": None}, "import_receipt_history_cutoff_missing"),
     ):
         code, out = plan(tmp_path / name, receipt_over=over)
@@ -1639,6 +1640,12 @@ def dr11a_receipt(directory, *, ledger_exception=False, non_ledger_exception=Tru
     body = {
         "kind": "execute", "dry_run": False, "complete": False, "ledger_complete": lc.ledger_complete(checks),
         "ledger_checks": checks, "history_cutoff": cutoff,
+        "exceptions": [
+            {"source_table": e.source_table, "source_key": e.source_key, "column": e.column, "reason": e.reason}
+            for e in exceptions
+        ],
+        "specs_skipped_non_executable": non_executable, "specs_skipped_unsupplied_run_constants": [],
+        "specs_skipped_parent_not_imported": [],
         "exceptions_sha256": lc.exceptions_sha256(
             exceptions, non_executable=non_executable, unsupplied=[], parent_blocked=[]
         ),

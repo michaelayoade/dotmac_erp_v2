@@ -23,6 +23,7 @@ from dotmac_accounting import service as accounting
 from dotmac_accounting.contracts import CreateJournal, JournalKind, JournalLineInput, SourceIdentity
 from dotmac_accounting.models import JournalEntry
 from dotmac_kernel.cache import TenantScope
+from migration_ledger_support import ledger_receipt_fields
 from sqlalchemy.orm import Session
 from test_holdings_pg import (
     OP_A,
@@ -800,8 +801,7 @@ def test_the_cli_reads_both_databases_read_only_pops_the_dsns_and_writes_only_06
                 "kind": "execute",
                 "dry_run": False,
                 "complete": False,
-                "ledger_complete": True,
-                "exceptions_sha256": "f" * 64,
+                **ledger_receipt_fields(),
                 "history_cutoff": CUTOFF.isoformat(),
             }
         )
@@ -842,7 +842,7 @@ def test_the_cli_reads_both_databases_read_only_pops_the_dsns_and_writes_only_06
     assert all(stat.S_IMODE(p.stat().st_mode) == 0o600 for p in out.iterdir())
     # DR11 A: the cutoff receipt's exceptions sha is recorded in the manifest (and it needs ledger_complete, not complete)
     manifest_body = json.loads((out / "gl-attribution-manifest.json").read_text())
-    assert manifest_body["import_exceptions_sha256"] == "f" * 64
+    assert manifest_body["import_exceptions_sha256"] == ledger_receipt_fields()["exceptions_sha256"]
     assert "import_exceptions_sha256" not in manifest_body["sources"]
     again = tmp_path / "cli-out2"
     again.mkdir()

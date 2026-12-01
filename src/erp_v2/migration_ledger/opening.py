@@ -179,7 +179,9 @@ def parse_import_receipt(raw: object) -> ImportReceiptFacts:
     """The history cutoff and ``exceptions_sha256`` of an applied, LEDGER-COMPLETE B-13 importer execute receipt.
 
     DR11 option A: ``ledger_complete`` (strict boolean) replaces ``complete`` as the precondition; ``complete`` is not
-    read at all, and a receipt without the new fields (an old one) is refused: there is no fallback.
+    read at all, and a receipt without the new fields (an old one) is refused: there is no fallback. The receipt must
+    also carry ``ledger_checks`` (exactly the check keys, all true) and an ``exceptions_sha256`` that matches its own
+    ``exceptions`` and blocked-spec lists.
     ``history_cutoff`` is read as an ISO date string or as the receipt section ``{"history_cutoff": "<date>", ...}``
     (the shape #74 emits today)."""
     if not isinstance(raw, dict) or raw.get("kind") != "execute" or raw.get("dry_run") is not False:
@@ -194,6 +196,15 @@ def parse_import_receipt(raw: object) -> ImportReceiptFacts:
     exceptions_sha = raw.get("exceptions_sha256")
     if not isinstance(exceptions_sha, str) or not SHA_RE.fullmatch(exceptions_sha):
         refuse("import_receipt_exceptions_sha_missing")
+    # Tamper evidence (defence in depth; the opening proof recomputed from legacy stays the real control): the
+    # receipt's verdict must be backed by its own checks, and its sha by its own exception list.
+    from erp_v2.importer import ledger_complete as lc
+
+    checks = raw.get("ledger_checks")
+    if not isinstance(checks, dict) or set(checks) != set(lc.CHECK_KEYS) or any(v is not True for v in checks.values()):
+        refuse("import_receipt_ledger_checks_inconsistent")
+    if lc.exceptions_sha256_from_receipt(raw) != exceptions_sha:
+        refuse("import_receipt_exceptions_sha_inconsistent")
     return ImportReceiptFacts(day(cutoff, "import_receipt_history_cutoff_invalid"), exceptions_sha)
 
 

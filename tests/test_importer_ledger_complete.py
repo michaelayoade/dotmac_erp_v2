@@ -131,7 +131,7 @@ CONDITIONS = [
         {"cutoff_sections": {"straddlers": {"side_file": "x"}, "subkobo": {"side_file": None}}},
         "cutoff_side_files_written",
     ),
-    ("itemised file not written", {"itemised_file_written": False}, "itemised_file_written"),
+    ("itemised file not written", {"itemised_file_written": False}, "itemised_file_written_and_balanced"),
     ("refusal sources incomplete", {"refusal_sources_incomplete": True}, "refusal_sources_complete"),
     ("destination not empty", {"destination_not_empty": True}, "destination_guard_passed"),
     (
@@ -204,7 +204,17 @@ def test_the_cutoff_census_equation() -> None:
 
 
 def test_the_itemised_file_rule() -> None:
-    assert lc.itemised_written({"ran": True, "itemised_file": "r.json.transforms.json"}) is True
+    balanced = {"balanced": True}
+    assert lc.itemised_written({"ran": True, "itemised_file": "r.json.transforms.json", "partition": balanced}) is True
+    # F2: an unbalanced (or missing) partition means the itemised file misses items
+    assert lc.itemised_written({"ran": True, "itemised_file": "f", "partition": {"balanced": False}}) is False
+    assert lc.itemised_written({"ran": True, "itemised_file": "f", "partition": {"balanced": 1}}) is False
+    assert lc.itemised_written({"ran": True, "itemised_file": "f", "partition": {}}) is False
+    assert lc.itemised_written({"ran": True, "itemised_file": "f"}) is False
+    # a non-empty queue is the as-is ruling and stays allowed
+    assert lc.itemised_written(
+        {"ran": True, "itemised_file": "f", "partition": balanced, "queue": {"invoices": 3}, "incomplete": ["q"]}
+    )
     assert lc.itemised_written({"ran": False}) is True  # no transforms in this run: nothing to itemise
     assert lc.itemised_written({"ran": True, "itemised_file_error": "OSError"}) is False
     assert lc.itemised_written({"ran": True}) is False  # ran but no file recorded
@@ -213,7 +223,7 @@ def test_the_itemised_file_rule() -> None:
 def test_ledger_complete_demands_exactly_the_named_boolean_checks() -> None:
     checks = good()
     assert lc.ledger_complete({**checks, "not_dry_run": 1}) is False  # truthy is not True
-    assert lc.ledger_complete({k: v for k, v in checks.items() if k != "itemised_file_written"}) is False
+    assert lc.ledger_complete({k: v for k, v in checks.items() if k != "itemised_file_written_and_balanced"}) is False
     assert lc.ledger_complete({**checks, "extra": True}) is False
     assert lc.ledger_complete({}) is False
 
@@ -243,6 +253,25 @@ def test_exceptions_sha256_is_order_independent_and_changes_on_any_edit() -> Non
     assert base != sha([a, b, c], non_executable=["t1", "t2", "t3"], unsupplied=["u"], parent_blocked=["p"])
     assert base != sha([a, b, c], non_executable=["t1", "t2"], unsupplied=["p"], parent_blocked=["u"])
     assert sha([]) == sha(()) and sha([]) != sha([a])
+
+
+def test_the_sha_recomputed_from_a_receipt_equals_the_sha_the_importer_computes() -> None:
+    """F5: the parser re-derives exceptions_sha256 from the receipt's own lists; both sides must agree."""
+    rows = [exc(key="2", reason="b"), exc("ap.invoice", "9", "total", "mismatch")]
+    direct = lc.exceptions_sha256(rows, non_executable=["t1"], unsupplied=["u"], parent_blocked=["p"])
+    receipt = {
+        "exceptions": [
+            {"source_table": e.source_table, "source_key": e.source_key, "column": e.column, "reason": e.reason}
+            for e in reversed(rows)
+        ],
+        "specs_skipped_non_executable": ["t1"],
+        "specs_skipped_unsupplied_run_constants": ["u"],
+        "specs_skipped_parent_not_imported": ["p"],
+    }
+    assert lc.exceptions_sha256_from_receipt(receipt) == direct
+    assert lc.exceptions_sha256_from_receipt({**receipt, "exceptions": None}) is None
+    assert lc.exceptions_sha256_from_receipt({**receipt, "specs_skipped_non_executable": "t1"}) is None
+    assert lc.exceptions_sha256_from_receipt({**receipt, "exceptions": [{"source_table": "t"}]}) is None
 
 
 def test_every_mod_accounting_table_is_classified() -> None:

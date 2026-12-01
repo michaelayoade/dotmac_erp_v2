@@ -6,7 +6,7 @@ from decimal import Decimal
 from pathlib import Path
 
 import pytest
-from migration_ledger_support import bind_rounding
+from migration_ledger_support import bind_rounding, ledger_receipt_fields
 
 from erp_v2.migration_ledger import bridge, opening, register, units
 from erp_v2.migration_ledger.common import LedgerRefused, canonical_sha, strict_json
@@ -106,16 +106,20 @@ def test_the_tb_is_generated_from_the_legacy_opening_period_and_a_differing_decl
 
 def test_the_import_receipt_cutoff_is_read_both_shapes_and_must_equal_the_opening_date():
     # DR11 A: ``ledger_complete`` (strict) + ``exceptions_sha256`` are the precondition; ``complete`` is not read.
-    base = {"kind": "execute", "dry_run": False, "complete": False, "ledger_complete": True, "exceptions_sha256": SHA}
+    fields = ledger_receipt_fields()
+    sha = fields["exceptions_sha256"]
+    base = {"kind": "execute", "dry_run": False, "complete": False, **fields}
     ok = {**base, "history_cutoff": "2025-12-31"}
     d = date(2025, 12, 31)
-    assert opening.parse_import_receipt(ok) == (d, SHA)
+    assert opening.parse_import_receipt(ok) == (d, sha)
     parsed = opening.parse_import_receipt({**base, "history_cutoff": {"history_cutoff": "2025-12-31"}})
-    assert parsed.cutoff == d and parsed.exceptions_sha256 == SHA
+    assert parsed.cutoff == d and parsed.exceptions_sha256 == sha
     # complete=True alone is NOT enough: no fallback to ``complete`` for an old receipt
     old = {"kind": "execute", "dry_run": False, "complete": True, "history_cutoff": "2025-12-31"}
     assert refusal(opening.parse_import_receipt, old) == "import_receipt_ledger_incomplete"
     ledger, sha_missing = "import_receipt_ledger_incomplete", "import_receipt_exceptions_sha_missing"
+    checks_bad, sha_bad = "import_receipt_ledger_checks_inconsistent", "import_receipt_exceptions_sha_inconsistent"
+    keys = list(fields["ledger_checks"])
     for bad, code in (
         ({**ok, "dry_run": True}, "invalid_import_receipt"),
         ({**ok, "kind": "plan"}, "invalid_import_receipt"),
@@ -132,8 +136,30 @@ def test_the_import_receipt_cutoff_is_read_both_shapes_and_must_equal_the_openin
         ({**base}, "import_receipt_history_cutoff_missing"),
         ({**ok, "history_cutoff": "2025-13-01"}, "import_receipt_history_cutoff_invalid"),
         ([], "invalid_import_receipt"),
+        # F5: the verdict must be backed by its own checks, and the sha by its own exception list
+        ({k: v for k, v in ok.items() if k != "ledger_checks"}, checks_bad),
+        ({**ok, "ledger_checks": {**fields["ledger_checks"], keys[0]: False}}, checks_bad),
+        ({**ok, "ledger_checks": {**fields["ledger_checks"], keys[0]: 1}}, checks_bad),
+        ({**ok, "ledger_checks": {**fields["ledger_checks"], "extra": True}}, checks_bad),
+        ({**ok, "ledger_checks": {k: v for k, v in fields["ledger_checks"].items() if k != keys[0]}}, checks_bad),
+        ({**ok, "exceptions_sha256": "0" * 64}, sha_bad),
+        ({**ok, "exceptions": [{"source_table": "t", "source_key": "k", "column": "c", "reason": "r"}]}, sha_bad),
+        ({**ok, "exceptions": [{"source_table": "t"}]}, sha_bad),
+        ({**ok, "exceptions": None}, sha_bad),
+        ({**ok, "specs_skipped_non_executable": ["mod_tax.tax_returns"]}, sha_bad),
+        ({k: v for k, v in ok.items() if k != "specs_skipped_parent_not_imported"}, sha_bad),
     ):
         assert refusal(opening.parse_import_receipt, bad) == code
+    # a receipt that really lists an exception and a blocked spec parses when its sha is computed from them
+    listed = ledger_receipt_fields(
+        [{"source_table": "ap.line", "source_key": "A1", "column": "total", "reason": "x"}],
+        non_executable=["mod_tax.tax_returns"],
+    )
+    assert (
+        opening.parse_import_receipt({**base, **listed, "history_cutoff": "2025-12-31"}).exceptions_sha256
+        == (listed["exceptions_sha256"])
+        and listed["exceptions_sha256"] != sha
+    )
     opening.require_as_of_matches_cutoff(d, d)
     assert refusal(opening.require_as_of_matches_cutoff, d, date(2025, 12, 30)) == (
         "opening_as_of_differs_from_history_cutoff"
@@ -544,7 +570,7 @@ def _codes(raw):
 
 def _receipt(**sections):
     return {
-        "kind": "execute", "dry_run": False, "complete": False, "ledger_complete": True, "exceptions_sha256": SHA,
+        "kind": "execute", "dry_run": False, "complete": False, **ledger_receipt_fields(),
         "history_cutoff": "2025-12-31",
         "history_cutoff_census": {k: {"side_file_sha256": v} for k, v in sections.items()},
     }  # fmt: skip

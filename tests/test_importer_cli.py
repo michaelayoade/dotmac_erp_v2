@@ -313,6 +313,9 @@ def test_execute_payment_refusal_receipt_and_exit_code(tmp_path, monkeypatch, ap
     # DR11 A regression: ``complete`` is unchanged, and a run with no ledger family is never ledger-complete
     assert receipt["ledger_complete"] is False and receipt["ledger_checks"]["ledger_reports_present"] is False
     assert len(receipt["exceptions_sha256"]) == 64
+    from erp_v2.importer.ledger_complete import exceptions_sha256_from_receipt
+
+    assert exceptions_sha256_from_receipt(receipt) == receipt["exceptions_sha256"]  # the parser's recompute agrees
     assert receipt["written"] == 0
     assert receipt["read"] == (2 if shape == "populated" else 0)
     if shape == "populated":

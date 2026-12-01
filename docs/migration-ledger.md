@@ -185,9 +185,11 @@ the F8 gate input):
   when ALL hold: `not_dry_run`; `history_cutoff_set`; `ledger_reports_present` and `ledger_reports_complete` (every
   `LEDGER_FAMILY` table ran with no row exception and read = written); `ledger_tables_executable` (none of them
   non-executable, unsupplied or parent-blocked); `cutoff_census_balanced` (journals, journal lines and posted ledger
-  lines: source = excluded + straddle + unbalanced unit + undated + read); `cutoff_side_files_written` (history,
-  straddlers and sub-kobo side files); `itemised_file_written` (the AP transforms' itemised file, when the transforms
-  ran); `refusal_sources_complete`; `destination_guard_passed`; and `ledger_transition_exceptions_zero`.
+  lines: source = excluded + straddle + unbalanced unit + undated + read; an undated row is counted once, as undated,
+  never also as a straddler or unit); `cutoff_side_files_written` (history,
+  straddlers and sub-kobo side files); `itemised_file_written_and_balanced` (the AP transforms' itemised file is
+  written and its partition balances, legacy = carried + transformed + queued; a non-empty queue is allowed; true when
+  the transforms did not run); `refusal_sources_complete`; `destination_guard_passed`; and `ledger_transition_exceptions_zero`.
 * `LEDGER_FAMILY` (`importer/ledger_complete.py`): accounts, account categories, fiscal years, fiscal periods, journal
   entries, journal lines, posted ledger lines. Every other `mod_accounting` table is in `NON_LEDGER_ACCOUNTING` with a
   reason; a test fails if a table is in neither list.
@@ -202,10 +204,21 @@ the F8 gate input):
 * `opening.parse_import_receipt` (used by opening_cli, attribution_cli and `units.bind_and_parse`) requires
   `kind=execute`, `dry_run` false, `ledger_complete is True`, a valid cutoff and a 64-hex `exceptions_sha256`; it returns
   both. Refusals: `import_receipt_ledger_incomplete`, `import_receipt_exceptions_sha_missing`. A receipt from before
-  DR11 A has neither field and is refused; there is no fallback to `complete`.
+  DR11 A has neither field and is refused; there is no fallback to `complete`. Tamper evidence: `ledger_checks` must
+  hold exactly the check keys, all true (`import_receipt_ledger_checks_inconsistent`), and `exceptions_sha256` must
+  equal the sha recomputed from the receipt's own `exceptions` and `specs_skipped_*` lists
+  (`import_receipt_exceptions_sha_inconsistent`). This is defence in depth: the opening proof (TB recomputed from
+  legacy) stays the real control.
 * Binding: the opening `plan_sha256` includes `import_exceptions_sha256`; the plan and apply receipts show it, and apply
   refuses a plan receipt made against another one (`import_exceptions_sha256_mismatch`). The attribution manifest
   records it as `import_exceptions_sha256`.
+* Follow-ups, not in this change:
+  * F8 needs an explicit register class for the allow-listed DRAFT legacy journals (APPROVED or SUBMITTED, not posted in
+    legacy); today they are only counted in `ledger_allowlisted_transition_exceptions` and the exceptions sha.
+  * On the F2.2 dry run, read `ledger_checks`: every key except `not_dry_run` should already be true, a free pre-apply
+    signal.
+  * A legacy APPROVED or SUBMITTED journal that DOES have posted ledger lines is a data fault: it makes
+    `ledger_transition_exceptions_zero` false, with no code remedy. It needs a ruling.
 * The non-ledger gaps (AP lines, HR, inventory, the blocked specs) are not checked here; they are caught at the F8
   completeness gate (`legacy = landed + held`).
 
