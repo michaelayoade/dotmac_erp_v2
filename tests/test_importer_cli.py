@@ -310,6 +310,12 @@ def test_execute_payment_refusal_receipt_and_exit_code(tmp_path, monkeypatch, ap
     assert main(argv) == (0 if shape == "empty" else 3)
     receipt = json.loads(receipt_path.read_text())
     assert receipt["complete"] is (shape == "empty")
+    # DR11 A regression: ``complete`` is unchanged, and a run with no ledger family is never ledger-complete
+    assert receipt["ledger_complete"] is False and receipt["ledger_checks"]["ledger_reports_present"] is False
+    assert len(receipt["exceptions_sha256"]) == 64
+    from erp_v2.importer.ledger_complete import exceptions_sha256_from_receipt
+
+    assert exceptions_sha256_from_receipt(receipt) == receipt["exceptions_sha256"]  # the parser's recompute agrees
     assert receipt["written"] == 0
     assert receipt["read"] == (2 if shape == "populated" else 0)
     if shape == "populated":
@@ -450,6 +456,8 @@ def test_execute_required_skips_cannot_hide_behind_successful_reports(
     assert main(argv) == (0 if complete else 3)
     receipt = json.loads(receipt_path.read_text())
     assert receipt["complete"] is complete
+    assert receipt["ledger_complete"] is False  # no ledger-family spec ran: never ledger-complete, whatever `complete`
+    assert all(v is True or v is False for v in receipt["ledger_checks"].values())
     assert receipt["read"] == 1 and receipt["written"] == 1
     assert not receipt["exceptions"] and not receipt["enrolment_maps_built"]
     assert receipt["specs_skipped_non_executable"] == (
