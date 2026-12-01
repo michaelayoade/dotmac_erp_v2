@@ -475,9 +475,10 @@ def _record(
 
 def _reopen_for_opening(db: Session, tenant: UUID, period, as_of: date, apply: ApplyInputs, now: datetime) -> UUID:
     from erp_v2.journals import service as journals
+    from erp_v2.migration_ledger import period_reopen
 
     try:
-        return journals.reopen_period(
+        return period_reopen.reopen_for_opening(
             db,
             tenant_id=tenant,
             period_id=period.id,

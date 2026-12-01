@@ -1286,55 +1286,6 @@ def open_period(db: Session, *, tenant_id: UUID, period_id: UUID, actor: UUID, n
         raise _map(exc) from exc
 
 
-def reopen_period(
-    db: Session,
-    *,
-    tenant_id: UUID,
-    period_id: UUID,
-    actor: UUID,
-    approval_reference: str,
-    reason: str,
-    now: datetime | None = None,
-) -> UUID:
-    """SOFT_CLOSED -> REOPENED for ONE governed purpose (the migration opening apply). Deliberately not routed: no
-    web door offers it. Returns accounting's reopen token for the caller's own ``post_journal(reopen_token=...)``
-    inside the SAME transaction; the token is never audited or logged here. The caller must re-close in that
-    transaction (``soft_close_period`` clears the token), so a failure rolls the reopen back with it."""
-    moment = _now(now)
-    approval = _text(approval_reference, "approval reference", 255)
-    why = _text(reason, "reopen reason", 2000)
-    try:
-        _actor(db, tenant_id, actor)
-        with db.begin_nested():
-            _period(db, tenant_id, period_id)
-            period = accounting.reopen_period(
-                db,
-                scope=_scope(tenant_id),
-                period_id=period_id,
-                actor_ref=str(actor),
-                approval_reference=approval,
-                reason=why,
-                occurred_at=moment,
-            )
-            token = period.reopen_token
-            if token is None:
-                raise JournalRefused("accounting_refused", "the reopen issued no token")
-            _audit(
-                db,
-                tenant_id=tenant_id,
-                actor=actor,
-                action=AUDIT_PERIOD_REOPENED,
-                entity_type="fiscal_period",
-                entity_id=str(period_id),
-                name=period.name,
-                approval_reference=approval,
-                reason=why,
-            )
-            return token
-    except _REFUSABLE as exc:
-        raise _map(exc) from exc
-
-
 def audit_fiscal_year_locked(
     db: Session, *, tenant_id: UUID, actor: UUID, fiscal_year_id: UUID, name: str, periods: int, approval_reference: str
 ) -> None:
