@@ -26,8 +26,8 @@ Allow-list:
 DSN is environment-only (``MIGRATION_DATABASE_URL``; ``DATABASE_URL`` and ``PLATFORM_DATABASE_URL`` are refused). The
 receipt is 0600, created exclusively (no symlink, ``O_NOFOLLOW``) before any read or write, fsynced, and never carries
 the tenant id or a value. Apply refuses if the stored value changed after the plan was reviewed
-(``current_changed_since_review``). An UPDATE of a mapping that is already in use (the mapper enabled, or VAT positions
-or late bases exist) refuses ``settings_change_after_use``; a first CREATE is always allowed. Re-applying the stored value
+(``current_changed_since_review``). An UPDATE of a mapping that is already in use (the mapper enabled, or VAT
+positions or late bases exist) refuses ``settings_change_after_use``; a first CREATE is always allowed. Re-applying the stored value
 is a no-op.
 """
 
@@ -176,7 +176,8 @@ def _check_tax_accounts(db, tenant_id: UUID, value: object) -> None:
     from dotmac_accounting.models import Account
     from sqlalchemy import select
 
-    assert isinstance(value, dict)  # the kernel validator already proved the shape
+    if not isinstance(value, dict):  # the kernel validator already proved the shape
+        _refuse("invalid_value")
     if any(t not in TAX_TREATMENTS for t in value):
         _refuse("unknown_treatment")
     if any(a["current"] == a["deferral"] for a in value.values()):

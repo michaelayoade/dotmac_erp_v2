@@ -26,7 +26,6 @@ from sqlalchemy.orm import Session
 from test_posting_bridge_pg import engine as _bridge_engine  # noqa: F401  (hosted-Postgres fixture)
 
 from erp_v2.importer import ar_opening_role as role_guard
-from erp_v2.importer.ar_opening_role import PROVISION_GRANTS
 from erp_v2.importer.ar_assembly import WRITER_ROLE, ArAssembly, ErpOpeningAuthority
 from erp_v2.importer.ar_census import build_census, normalise_rows
 from erp_v2.importer.ar_opening_cli import (
@@ -37,6 +36,7 @@ from erp_v2.importer.ar_opening_cli import (
     mint_billing_accounts,
     role_oid,
 )
+from erp_v2.importer.ar_opening_role import PROVISION_GRANTS
 
 
 # Legacy customer ids are UUIDs; the wave-4 import preserves them as customer_accounts.id.

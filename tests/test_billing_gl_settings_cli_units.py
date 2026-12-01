@@ -118,7 +118,7 @@ def test_every_allow_listed_key_is_a_registered_spec_of_the_declared_type():
     from dotmac_kernel.settings_models import SettingDomain
     from dotmac_kernel.settings_resolver import get_spec
 
-    import erp_v2.billing_gl.settings  # noqa: F401
+    import erp_v2.billing_gl.settings
     import erp_v2.holdings.config  # noqa: F401
 
     for (domain, key), rule in cli.ALLOWED.items():

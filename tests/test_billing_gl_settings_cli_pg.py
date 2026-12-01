@@ -62,6 +62,10 @@ def _account(engine, env, code, name, **over):
         return row.id
 
 
+def _u():
+    return str(uuid.uuid4())
+
+
 def _vat(env, current="1440", deferral="1455", treatment="standard_rated"):
     return {treatment: {"current": str(env.accounts[current]), "deferral": str(env.accounts[deferral])}}
 
@@ -144,7 +148,7 @@ def test_the_stored_value_must_still_match_the_reviewed_plan(engine):
         (lambda env: _vat(env, "1440", "AR"), "vat_account_reserved"),  # a migration holding account (default name)
         (lambda env: _vat(env, "1440", "PRE"), "vat_account_reserved"),  # the prepayment liability account
         (lambda env: {"standard_rated": {"current": str(uuid.uuid4()), "deferral": "x"}}, "invalid_value"),
-        (lambda env: {"standard_rated": {"current": str(uuid.uuid4()), "deferral": str(uuid.uuid4())}}, "account_not_found"),
+        (lambda env: {"standard_rated": {"current": _u(), "deferral": _u()}}, "account_not_found"),
     ],
 )  # fmt: skip
 def test_vat_accounts_must_be_real_distinct_unreserved_accounts_of_a_known_treatment(engine, build, code):
