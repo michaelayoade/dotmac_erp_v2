@@ -7,6 +7,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
   contents: read
@@ -48,3 +49,120 @@ jobs:
         env:
           ERP_TEST_POSTGRES_URL: postgresql+psycopg://postgres@127.0.0.1:5432/postgres
         run: uv run pytest -q
+
+  # AB5-E (design 7d29690f): validate the descriptor with Foundation a2, render the
+  # derived Compose document from a CI-only loopback-form candidate and run
+  # `docker compose config -q` on it. The a2 wheel is pinned IN THE REPO
+  # (deploy/foundation-a2.pin), not by a repository variable. While the pin is empty
+  # the job states NOT PROVEN in a warning and proves nothing; once the pin is set
+  # there is no skip path and any failure fails the job. Merge needs the pin set.
+  # Depends on Starter F2 and AB5-F being in a published a2.
+  foundation-render:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Read the a2 pin
+        id: pin
+        env:
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import tomllib
+          pin = tomllib.load(open("deploy/foundation-a2.pin", "rb"))
+          ok = bool(pin.get("version")) and bool(pin.get("sha256"))
+          print(f"pinned={'true' if ok else 'false'}")
+          print(f"version={pin.get('version', '')}")
+          print(f"sha256={pin.get('sha256', '')}")
+          PY
+          if ! grep -q 'pinned=true' "$GITHUB_OUTPUT"; then
+            echo "::warning title=foundation-render NOT PROVEN::no Foundation a2 pin committed (deploy/foundation-a2.pin); nothing was validated or rendered"
+            # A pull request that is not a draft must not be unpinned (review r2 N-2).
+            if [ "$PR_DRAFT" = "false" ]; then
+              echo "::error::deploy/foundation-a2.pin is empty and this pull request is not a draft"
+              exit 1
+            fi
+          fi
+
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        if: steps.pin.outputs.pinned == 'true'
+
+      - name: Install the pinned Foundation wheel (hash-checked)
+        if: steps.pin.outputs.pinned == 'true'
+        env:
+          UV_INDEX_FORGEJO_USERNAME: ci-reader
+          UV_INDEX_FORGEJO_PASSWORD: ${{ secrets.FORGEJO_READ_TOKEN }}
+          A2_VERSION: ${{ steps.pin.outputs.version }}
+          A2_SHA256: ${{ steps.pin.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          printf 'dotmac-deployment-foundation==%s --hash=sha256:%s\n' "$A2_VERSION" "$A2_SHA256" > "$RUNNER_TEMP/foundation.txt"
+          uv venv "$RUNNER_TEMP/f"
+          uv pip install --python "$RUNNER_TEMP/f/bin/python" --require-hashes -r "$RUNNER_TEMP/foundation.txt" \
+            --index "forgejo=https://registry.dotmac.io/api/packages/dotmac/pypi/simple/"
+          test -x "$RUNNER_TEMP/f/bin/dotmac-deploy"
+
+      - name: Validate the descriptor
+        if: steps.pin.outputs.pinned == 'true'
+        run: |
+          "$RUNNER_TEMP/f/bin/dotmac-deploy" -f deploy/product.toml validate
+
+      - name: Render the derived Compose document and check it with docker compose
+        if: steps.pin.outputs.pinned == 'true'
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/f/bin/python" - <<'PY'
+          import os, pathlib, re
+          from dotmac_deployment_foundation.spec import ProductDeploymentSpec
+          from dotmac_deployment_foundation.render.compose import render_compose
+          text = pathlib.Path("deploy/product.toml").read_text()
+          # CI-only loopback-form candidate: the sentinels are replaced BY KEY.
+          text, n_image = re.subn(r'(?m)^reference = ".*"$',
+                                  'reference = "127.0.0.1:5000/dotmac/erp_v2@sha256:' + "1" * 64 + '"', text)
+          text, n_rev = re.subn(r'(?m)^source_revision = ".*"$', 'source_revision = "' + "2" * 40 + '"', text)
+          assert (n_image, n_rev) == (1, 1), (n_image, n_rev)
+          spec = ProductDeploymentSpec.loads(text, source="ci")
+          pathlib.Path(os.environ["RUNNER_TEMP"], "compose.yml").write_text(render_compose(spec))
+          PY
+          # Dummy materials: names come from the rendered file (both ${NAME} and ${NAME:?...} forms).
+          for n in $(grep -oE '\$\{[A-Z_][A-Z0-9_]*' "$RUNNER_TEMP/compose.yml" | tr -d '${' | sort -u); do export "$n=ci-dummy"; done
+          docker compose -f "$RUNNER_TEMP/compose.yml" config -q
+
+  # Restore rehearsal against the REAL ERP v2 image (S5, designs 145dca24 and
+  # dfdc9d40). Runs on every push and same-repo PR (no variable gate: a skipped job
+  # would read as green). Not for forks (no secret).
+  # It proves capture (client container, pg_dump | age), decrypt and restore of the
+  # genesis database. The generic recovery-bundle rehearsal (Starter S2/S3) is a
+  # later step and is not run here (see scripts/ci_restore_rehearsal.sh).
+  restore-rehearsal:
+    if: ${{ github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: ${{ github.run_id }}-${{ github.run_attempt }}-ci
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install age
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends age
+
+      - name: Build the real image
+        env:
+          DOCKER_BUILDKIT: "1"
+          FORGEJO_READ_TOKEN: ${{ secrets.FORGEJO_READ_TOKEN }}
+        run: docker build --secret id=forgejo_token,env=FORGEJO_READ_TOKEN -t erp-v2-rehearsal:ci .
+
+      - name: Rehearse capture, decrypt and restore
+        env:
+          ERP_V2_IMAGE: erp-v2-rehearsal:ci
+          PG_ADMIN_PASSWORD: ${{ github.run_id }}-${{ github.run_attempt }}-ci
+        run: bash scripts/ci_restore_rehearsal.sh

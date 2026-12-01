@@ -504,3 +504,81 @@ item is reduced to confirming four surviving names (any change
 is a post-flip rename). Still owed: payroll `2040`
 confirmation, staff login on `sha-41173a3`, flip go/no-go +
 window.
+
+## Deploy unit S5: seabone staging deliverability (designs 145dca24 and dfdc9d40; PR #85)
+
+Michael's decisions of 2026-11-30: Q-A keep `encryption = "age"` with an offline recipient; Q-B a dedicated
+`erp_v2_backup` login granted on `erp_v2` only; Q-D the client image pinned to the seabone DB server's image digest;
+Q-E active bindings, no legacy env file, a staging environment value. Approved widenings: a BYPASSRLS backup login, one
+`pg_hba` line, and the per-deploy client container.
+
+Descriptor content: `expected_heads` equals `EXPECTED_STAMPED_HEADS` (31); `[database]`; `[backup.datasets.capture]`
+(`mode = "client"`); the typed `backup_age_recipients_file` param; `environment = "staging"`; no `[legacy_env_file]`;
+all bindings active except `LEGACY_DATABASE_URL`. The descriptor stays inert until Control pins a release.
+
+Depends on (not in this repository): F2 (Foundation client-mode capture and age; the table is refused by a Foundation
+without it), AB-5 (retained Compose asset), S2/S3 (generic recovery-bundle package) and Michael's P0 reads.
+
+### Database catalog (S5)
+
+`[[database.catalogs]]` is the single product-scope coordinate. Its digest is an all-zero **sentinel** and
+`deploy/database-catalog.json` does not exist. Nothing on the recovery-bundle, restore or compose path reads it (architect
+review b8a2a4b6); it only blocks the `database_drift` structural witness. It is debt: the kernel `from_assembly` refuses a stateful
+module without a `database_catalog` contribution, and at ERP v2's pinned tags only `approvals` and `commercial-agreements` carry one.
+`mapping_ref` names this section: the descriptor product is `dotmac-erp-v2`, the catalog product `dotmac-erp`.
+
+### Operator jobs the merge forced
+
+`billing_gl_vat_late_bases_plan` (read-only, rolls back), `billing_gl_vat_tie` and `governance_sod_verification` (read-only)
+are declared. The `vat-late-bases` **apply** and **override** modes are NOT declared, and `vat_extract` declares no `--late-out`,
+until a recorded go (billing freeze). Import-role jobs are inert only because `LEGACY_DATABASE_URL` stays `pre_staged`: Control
+refuses every import-role job while any import-role binding is not active. `MIGRATION_DATABASE_URL` is active for the
+`migrate` role only; never write an import-role copy of the migration DSN. `tests/test_deploy_unit.py` pins this control.
+
+### Host steps (Michael runs; nothing here is code)
+
+Secret references are named by path only; the ceremony writes the values. Control derives them as
+`bao://<ns_env>/<secrets_namespace>/kv/<role>/<lowercase binding>` with `secrets_namespace = "erp"`:
+`bao://staging/erp/kv/backup/backup_database_url` and `bao://staging/erp/kv/migrate/migration_database_url`.
+The ceremony must also cover the AppRole and policy for the new `backup` role.
+
+- P0 reads first (reader): the PG server and major, its image digest, `/usr/bin/age`, the W6 `db` network attach and that
+  network's stable subnet, the whole `pg_hba` file (does a catch-all `host all all all` line exist), the creating role of the
+  tables (expected `erp_owner`), free disk. `postgres_major` (16, assumed from CI) and the capture image digest (zero
+  placeholder) are committed from them.
+- **H1 (create the backup login).** Generate the password inside the ceremony; never print it.
+  - `CREATE ROLE erp_v2_backup LOGIN BYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION`, then
+    `ALTER ROLE erp_v2_backup SET default_transaction_read_only = on`.
+  - PUBLIC has CONNECT on every database by default, so "`erp_v2` only" is enforced by H2's reject line, not by CONNECT
+    alone. Do NOT `REVOKE CONNECT ... FROM PUBLIC` on the shared `erp_v2` (that would cut serving logins; the CI script does it
+    on its own disposable database only).
+  - In `erp_v2`: `GRANT USAGE` on every schema, `GRANT SELECT` on all tables and sequences, and
+    `ALTER DEFAULT PRIVILEGES FOR ROLE erp_owner GRANT SELECT ON TABLES, SEQUENCES TO erp_v2_backup` plus
+    `... GRANT USAGE ON SCHEMAS TO erp_v2_backup`. BACKUP runs before migrate, so without the default privileges a table or
+    schema added by deploy N makes deploy N+1's backup fail.
+  - `GRANT CONNECT ON DATABASE erp_v2 TO erp_v2_backup` explicitly (P0 may find PUBLIC CONNECT already revoked).
+  - Read-backs: attributes exactly `LOGIN BYPASSRLS`, no superuser/createdb/createrole/replication; zero memberships (not only
+    `pg_read_all_data`); zero owned objects; `erp_v2_backup` holds no table privilege other than SELECT anywhere in `erp_v2`
+    (the isolation invariant names only the three late-item tables); the number of SECURITY DEFINER functions in `erp_v2` executable by
+    `erp_v2_backup` is 0, or each is listed for Michael.
+  - Rollback order: revoke the grants and default privileges, `DROP OWNED BY erp_v2_backup`, then `DROP ROLE`; read back absent.
+- **H2 (pg_hba).** `pg_hba` is first-match, and other apps' per-network `host all all <net>` lines (for example the W6 network) would
+  also precede a pair placed only "before the catch-all". Insert the pair as the **first host-type rules** in `pg_hba.conf`:
+  `host erp_v2 erp_v2_backup <db-net> scram-sha-256` immediately followed by `host all erp_v2_backup all reject` (`all` covers IPv4
+  and IPv6), then `pg_reload_conf()`. Read-backs:
+  - the pair are the two lowest `line_number` host-type rows in `pg_hba_file_rules`, and the error column is empty;
+  - by first match, the first rule matching `erp_v2_backup` for any other database or source is `reject`;
+  - negative probe inside the ceremony: connect as `erp_v2_backup` to database `postgres` from the db network and expect
+    "pg_hba.conf rejects connection".
+- **H3 (recipients).** The public recipients file, root:root 0644, path matching `^/etc/dotmac/backup/[A-Za-z0-9._-]+\.recipients$`
+  (no `/` in the name, so no traversal). Read back: its directory is root:root and not group- or other-writable; it holds exactly one
+  recipient, equal to the WP10a OPEN-1 recipient; the private key is never on seabone.
+- **H4.** The client image present on the host by the pinned digest.
+
+The restore rehearsal is `scripts/ci_restore_rehearsal.sh` (job `restore-rehearsal`). It ran green in CI run 46596823561 at head
+57784a54 (genesis with the real image, scram, client `pg_dump | age`, decrypt, restore, table/head/row-count equality). It proves the
+grants and age only, not F2's client argv or the S2/S3 bundle. `foundation-render` runs against the committed a2 pin
+(`deploy/foundation-a2.pin`); while the pin is empty it proves nothing and fails on a PR that is not a draft.
+
+**Merge preconditions:** F2 and AB5-F in a released a2; the pin committed; one `foundation-render` run at the final head with no
+NOT PROVEN warning; the P0 values (capture image digest, `postgres_major`); architect diff-check; Michael's go.

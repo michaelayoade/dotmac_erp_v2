@@ -1,0 +1,6 @@
+# The Foundation a2 wheel that the `foundation-render` CI job installs (hash-checked) to
+# validate and render this descriptor. Committed in-repo so it cannot change outside
+# code review. EMPTY until an a2 wheel containing F2 and AB5-F is published: while empty
+# the job reports "NOT PROVEN" loudly and proves nothing. Merge precondition: both set.
+version = ""
+sha256 = ""
