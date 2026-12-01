@@ -1,0 +1,35 @@
+# Override for the candidate app once erp_v2 lives in its own cluster
+# (D1 role separation, PR-1 (b)). Use ONLY with the base candidate
+# file and the DB file, after the L2 move:
+#
+#   cd /root/erp-v2-candidate && docker compose -p erp-v2-candidate \
+#     --env-file candidate.env --env-file materials.env \
+#     -f docker-compose.yml -f docker-compose.erp-v2-db.yml \
+#     -f docker-compose.candidate.separated.yml up -d
+#
+# (see docs/erp-v2-db.md for the host layout)
+#
+# `!override` is required (Compose >= 2.24.4). A plain override would
+# MERGE networks and ports, leaving the app on dotmac_default (next to
+# v1's Redis and the old cluster) and duplicating the port binding.
+#
+# The app keeps 127.0.0.1:8013 through erp_v2_edge (a normal bridge,
+# not dotmac_default) and reaches the DB through erp_v2_internal.
+# ERP_V2_DATABASE_URL (operator env file) must name host erp_v2_db.
+services:
+  erp_v2_app:
+    networks: !override
+      - erp_v2_edge
+      - erp_v2_internal
+    ports: !override
+      - "127.0.0.1:8013:8000"
+    depends_on:
+      erp_v2_db:
+        condition: service_healthy
+
+networks:
+  # Dropped from the project: the separated app must not join it.
+  dotmac_default: !reset null
+  erp_v2_edge:
+    name: erp_v2_edge
+    driver: bridge
