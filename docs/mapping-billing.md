@@ -109,15 +109,17 @@ freeze and no repair/backfill rule remain in force.
     treatment are both the `billing_gl.tax_accounts` keys). A credit's declared `source_total` must equal the loaded
     legacy note's total (`late_credit_source_total_differs`).
   - **C5.** `vat-tie` (also the `as_is_v1` check `vat_deferral_tie`): GL 1455 = sum R_k + late bases not yet admitted
-    - credit-note debits not yet absorbed + named residue - AP input deferral - the named override difference.
-  - **G2 override difference.** A `vat-late-bases override` of a late invoice whose `deferred` differs from its
-    `remainder` names `override_difference` (deferred - remainder) per row and in total in the override plan
-    (`vat-late-bases plan --overrides O.json` previews it, writing nothing), in the apply receipt and in the load's
-    `counts`. Apply refuses a plan whose difference is not deferred - remainder (`override_difference_mismatch`). The
-    debit release refuses, before any write, an overridden invoice whose load does not name that difference
-    (`late_override_difference_unevidenced`). `vat-tie` carries the term only for admitted, evidenced rows and reports
-    each (key, remainder, deferred, difference, evidence sha); an unevidenced row fails the tie by name
-    (`vat_override_difference_unevidenced`).
+    - credit-note debits not yet absorbed + named residue - AP input deferral.
+  - **G2 override balance.** C5 carries NO term for an override. A `vat-late-bases override` may only re-attribute
+    within its key: per (legacy key, deferral account) the overridden rows' sum of `deferred` must equal their sum of
+    `remainder` (invoice) or of `journal_1455` (credit note), else `override_difference_nonzero`; every E38 row of a named
+    key must be in the same plan (`override_key_incomplete`). Apply re-derives both inside its own transaction from the
+    database rows. The debit and credit previews repeat the check from the basis rows (not from any counts) and refuse
+    `late_override_difference_nonzero` before any write. `vat-late-bases plan --overrides O.json` previews an override
+    and writes nothing (its sha is the one `override` takes); rows show `override_vs_basis` as information only. A real
+    difference (misstatement) stays in the 1400 holding and goes to the manual exceptions review; Finance corrects the GL
+    under the error policy. `vat-tie` reports `override_drift` and fails `vat_override_difference_nonzero` if an effective
+    overridden key nets non-zero (loaded around the guard).
   - **Concurrency.** Document VAT state is serialised by an advisory lock (`vat_plan.vat_lock_key`): the mapper takes it in
     `load_doc`/`persist`; the release takes it on a dedicated connection BEFORE its snapshot (a lock taken inside a
     REPEATABLE READ transaction would be granted after the snapshot). Every release wait is bounded by `lock_timeout`

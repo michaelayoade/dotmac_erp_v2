@@ -46,7 +46,7 @@ from erp_v2.billing_gl.models import (
 from erp_v2.holdings import posting
 from erp_v2.holdings.errors import refuse
 from erp_v2.holdings.models import KIND_LATE_VAT_CLOSEOUT, LATE_VAT_NS, late_closeout_document_id
-from erp_v2.migration_ledger.common import LedgerRefused, canonical_sha, fmt
+from erp_v2.migration_ledger.common import canonical_sha, fmt
 
 ZERO: Final = Decimal(0)
 REF_PREFIX: Final = "late:"
@@ -91,14 +91,11 @@ def _usable(rows: dict[str, LateBasis]) -> dict[str, LateBasis]:
     for row in rows.values():
         if row.deferred is None:
             refuse(f"late_vat_basis_e38:{row.e38_reason}"[:80])
+    # G2: an overridden key must still hold exactly what the legacy GL holds, per deferral account; computed from the
+    # basis rows themselves (not from any recorded counts), before anything is written
+    if late_bases.balance_differences(late_bases.effective_override_rows(list(rows.values()))):
+        refuse("late_override_difference_nonzero", "the overridden deferral differs from the legacy GL amount")
     return rows
-
-
-def _require_difference_evidence(db: Session, tenant: UUID, rows: dict[str, LateBasis]) -> dict[str, str]:
-    try:
-        return late_bases.require_difference_evidence(db, tenant, rows)
-    except LedgerRefused as exc:
-        refuse(exc.code, str(exc))
 
 
 def _namespace(source) -> tuple[str, str]:
@@ -140,7 +137,6 @@ def preview_debit(db: Session, tenant: UUID, typed) -> dict[str, LateBasis]:
     basis_tax = {t: Decimal(r.tax) for t, r in rows.items()}
     if {t: v for t, v in command_tax.items() if v != 0} != {t: v for t, v in basis_tax.items() if v != 0}:
         refuse("late_debit_tax_disagrees", "the command's tax per treatment differs from the loaded basis")
-    _require_difference_evidence(db, tenant, rows)  # G2: an unnamed override difference would break the tie
     return rows
 
 
@@ -229,9 +225,7 @@ def _fact_of(db: Session, tenant: UUID, item) -> UUID:
     return fact_id
 
 
-def _evidence(
-    db: Session, tenant: UUID, item, kind: str, typed, basis_load: UUID, absorbed, closeout, override_difference=None
-) -> Written:
+def _evidence(db: Session, tenant: UUID, item, kind: str, typed, basis_load: UUID, absorbed, closeout) -> Written:
     fact_id = _fact_of(db, tenant, item)
     amount = typed.amount.amount
     body = {
@@ -246,8 +240,6 @@ def _evidence(
         "absorbed": {t: fmt(a) for t, a in sorted(absorbed.items()) if a != 0},
         "closeout_journal_id": None if closeout is None else str(closeout),
     }
-    if override_difference:  # only when an override moved the deferral: ordinary evidence shas are unchanged
-        body["override_difference"] = dict(sorted(override_difference.items()))
     sha = canonical_sha(body)
     db.add(
         LateItemVat(
@@ -322,8 +314,7 @@ def record_debit(db: Session, tenant: UUID, typed, item, rows: dict[str, LateBas
             db, tenant, position.id, movement_fact_id(item.item_id, treatment),
             vat.Move(treatment, "defer", deferred, ZERO, ZERO, False, "late"), None,
         )  # fmt: skip
-    named = _require_difference_evidence(db, tenant, rows)
-    return _evidence(db, tenant, item, EVIDENCE_DEBIT, typed, _newest_load(db, tenant, rows), {}, None, named)
+    return _evidence(db, tenant, item, EVIDENCE_DEBIT, typed, _newest_load(db, tenant, rows), {}, None)
 
 
 def record_credit(
