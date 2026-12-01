@@ -7,6 +7,7 @@ from __future__ import annotations
 
 # ruff: noqa: E501
 import os
+from contextlib import contextmanager
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
@@ -24,6 +25,7 @@ from dotmac_kernel.models import Tenant
 from sqlalchemy.orm import Session
 from test_posting_bridge_pg import engine as _bridge_engine  # noqa: F401  (hosted-Postgres fixture)
 
+from erp_v2.importer import ar_opening_role as role_guard
 from erp_v2.importer.ar_assembly import WRITER_ROLE, ArAssembly, ErpOpeningAuthority
 from erp_v2.importer.ar_census import build_census, normalise_rows
 from erp_v2.importer.ar_opening_cli import (
@@ -34,6 +36,7 @@ from erp_v2.importer.ar_opening_cli import (
     mint_billing_accounts,
     role_oid,
 )
+from erp_v2.importer.ar_opening_role import PROVISION_GRANTS
 
 
 # Legacy customer ids are UUIDs; the wave-4 import preserves them as customer_accounts.id.
@@ -319,6 +322,85 @@ def test_apply_refuses_a_plan_whose_variances_are_not_the_manifests(engine):
     tampered = {**plan, "variances": []}
     with pytest.raises(OperatorRefusal, match="variances_not_listed_in_plan"):
         _apply(engine, w, tampered, oid, approved=plan["plan_sha256"])
+
+
+def test_apply_names_the_missing_app_admin_grant_before_any_write(engine):
+    """DR3/B2: on a fresh genesis app_admin lacks INSERT on opening_windows. Apply refuses naming that exact grant,
+    before provisioning anything (no window, no admission), instead of the generic permission error."""
+
+    w = _world(engine)
+    plan, oid = _plan(engine, w)
+    with engine.begin() as c:
+        c.exec_driver_sql("REVOKE INSERT ON mod_billing.opening_windows FROM app_admin")
+    try:
+        with pytest.raises(OperatorRefusal) as refused:
+            _apply(engine, w, plan, oid)
+        assert refused.value.reason == "app_admin_grants_missing:INSERT ON mod_billing.opening_windows"
+        assert refused.value.receipt["admitted"] == [] and not refused.value.receipt["sealed"]
+        with Session(engine) as db, db.begin():
+            db.execute(sa.text("SELECT set_config('app.current_tenant', :t, true)"), {"t": str(w.tenant)})
+            assert get_opening_window(db, scope=w.scope) is None
+    finally:
+        with engine.begin() as c:
+            c.exec_driver_sql("GRANT INSERT ON mod_billing.opening_windows TO app_admin")
+    receipt = _apply(engine, w, plan, oid)  # with the grant restored the same plan proceeds
+    assert receipt["sealed"]
+
+
+def _grant_sql(kind, target, privilege, verb):
+    obj = f"SCHEMA {target}" if kind == "schema" else target
+    return f"{verb} {privilege} ON {obj} {'TO' if verb == 'GRANT' else 'FROM'} app_admin"
+
+
+@contextmanager
+def _only_provision_grants(engine):
+    """Drop every broad SELECT the module fixture gave app_admin, grant exactly PROVISION_GRANTS, restore afterwards."""
+
+    with engine.begin() as c:
+        c.exec_driver_sql("REVOKE SELECT ON ALL TABLES IN SCHEMA mod_billing FROM app_admin")
+        c.exec_driver_sql("REVOKE SELECT ON ALL TABLES IN SCHEMA public FROM app_admin")
+        c.exec_driver_sql("REVOKE INSERT ON mod_billing.opening_windows FROM app_admin")
+        for grant in PROVISION_GRANTS:
+            c.exec_driver_sql(_grant_sql(*grant, "GRANT"))
+    try:
+        yield
+    finally:
+        with engine.begin() as c:
+            c.exec_driver_sql("GRANT SELECT ON ALL TABLES IN SCHEMA mod_billing TO app_admin")
+            c.exec_driver_sql("GRANT SELECT ON ALL TABLES IN SCHEMA public TO app_admin")
+            c.exec_driver_sql("GRANT INSERT ON mod_billing.opening_windows TO app_admin")
+
+
+def test_the_closed_provision_grant_set_alone_is_enough_for_provision_import_and_seal(engine):
+    """F5: no ALL TABLES. Only PROVISION_GRANTS (schema USAGE, opening_windows INSERT+SELECT, opening_import_receipts
+    SELECT) are held by app_admin, and the whole apply still provisions, imports every partition and seals."""
+
+    w = _world(engine)
+    plan, oid = _plan(engine, w)
+    with _only_provision_grants(engine):
+        with engine.connect() as c:
+            assert role_guard.provision_grant_problems(c) == []
+        receipt = _apply(engine, w, plan, oid)
+    assert receipt["sealed"] and receipt["window"] == "provisioned"
+
+
+def test_removing_any_one_provision_grant_is_named_before_any_write(engine):
+    w = _world(engine)
+    plan, oid = _plan(engine, w)
+    with _only_provision_grants(engine):
+        for grant in PROVISION_GRANTS:
+            with engine.begin() as c:
+                c.exec_driver_sql(_grant_sql(*grant, "REVOKE"))
+            try:
+                with pytest.raises(OperatorRefusal) as refused:
+                    _apply(engine, w, plan, oid)
+                assert refused.value.reason == "app_admin_grants_missing:" + role_guard.grant_name(*grant)
+                with Session(engine) as db, db.begin():
+                    db.execute(sa.text("SELECT set_config('app.current_tenant', :t, true)"), {"t": str(w.tenant)})
+                    assert get_opening_window(db, scope=w.scope) is None
+            finally:
+                with engine.begin() as c:
+                    c.exec_driver_sql(_grant_sql(*grant, "GRANT"))
 
 
 def test_variances_are_listed_sha_bound_and_apply_proceeds_without_any_env_switch(engine):

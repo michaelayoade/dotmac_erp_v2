@@ -25,7 +25,8 @@ PREPAID_FUNDING_KEY: Final = "ar.prepaid_funding_account"
 PREPAYMENT_DEFAULT: Final = "Customer prepayments"
 
 
-def _account_ref(value: object) -> None:
+def account_ref_validator(value: object) -> None:
+    """The shared spec validator for an account reference setting: an account code or an exact account name."""
     if value is None:
         return
     if not isinstance(value, str) or not value.strip() or value != value.strip() or len(value) > 120:
@@ -41,7 +42,7 @@ PREPAYMENT_SPEC: Final[SettingSpec[str | None]] = SettingSpec(
     description="Account (code or exact name) holding customer prepayments and available credit.",
     required_at=None,
     inherits=False,
-    validator=_account_ref,
+    validator=account_ref_validator,
 )
 
 PREPAID_FUNDING_SPEC: Final[SettingSpec[str | None]] = SettingSpec(
@@ -53,7 +54,7 @@ PREPAID_FUNDING_SPEC: Final[SettingSpec[str | None]] = SettingSpec(
     description="Account (code or exact name) for prepaid-funding positions. Unset blocks prepaid-funding postings.",
     required_at=None,
     inherits=False,
-    validator=_account_ref,
+    validator=account_ref_validator,
 )
 
 register_specs([PREPAYMENT_SPEC, PREPAID_FUNDING_SPEC])
