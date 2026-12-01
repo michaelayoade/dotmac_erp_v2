@@ -1,0 +1,13 @@
+[Unit]
+Description=ERP v2 dedicated cluster verified backup
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+# Root-only file typed at ship time: ERP_V2_BACKUP_OFFHOST_TARGET (required),
+# and any other setting from scripts/backup_erp_v2_db.sh. Never in Git.
+EnvironmentFile=/root/erp-v2-db/backup.env
+ExecStart=/root/erp-v2-db/backup_erp_v2_db.sh --apply
+# A failed run leaves the unit failed (visible in systemctl --failed) and
+# does not touch last-success.

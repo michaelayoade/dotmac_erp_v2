@@ -1,0 +1,51 @@
+# ERP v2 dedicated PostgreSQL cluster (D1 role separation, PR-1 (a)).
+# Separate file on purpose: deploy/docker-compose.candidate.yml is
+# unchanged, so main stays deployable against today's shared cluster
+# until the L2 move.
+#
+#   docker compose -f deploy/docker-compose.erp-v2-db.yml up -d
+#
+# - Alpine image pinned by digest (Debian/glibc is forbidden: text
+#   ordering would change under the sha-bound importer receipts).
+# - The DB joins erp_v2_internal ONLY (internal: true) and publishes
+#   NO port. Nothing outside that network can reach it.
+# - The superuser password is read from a root-only file on the host
+#   (never Git, never an env value). Path is a setting; the file is
+#   created at ship time.
+# - Roles/ACL: deploy/erp-v2-db/role-closure.sql (no passwords).
+services:
+  erp_v2_db:
+    image: ${ERP_V2_DB_IMAGE:-postgres:16.16-alpine3.24@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d}
+    container_name: erp_v2_db
+    restart: unless-stopped
+    command: ["postgres", "-c", "config_file=/etc/erp-v2-db/postgresql.conf"]
+    environment:
+      POSTGRES_PASSWORD_FILE: /run/secrets/erp_v2_db_superuser
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256 --encoding=UTF8"
+      PGDATA: /var/lib/postgresql/data/pgdata
+    secrets:
+      - erp_v2_db_superuser
+    volumes:
+      - erp_v2_db_data:/var/lib/postgresql/data
+      - ./erp-v2-db/postgresql.conf:/etc/erp-v2-db/postgresql.conf:ro
+      - ./erp-v2-db/pg_hba.conf:/etc/erp-v2-db/pg_hba.conf:ro
+    networks:
+      - erp_v2_internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -q -U postgres -d postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+secrets:
+  erp_v2_db_superuser:
+    file: ${ERP_V2_DB_PASSWORD_FILE:-/root/erp-v2-db/superuser.password}
+
+volumes:
+  erp_v2_db_data:
+    name: erp_v2_db_data
+
+networks:
+  erp_v2_internal:
+    name: erp_v2_internal
+    internal: true
