@@ -29,7 +29,14 @@ on the workflow row. Only journals whose source owner is the declared legacy imp
 
 `/finance/periods`: open (FUTURE only), soft-close (accounting close evidence: no unresolved manual
 journals + a Finance review reference), lock. Reopen, and creating fiscal years/periods/accounts, are
-not exposed (accounting a1 `create_*` helpers carry the `_flush_unique` defect; fix is accounting a2).
+not exposed on any route (accounting a1 `create_*` helpers carry the `_flush_unique` defect; fix is accounting a2).
+`erp_v2.journals.service` has no reopen. The single exception is the migration opening apply
+(`migration_ledger/period_reopen.py`, called only by `migration_ledger/opening.py`; an AST test pins that): it
+reopens the one non-adjustment SOFT_CLOSED period containing the opening's as-of date, only while no opening is
+posted, posts with accounting's reopen token and re-closes in the same savepoint, so a failure can never leave a
+period REOPENED (audit `erp.period.reopened`, `erp.period.soft_closed`). The operator step
+`opening_cli lock-fy` locks every period of one named fiscal year (irreversible; dry-run by default; `--apply`,
+`--approval-ref` and `--expect-periods N` required; audit `erp.period.locked` per period and `erp.fiscal_year.locked`).
 
 ## Functional currency
 

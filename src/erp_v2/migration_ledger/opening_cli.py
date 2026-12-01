@@ -10,7 +10,8 @@
         --approved-plan-sha256 <plan_sha256 in P.json> --receipt A.json --operator-ref <who> --apply
 
     python -m erp_v2.migration_ledger.opening_cli lock-fy --tenant-id <uuid> --fiscal-year <code> \
-        --actor-party-id <uuid> --receipt L.json --operator-ref <who> [--apply]  # dry-run unless --apply
+        --actor-party-id <uuid> --receipt L.json --operator-ref <who> \
+        [--apply --approval-ref <ref> --expect-periods N]   # dry-run unless --apply
 
     python -m erp_v2.migration_ledger.opening_cli gen-tb --tenant-id <uuid> --as-of YYYY-MM-DD \
         --import-receipt IMPORT.json --receipt TB.json --operator-ref <who>
@@ -148,7 +149,7 @@ def _lock_fy(args) -> dict[str, Any]:
         refuse("lock_fy_args_required")
     tenant = uuid_text(args.tenant_id, "invalid_tenant_id")
     actor = uuid_text(args.actor_party_id, "invalid_actor_party_id")
-    operator = cli.operator(args.operator_ref)
+    cli.operator(args.operator_ref)
     eng = cli.engine()
     cli.install_registries()
     try:
@@ -158,11 +159,18 @@ def _lock_fy(args) -> dict[str, Any]:
             if not db.scalar(sa.text("SELECT is_active FROM tenants WHERE id = :t"), {"t": tenant}):
                 refuse("tenant_missing_or_inactive")
             if not args.apply:
-                out = {"mode": "lock-fy", "applied": False, **lock_fy.check(db, tenant, args.fiscal_year)}
+                out = {
+                    "mode": "lock-fy",
+                    "applied": False,
+                    **lock_fy.check(db, tenant, args.fiscal_year, args.expect_periods),
+                }
                 db.rollback()
                 return out
             cli.require_apply(args.apply)
-            out = lock_fy.lock_fiscal_year(db, tenant, args.fiscal_year, actor, f"operator:{operator}")
+            if not args.approval_ref or args.expect_periods is None:
+                refuse("lock_fy_approval_and_period_count_required")
+            ref = text(args.approval_ref, "approval_ref_required", 200)
+            out = lock_fy.lock_fiscal_year(db, tenant, args.fiscal_year, actor, ref, args.expect_periods)
             db.commit()
             return {"mode": "lock-fy", "applied": True, **out}
     finally:
@@ -274,6 +282,12 @@ def main(argv=None) -> int:
     parser.add_argument("--tenant-id")
     parser.add_argument("--as-of")
     parser.add_argument("--fiscal-year", help="lock-fy: the fiscal year CODE (every period is locked; irreversible)")
+    parser.add_argument(
+        "--approval-ref", help="lock-fy --apply: the approval, e.g. dotmac-debt-register v<N> (required)"
+    )
+    parser.add_argument(
+        "--expect-periods", type=int, help="lock-fy --apply: the period count the dry-run printed (required)"
+    )
     parser.add_argument("--actor-party-id", help="lock-fy: the acting Finance party (an active party of the tenant)")
     parser.add_argument("--plan-receipt", type=Path)
     parser.add_argument("--approved-plan-sha256")

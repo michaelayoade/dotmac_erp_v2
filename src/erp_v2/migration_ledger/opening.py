@@ -473,20 +473,20 @@ def _record(
 # not in the opening journal; the per-currency ties (``control_ties_per_currency``) and the B-14 holding depend on it.
 
 
-def _reopen_for_opening(db: Session, tenant: UUID, period, as_of: date, apply: ApplyInputs, now: datetime) -> UUID:
+def _reopen_for_opening(db: Session, tenant: UUID, as_of: date, apply: ApplyInputs, now: datetime) -> UUID:
     from erp_v2.journals import service as journals
     from erp_v2.migration_ledger import period_reopen
 
     try:
-        return period_reopen.reopen_for_opening(
+        _period_id, token = period_reopen.reopen_for_opening(
             db,
             tenant_id=tenant,
-            period_id=period.id,
+            as_of=as_of,
             actor=apply.approver_party_id,
             approval_reference=apply.plan_sha256,  # the approved opening plan sha
-            reason=f"FY opening (B-9r) as of {as_of.isoformat()}",
             now=now,
         )
+        return token
     except journals.JournalRefused as exc:
         refuse("opening_period_reopen_refused", exc.code)
 
@@ -537,7 +537,7 @@ def apply_opening(db: Session, tenant: UUID, inputs: OpeningInputs, apply: Apply
                 # B11: the importer lands legacy SOFT_CLOSED periods as SOFT_CLOSED. Reopen exactly this period, only
                 # now (no opening posted yet), inside this savepoint; it is re-closed below, so a failure anywhere
                 # rolls the reopen back with everything else.
-                reopen_token = _reopen_for_opening(db, tenant, period, inputs.as_of, apply, now)
+                reopen_token = _reopen_for_opening(db, tenant, inputs.as_of, apply, now)
             elif period.status == PeriodStatus.LOCKED:
                 refuse("opening_period_locked", "a locked period is never reopened")
             elif period.status == PeriodStatus.FUTURE:

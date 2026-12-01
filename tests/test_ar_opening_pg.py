@@ -164,7 +164,7 @@ def _world(engine, *, variance: bool = False) -> SimpleNamespace:
     )
 
 
-def _plan(engine, w, dual="on"):
+def _plan(engine, w, dual="on", occurred_at=NOW):
     with Session(engine) as db, db.begin():
         db.execute(sa.text("SELECT set_config('app.current_tenant', :t, true)"), {"t": str(w.tenant)})
         plan = build_plan(
@@ -172,12 +172,23 @@ def _plan(engine, w, dual="on"):
             db,
             scope=w.scope,
             migration_authority_ref=REF,
-            occurred_at=NOW,
+            occurred_at=occurred_at,
             params={},
             dual_control=dual,
             gl_attribution_sha256=GL_SHA,
         )
         return plan, role_oid(db)
+
+
+def test_b10_the_plan_sha_binds_occurred_at_and_matches_for_the_same_typed_value(engine):
+    from datetime import timedelta
+
+    w = _world(engine)
+    first, _ = _plan(engine, w)
+    again, _ = _plan(engine, w)
+    later, _ = _plan(engine, w, occurred_at=NOW + timedelta(seconds=1))
+    assert first["plan_sha256"] == again["plan_sha256"]
+    assert later["plan_sha256"] != first["plan_sha256"]
 
 
 def _authority(w, oid, dual="on"):
