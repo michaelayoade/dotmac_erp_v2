@@ -27,8 +27,8 @@ DSN is environment-only (``MIGRATION_DATABASE_URL``; ``DATABASE_URL`` and ``PLAT
 receipt is 0600, created exclusively (no symlink, ``O_NOFOLLOW``) before any read or write, fsynced, and never carries
 the tenant id or a value. Apply refuses if the stored value changed after the plan was reviewed
 (``current_changed_since_review``). An UPDATE of a mapping that is already in use (the mapper enabled, or VAT
-positions or late bases exist) refuses ``settings_change_after_use``; a first CREATE is always allowed. Re-applying the stored value
-is a no-op.
+positions or late bases exist) refuses ``settings_change_after_use``; a first CREATE is always allowed.
+Re-applying the stored value is a no-op.
 """
 
 from __future__ import annotations
