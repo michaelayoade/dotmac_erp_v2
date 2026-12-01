@@ -25,6 +25,7 @@ from erp_v2.migration_ledger.common import LedgerRefused
 
 def late(gl, invoices, *, allocations=(), credit_notes=(), carried_items=None, **kw):
     out: dict = {}
+    carried_out: dict = {}
     data = legacy(gl, invoices, allocations, credit_notes)
     gl_total = sum((g.net_credit for g in data.gl), D(0))
     body, report = vx.derive(
@@ -35,9 +36,10 @@ def late(gl, invoices, *, allocations=(), credit_notes=(), carried_items=None, *
         v2_opening_net_credit=gl_total,
         ap_positions=D(0),
         late_out=out,
+        carried_out=carried_out,
         **kw,
     )
-    return out, body, report
+    return vx.finalize_late(out, carried_out["rows"], body), body, report
 
 
 I1 = carried("i1", "120.00")
@@ -150,3 +152,54 @@ def test_the_late_file_is_created_0600_and_exclusive(tmp_path) -> None:
     with pytest.raises(FileExistsError):
         vx._create(path)
     assert json.loads(json.dumps(estate()[0]))["version"] == vx.LATE_VERSION
+
+
+def test_carried_remainders_follow_the_late_rule_and_sum_to_the_carried_remaining() -> None:
+    inv = carried("i1", "60.00")
+    odd = carried("odd", "120.00")
+    out, _, report = late(
+        [
+            line("INVOICE", "i1", "20.00"),
+            line(vx.RECLASS_SOURCE, "p1", "-10.00"),
+            line("INVOICE", "odd", "9.00"),  # legacy credit 9.00 but 20.00 of tax in its lines: inconsistent
+        ],
+        {"i1": invoice(), "odd": invoice("O", "120.00", "20.00")},
+        allocations=[("p1", "i1", D("60.00"))],
+        carried_items=[inv, odd],
+    )
+    rows = {r["legacy_key"]: r for r in out["carried"]}
+    assert rows["i1"]["remainder"] == "10.000000" and rows["i1"]["deferred"] == "10.000000"
+    assert rows["odd"]["remainder"] == "9.000000" and rows["odd"]["deferred"] is None  # the whole remaining, E38
+    assert rows["odd"]["e38_reason"] == "unattributable" and rows["odd"]["finance_override_sha256"] is None
+    assert sum((D(r["remainder"]) for r in out["carried"]), D(0)) == D(report["tie"]["carried_remaining"])
+    assert {r["document_id"] for r in out["carried"]} == {str(inv.document_id), str(odd.document_id)}
+    assert vx.late_report(out, report["residue"])["carried_e38"] == 1
+
+
+def test_a_carried_remainder_set_that_does_not_tie_the_carried_remaining_refuses(monkeypatch) -> None:
+    real = vx._carried_rows
+
+    def skewed(*args):
+        rows = real(*args)
+        rows[0] = {**rows[0], "remainder": "0.010000"}
+        return rows
+
+    monkeypatch.setattr(vx, "_carried_rows", skewed)
+    with pytest.raises(LedgerRefused) as refused:
+        estate()
+    assert refused.value.code == "carried_remainders_untied"
+
+
+def test_the_carried_section_leaves_the_items_file_and_the_residue_sha_byte_identical() -> None:
+    out, body, report = estate()
+    assert "carried" in out and out["version"] == vx.LATE_VERSION == 2
+    data = legacy(
+        [line("INVOICE", "i1", "20.00"), line("INVOICE", "gone", "4.00"), line("INVOICE", "cn1", "-5.00"),
+         line("INVOICE", "cn2", "-3.00")],
+        {"i1": invoice(), "gone": invoice("G", "40.00", "4.00"), "cn1": invoice("CN1", "30.00", "5.00"),
+         "cn2": invoice("CN2", "30.00", "5.00")},
+        [],
+        {"cn1", "cn2"},
+    )  # fmt: skip
+    plain_body, plain = derive([I1], data)  # without any carried or late output requested
+    assert vx.seal(plain_body) == vx.seal(body) and plain["residue_sha256"] == report["residue_sha256"]

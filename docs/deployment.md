@@ -385,6 +385,11 @@ this does not authorize adjusting balances or switching traffic.
   when an R8 late item is planned: `vat-extract ... --late-out LATE.json`, then `vat-late-bases plan|apply` (migration
   role, `ERP_BILLING_GL_VAT_LATE_APPLY=1`), then per item `holding release --actor-party-id <opening_late_item_recorder
   holder>`; `vat-tie` proves the deferral tie. Grant the role to a named person only when the first 1400 release is planned.
+- R8 G2c (carried VAT bases) adds the head `e2_0038_billing_carried_bases` (after `e2_0037`): one additive table
+  `erp_billing_vat_carried_bases` with the e2_0036 posture (FORCE RLS, `REVOKE ALL FROM PUBLIC, app_user, platform_api`,
+  `GRANT SELECT TO app_user`, insert only by a BYPASSRLS session role, UPDATE and DELETE refused; the downgrade refuses
+  while rows exist). Written once by `vat-late-bases apply` (generation 1); LATE.json is now version 2. F7 order: T2
+  `vat-opening` before T4 `vat-late-bases` (a vat-opening after the late-bases load is refused).
 - Statutory payees (PR-4b; `docs/payee-bank-instructions.md`) adds the head `e2_0024_statutory_payees` (after
   `e2_0023_staff_loan_entries`): one CHECK on `payee_bank_instructions` widened to allow kind `statutory`. The e2
   head in this section moves to it. Before the first statutory remittance Finance proposes and approves one

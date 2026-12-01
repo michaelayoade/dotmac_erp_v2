@@ -61,6 +61,13 @@ def engine(_bridge_engine):  # noqa: F811
     return _bridge_engine
 
 
+class BareAdapter(late_adapter.OpeningLateItemAdapter):
+    """These tests drive the library release with bare commands. Production requires the sealed file (``requires_seal``,
+    G1); the sealed path is covered by ``test_late_commands_pg``."""
+
+    requires_seal = False
+
+
 class Late:
     """One sealed-window world with the chart, a holder of the recorder role and helpers for items, bases and commands."""
 
@@ -97,7 +104,7 @@ class Late:
             ).all()
         self.account = {key: acct for key, acct in rows}
         self.load_id = None
-        self.adapters = {"1400": late_adapter.OpeningLateItemAdapter()}
+        self.adapters = {"1400": BareAdapter()}
 
     def _person(self, db, slugs):
         party = Party(id=uuid4(), tenant_id=self.tenant, party_type=PartyType.person, display_name="P", is_active=True)
@@ -120,7 +127,7 @@ class Late:
             load = LateBasisLoad(
                 tenant_id=self.tenant, generation=1, extract_items_sha256=SHA, late_file_sha256=SHA, residue_sha256=SHA,
                 plan_sha256=SHA, installation_id=NS[0], source_system=NS[1], residue_ar_unowned=0,
-                residue_reclass_mismatch=0, residue_manual=0, counts={}, loaded_by="t",
+                residue_reclass_mismatch=0, residue_manual=0, counts={"carried_rows": 0}, loaded_by="t",
             )  # fmt: skip
             db.add(load)
             db.flush()
@@ -761,15 +768,19 @@ def test_a_tenant_with_no_vat_history_has_nothing_to_tie(engine):
         db.rollback()
 
 
-def test_the_default_1400_adapter_releases_a_late_debit_end_to_end(engine):
+def test_the_default_1400_adapter_refuses_a_bare_command_and_records_nothing(engine):
+    """G1 (F2): the wired 1400 owner takes only a sealed command; a hand-typed one is refused in the library release."""
     late = Late(engine)
     late.item("gap-default", late.w.k("cust-1"), "107.50")
     late.bases(("late_invoice", "late-inv-default", "VAT7.5", "107.50", "7.50", "7.50", None))
-    out = release.release(
-        engine, late.tenant, "gap-default", late.debit("cust-1", "late-inv-default"),
-        operator=OP, on_date=DAY, actor_party_id=late.holder,
-    )  # fmt: skip
-    assert out["exception_state"] == "resolved" and late.count(LateItemVat) == 1
+    start = (late.journals(), late.count(OpeningLateItem), late.count(LateItemVat))
+    with pytest.raises(HoldingRefused) as e:
+        release.release(
+            engine, late.tenant, "gap-default", late.debit("cust-1", "late-inv-default"),
+            operator=OP, on_date=DAY, actor_party_id=late.holder,
+        )  # fmt: skip
+    assert e.value.code == "owner_command_unsealed"
+    assert start == (late.journals(), late.count(OpeningLateItem), late.count(LateItemVat))
 
 
 def test_a_command_whose_tax_split_differs_from_the_basis_is_refused_per_treatment(engine):

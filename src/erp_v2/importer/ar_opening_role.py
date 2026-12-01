@@ -15,6 +15,7 @@ Rules (replan section 2.7, architect review af472276 findings 1, 2, 10):
 from __future__ import annotations
 
 import re
+from typing import Final
 
 import sqlalchemy as sa
 
@@ -253,6 +254,47 @@ def preflight(conn, role: str = WRITER_ROLE, *, operator: str | None = None, all
     if problems:
         raise WriterRoleRefused("writer_role_refused:" + ",".join(sorted(set(problems))))
     assert_exact_privileges(conn, role)
+
+
+PROVISION_ROLE = "app_admin"
+#: The CLOSED set app_admin needs for the provision block, as (kind, object, privilege). Derived from the block itself:
+#: the INSERT into opening_windows (bi_0009 ``guard_opening_window`` demands current_user = app_admin), the guard's read
+#: of opening_import_receipts (SECURITY INVOKER), and the read-back (``get_opening_window``, dual-control check) that
+#: still runs as app_admin. Never "ALL TABLES": a production R-step grants exactly these, and the window-only grant is
+#: the delta against app_admin's own snapshot (docs/mapping-billing.md). Proved minimal by tests/test_ar_opening_pg.py.
+PROVISION_GRANTS: Final = (
+    ("schema", "mod_billing", "USAGE"),
+    ("table", "mod_billing.opening_windows", "INSERT"),
+    ("table", "mod_billing.opening_windows", "SELECT"),
+    ("table", "mod_billing.opening_import_receipts", "SELECT"),
+)
+
+
+def grant_name(kind: str, target: str, privilege: str) -> str:
+    return f"{privilege} ON SCHEMA {target}" if kind == "schema" else f"{privilege} ON {target}"
+
+
+def provision_grant_problems(conn, role: str = PROVISION_ROLE) -> list[str]:
+    """The members of ``PROVISION_GRANTS`` that ``role`` (app_admin) lacks, as stable names, in set order.
+
+    Read-only: it grants nothing and adds no migration, so a missing grant is named BEFORE any write instead of
+    surfacing as a generic permission error.
+    """
+
+    _ident(role)
+    problems: list[str] = []
+    for kind, target, privilege in PROVISION_GRANTS:
+        if kind == "schema":
+            ok = conn.scalar(
+                sa.text("SELECT has_schema_privilege(:r, :t, :p)"), {"r": role, "t": target, "p": privilege}
+            )
+        else:
+            ok = conn.scalar(
+                sa.text("SELECT has_table_privilege(:r, :t, :p)"), {"r": role, "t": target, "p": privilege}
+            )
+        if not ok:
+            problems.append(grant_name(kind, target, privilege))
+    return problems
 
 
 def prepare_role(conn, role: str = WRITER_ROLE) -> bool:

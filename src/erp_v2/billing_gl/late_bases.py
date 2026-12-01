@@ -38,6 +38,7 @@ from erp_v2.billing_gl.models import (
     BASIS_LATE_INVOICE,
     EVIDENCE_CREDIT,
     EVIDENCE_DEBIT,
+    CarriedBasis,
     LateBasis,
     LateBasisLoad,
     LateItemVat,
@@ -58,7 +59,19 @@ APPLY_ENV = "ERP_BILLING_GL_VAT_LATE_APPLY"
 ZERO = Decimal(0)
 NO_TREATMENT = vat_extract.NO_TREATMENT
 EVIDENCE_KIND_OF_BASIS = {BASIS_LATE_INVOICE: EVIDENCE_DEBIT, BASIS_CREDIT_NOTE: EVIDENCE_CREDIT}
-FILE_KEYS = {"version", "tenant_id", "installation_id", "source_system", "items"}
+FILE_KEYS = {"version", "tenant_id", "installation_id", "source_system", "items", "carried"}
+CARRIED_KEYS = {
+    "legacy_key",
+    "document_id",
+    "treatment",
+    "tax",
+    "remainder",
+    "deferred",
+    "e38_reason",
+    "deferral_account",
+    "current_account",
+    "finance_override_sha256",
+}
 ITEM_KEYS = {
     "basis_kind",
     "legacy_key",
@@ -131,7 +144,51 @@ def parse(raw: bytes) -> dict[str, Any]:
         "installation_id": text(body["installation_id"], "invalid_late_file", 255),
         "source_system": text(body["source_system"], "invalid_late_file", 120),
         "items": items,
+        "carried": parse_carried(body["carried"]),
     }
+
+
+def parse_carried(raw_rows: Any) -> list[dict[str, Any]]:
+    """The sealed ``carried`` section (LATE.json v2): one row per carried (document, treatment). Strict."""
+    if not isinstance(raw_rows, list):
+        refuse("invalid_late_file")
+    rows: list[dict[str, Any]] = []
+    by_document: set[tuple[UUID, str]] = set()
+    by_key: set[tuple[str, str]] = set()
+    for raw in raw_rows:
+        if not isinstance(raw, dict) or set(raw) != CARRIED_KEYS:
+            refuse("invalid_carried_row")
+        row = {
+            "legacy_key": text(raw["legacy_key"], "invalid_carried_row", 255),
+            "document_id": _uuid(raw["document_id"], "invalid_carried_row"),
+            "treatment": text(raw["treatment"], "invalid_treatment", 80),
+            "tax": money(raw["tax"]),
+            "remainder": money(raw["remainder"]),
+            "deferred": None if raw["deferred"] is None else money(raw["deferred"]),
+            "e38_reason": None if raw["e38_reason"] is None else text(raw["e38_reason"], "invalid_carried_row", 80),
+            "deferral_account": None
+            if raw["deferral_account"] is None
+            else _uuid(raw["deferral_account"], "invalid_account"),
+            "current_account": None
+            if raw["current_account"] is None
+            else _uuid(raw["current_account"], "invalid_account"),
+            "finance_override_sha256": None
+            if raw["finance_override_sha256"] is None
+            else sha_text(raw["finance_override_sha256"], "invalid_carried_row"),
+        }
+        if row["tax"] < 0 or (row["e38_reason"] is None) != (row["deferred"] is not None):
+            refuse("invalid_carried_row")
+        if row["deferred"] is not None and not ZERO <= row["deferred"] <= row["tax"]:
+            refuse("invalid_carried_row")
+        if row["tax"] != 0 and (row["deferral_account"] is None or row["current_account"] is None):
+            refuse("invalid_account")
+        keys = ((row["document_id"], row["treatment"]), (row["legacy_key"], row["treatment"]))
+        if keys[0] in by_document or keys[1] in by_key:
+            refuse("duplicate_carried_row")
+        by_document.add(keys[0])
+        by_key.add(keys[1])
+        rows.append(row)
+    return rows
 
 
 def parse_receipt(raw: bytes) -> dict[str, Any]:
@@ -143,7 +200,12 @@ def parse_receipt(raw: bytes) -> dict[str, Any]:
     if not isinstance(residue, dict) or canonical_sha(residue) != body.get("residue_sha256"):
         refuse("residue_sha_mismatch")
     late = body["late"]
+    tie = body.get("tie")
+    if not isinstance(tie, dict) or "carried_remaining" not in tie:
+        refuse("extract_receipt_not_ready")
     return {
+        "snapshot_sha256": sha_text(body.get("snapshot_sha256"), "extract_receipt_not_ready"),
+        "carried_remaining": money(tie["carried_remaining"]),
         "residue": residue,
         "residue_sha256": sha_text(body["residue_sha256"], "residue_sha_mismatch"),
         "items_sha256": sha_text(body.get("items_sha256"), "extract_receipt_not_ready"),
@@ -178,6 +240,87 @@ def bind(parsed: dict[str, Any], file_sha: str, receipt: dict[str, Any]) -> None
 
 
 # ------------------------------------------------------------------------------------------------ the plan
+
+
+def bind_carried(rows: list[dict[str, Any]], receipt: dict[str, Any], world: dict[str, Any]) -> dict[str, Any]:
+    """G2c: the sealed carried rows against the extract receipt, the #72 snapshot and the loaded opening positions.
+
+    Refusals (before any write):
+    * ``carried_bases_incomplete``: the key set is not exactly the sealed snapshot's carried invoices;
+    * ``carried_remainder_total_mismatch``: the sum is not the receipt's carried remaining;
+    * ``carried_position_unexpected``: an opening position on a carried document with no row;
+    * ``carried_position_mismatch``: a position on an E38 row, or with another deferral;
+    * ``vat_opening_not_applied``: loadable rows but no opening position at all;
+    * ``carried_override_difference_nonzero``: an override that is not a re-attribution.
+    """
+    links = {(r["legacy_key"], r["document_id"]) for r in rows}
+    if links != set(world["links"]):
+        refuse("carried_bases_incomplete")
+    if sum((r["remainder"] for r in rows), ZERO) != receipt["carried_remaining"]:
+        refuse("carried_remainder_total_mismatch")
+    by_position = {(r["document_id"], r["treatment"]): r for r in rows}
+    positions: dict[tuple[UUID, str], Decimal] = world["positions"]
+    for slot, deferred in positions.items():
+        row = by_position.get(slot)
+        if row is None:
+            refuse("carried_position_unexpected")
+        if row["deferred"] is None or row["deferred"] != deferred:
+            refuse("carried_position_mismatch")
+    if any(r["deferred"] is not None for r in rows) and not positions:
+        refuse("vat_opening_not_applied")
+    overridden = [
+        ("carried", r["legacy_key"], r["deferral_account"], r["deferred"], r["remainder"])
+        for r in rows
+        if r["finance_override_sha256"] is not None and r["deferred"] is not None
+    ]
+    if balance_differences(overridden):
+        refuse("carried_override_difference_nonzero")
+    out = [
+        {
+            "legacy_key": r["legacy_key"],
+            "document_id": str(r["document_id"]),
+            "treatment": r["treatment"],
+            "tax": fmt(r["tax"]),
+            "remainder": fmt(r["remainder"]),
+            "deferred": None if r["deferred"] is None else fmt(r["deferred"]),
+            "e38_reason": r["e38_reason"],
+            "finance_override_sha256": r["finance_override_sha256"],
+            "deferral_account": None if r["deferral_account"] is None else str(r["deferral_account"]),
+            "current_account": None if r["current_account"] is None else str(r["current_account"]),
+        }
+        for r in sorted(rows, key=lambda x: (x["legacy_key"], x["treatment"]))
+    ]
+    loaded = sum(1 for r in rows if (r["document_id"], r["treatment"]) in positions)
+    return {
+        "rows": out,
+        "counts": {
+            "carried_rows": len(rows),
+            "carried_loaded": loaded,
+            "carried_not_loaded": len(rows) - loaded,
+            "carried_remainder_total": fmt(sum((r["remainder"] for r in rows), ZERO)),
+        },
+    }
+
+
+def read_carried_world(db, tenant_id: UUID, snapshot_sha256: str) -> dict[str, Any]:
+    """The database side of the carried binding: the sealed snapshot's carried invoices and their opening positions."""
+    import sqlalchemy as sa
+
+    from erp_v2.billing_gl.models import ORIGIN_OPENING, VatPosition
+
+    carried = vat_extract.read_carried(db, tenant_id, snapshot_sha256)
+    documents = [c.document_id for c in carried]
+    positions: dict[tuple[UUID, str], Decimal] = {}
+    if documents:
+        for row in db.scalars(
+            sa.select(VatPosition).where(
+                VatPosition.tenant_id == tenant_id,
+                VatPosition.document_id.in_(documents),
+                VatPosition.origin == ORIGIN_OPENING,
+            )
+        ):
+            positions[(row.document_id, row.treatment_code)] = Decimal(row.deferred)
+    return {"links": [(c.invoice_key, c.document_id) for c in carried], "positions": positions}
 
 
 def derive_row(item: dict[str, Any]) -> tuple[Decimal | None, str | None]:
@@ -217,9 +360,15 @@ def plan(
     receipt: dict[str, Any],
     *,
     treatments: frozenset[str],
+    carried_world: dict[str, Any],
 ) -> dict[str, Any]:
-    """Pure: binds, derives every row, and refuses a taxed treatment outside the settings."""
+    """Pure: binds, derives every row, and refuses a taxed treatment outside the settings.
+
+    ``carried_world`` is what the database says about the carried invoices (``read_carried_world``): ``links`` = the
+    (legacy key, document id) pairs of the sealed #72 snapshot and ``positions`` = {(document id, treatment): deferred}
+    of the ``opening`` positions on them."""
     bind(parsed, file_sha, receipt)
+    carried = bind_carried(parsed["carried"], receipt, carried_world)
     rows = []
     for item in parsed["items"]:
         zero_position = item["treatment"] == NO_TREATMENT and item["tax"] == 0  # a zero-tax position needs no accounts
@@ -254,11 +403,12 @@ def plan(
         "residue_reclass_mismatch": residue["reclass_mismatch"]["amount"],
         "residue_manual": residue["manual_non_ar_non_ap"]["amount"],
         "rows": rows,
+        "carried": carried["rows"],
     }
     e38 = sum(1 for r in rows if r["e38_reason"] is not None)
     return {
         **body,
-        "counts": {"rows": len(rows), "e38": e38, "load": len(rows) - e38},
+        "counts": {"rows": len(rows), "e38": e38, "load": len(rows) - e38, **carried["counts"]},
         "plan_sha256": canonical_sha(body),
     }
 
@@ -334,6 +484,48 @@ def key_in_use(db, tenant_id: UUID, kind: str, legacy_key: str) -> bool:
     )
 
 
+# ----------------------------------------------------------------------------- override balance guard (G2)
+
+
+def basis_amount(kind: str, remainder: Decimal | None, journal_1455: Decimal) -> Decimal:
+    """What an override's deferral must equal: an invoice's GL 1455 remainder, a credit note's 1455 debit."""
+    return remainder if kind == BASIS_LATE_INVOICE else journal_1455
+
+
+def balance_differences(
+    rows: list[tuple[str, str, UUID | None, Decimal, Decimal]],
+) -> dict[tuple[str, str, str], Decimal]:
+    """Pure. rows: (kind, legacy_key, deferral_account, deferred, basis_amount). Returns the NON-ZERO per-(key, deferral
+    account) differences of sum(deferred) - sum(basis). The unit is the key and the account, not the treatment row: an
+    inconsistent invoice carries its whole remainder on one row (vat_extract) and treatments may share or differ in
+    deferral account, so a row-level difference is an artefact and a key-level net would hide a cross-account shift."""
+    totals: dict[tuple[str, str, str], Decimal] = {}
+    for kind, key, account, deferred, basis in rows:
+        slot = (kind, key, str(account))
+        totals[slot] = totals.get(slot, ZERO) + deferred - basis
+    return {slot: diff for slot, diff in sorted(totals.items()) if diff != 0}
+
+
+def refuse_unbalanced(rows: list[tuple[str, str, UUID | None, Decimal, Decimal]], code: str) -> None:
+    if balance_differences(rows):
+        refuse(code, "an override must re-attribute within its key, not change what the legacy GL holds")
+
+
+def effective_override_rows(rows: list[LateBasis]) -> list[tuple[str, str, UUID | None, Decimal, Decimal]]:
+    """The balance input of effective basis rows that Finance overrode, from the basis rows themselves."""
+    return [
+        (
+            r.basis_kind,
+            r.legacy_key,
+            r.deferral_account_id,
+            Decimal(r.deferred),
+            basis_amount(r.basis_kind, None if r.remainder is None else Decimal(r.remainder), Decimal(r.journal_1455)),
+        )
+        for r in rows
+        if r.finance_override_sha256 is not None and r.deferred is not None
+    ]
+
+
 # --------------------------------------------------------------------------------------------- apply
 
 
@@ -391,7 +583,25 @@ def apply(db, tenant_id: UUID, planned: dict[str, Any], *, operator_ref: str) ->
     db.add(load)
     db.flush()
     _insert_rows(db, tenant_id, load, planned["rows"], override_sha=None)
-    return {"written": len(planned["rows"])}
+    for r in planned["carried"]:
+        db.add(
+            CarriedBasis(
+                tenant_id=tenant_id,
+                load_id=load.id,
+                legacy_key=r["legacy_key"],
+                document_id=UUID(r["document_id"]),
+                treatment_code=r["treatment"],
+                tax=Decimal(r["tax"]),
+                remainder=Decimal(r["remainder"]),
+                deferred=None if r["deferred"] is None else Decimal(r["deferred"]),
+                e38_reason=r["e38_reason"],
+                finance_override_sha256=r["finance_override_sha256"],
+                deferral_account_id=None if r["deferral_account"] is None else UUID(r["deferral_account"]),
+                current_account_id=None if r["current_account"] is None else UUID(r["current_account"]),
+            )
+        )
+    db.flush()
+    return {"written": len(planned["rows"]), "carried_written": len(planned["carried"])}
 
 
 # ------------------------------------------------------------------------------------------- override
@@ -439,25 +649,65 @@ def parse_overrides(raw: bytes) -> dict[str, Any]:
     }
 
 
+def _guard_overrides(db, tenant_id: UUID, first: LateBasisLoad, entries: list[dict[str, Any]]) -> list[LateBasis]:
+    """Every refusal an override can know before any write, from the database rows (used by plan AND apply).
+
+    Each entry must name an effective E38 row whose key no evidence row references, within [0, tax]; every E38 row of
+    a named key must be in the same set (``override_key_incomplete``); and per (key, deferral account) the overridden
+    deferral must equal what the legacy GL holds (``override_difference_nonzero``)."""
+    found: list[LateBasis] = []
+    by_key: dict[tuple[str, str], dict[str, LateBasis]] = {}
+    for entry in entries:
+        rows = by_key.get((entry["basis_kind"], entry["legacy_key"]))
+        if rows is None:
+            rows = effective(
+                db, tenant_id, entry["basis_kind"], first.installation_id, first.source_system, entry["legacy_key"]
+            )
+            by_key[(entry["basis_kind"], entry["legacy_key"])] = rows
+        row = rows.get(entry["treatment"])
+        if row is None:
+            refuse("override_unmatched")
+        if row.e38_reason is None:
+            refuse("override_on_loadable_item")
+        if key_in_use(db, tenant_id, entry["basis_kind"], entry["legacy_key"]):
+            refuse("override_key_in_use")
+        if entry["deferred"] < 0 or entry["deferred"] > Decimal(row.tax):
+            refuse("override_out_of_range")
+        found.append(row)
+    named = {(e["basis_kind"], e["legacy_key"], e["treatment"]) for e in entries}
+    for (kind, key), rows in by_key.items():
+        if any(r.e38_reason is not None and (kind, key, t) not in named for t, r in rows.items()):
+            refuse("override_key_incomplete")
+    refuse_unbalanced(
+        [
+            (
+                r.basis_kind,
+                r.legacy_key,
+                r.deferral_account_id,
+                entry["deferred"],
+                basis_amount(
+                    r.basis_kind, None if r.remainder is None else Decimal(r.remainder), Decimal(r.journal_1455)
+                ),
+            )
+            for entry, r in zip(entries, found, strict=True)
+        ],
+        "override_difference_nonzero",
+    )
+    return found
+
+
 def plan_override(db, tenant_id: UUID, parsed: dict[str, Any], input_sha: str) -> dict[str, Any]:
-    """Each override must name an effective E38 row whose key no evidence row references, within [0, tax]."""
+    """Each override must name an effective E38 row (see ``_guard_overrides``)."""
     existing = loads(db, tenant_id)
     if not existing:
         refuse("late_bases_not_loaded")
     first = existing[0]
+    found_rows = _guard_overrides(db, tenant_id, first, parsed["overrides"])
     rows = []
-    for entry in parsed["overrides"]:
-        found = effective(
-            db, tenant_id, entry["basis_kind"], first.installation_id, first.source_system, entry["legacy_key"]
-        ).get(entry["treatment"])
-        if found is None:
-            refuse("override_unmatched")
-        if found.e38_reason is None:
-            refuse("override_on_loadable_item")
-        if key_in_use(db, tenant_id, entry["basis_kind"], entry["legacy_key"]):
-            refuse("override_key_in_use")
-        if entry["deferred"] < 0 or entry["deferred"] > Decimal(found.tax):
-            refuse("override_out_of_range")
+    for entry, found in zip(parsed["overrides"], found_rows, strict=True):
+        basis = basis_amount(
+            found.basis_kind, None if found.remainder is None else Decimal(found.remainder), Decimal(found.journal_1455)
+        )
         rows.append(
             {
                 "basis_kind": found.basis_kind,
@@ -473,6 +723,8 @@ def plan_override(db, tenant_id: UUID, parsed: dict[str, Any], input_sha: str) -
                 "deferral_account": None if found.deferral_account_id is None else str(found.deferral_account_id),
                 "current_account": None if found.current_account_id is None else str(found.current_account_id),
                 "e38_reason": None,
+                # information only (per row; the refusal is per key and account, so a row can shift within its key)
+                "override_vs_basis": fmt(entry["deferred"] - basis),
                 "override_evidence_sha256": entry["evidence_sha256"],
                 "override_ref": entry["ref"],
             }
@@ -490,10 +742,23 @@ def apply_override(db, tenant_id: UUID, planned: dict[str, Any], *, operator_ref
     existing = loads(db, tenant_id)
     if not existing or existing[-1].generation + 1 != planned["generation"]:
         refuse("override_plan_stale")
-    for row in planned["rows"]:  # re-check at apply: the key may have been recorded since the plan
-        if key_in_use(db, tenant_id, row["basis_kind"], row["legacy_key"]):
-            refuse("override_key_in_use")
     first = existing[0]
+    # re-derived INSIDE this transaction from the database rows and the planned deferrals, never from the plan's own
+    # fields: the key may have been recorded, or the rows changed, since the plan
+    _guard_overrides(
+        db,
+        tenant_id,
+        first,
+        [
+            {
+                "basis_kind": r["basis_kind"],
+                "legacy_key": r["legacy_key"],
+                "treatment": r["treatment"],
+                "deferred": Decimal(r["deferred"]),
+            }
+            for r in planned["rows"]
+        ],
+    )
     load = LateBasisLoad(
         tenant_id=tenant_id,
         generation=planned["generation"],
@@ -542,17 +807,24 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.action in ("apply", "override"):
             operator = cli_common.operator(args.operator_ref)
-        if args.action == "override":
+        if args.overrides is not None and args.late is not None:
+            refuse("late_and_overrides_exclusive")
+        if args.action == "override" or (args.action == "plan" and args.overrides is not None):
             if args.overrides is None:
                 refuse("overrides_required")
             raw, sha = cli_common.read_bound(args.overrides)
             parsed = parse_overrides(raw)
             engine = cli_common.engine()
             with Session(engine) as db:
+                if args.action == "plan":
+                    db.execute(sa.text("SET TRANSACTION READ ONLY"))
                 db.execute(
                     sa.text("SELECT set_config('app.current_tenant', :t, true)"), {"t": str(parsed["tenant_id"])}
                 )
                 planned = plan_override(db, parsed["tenant_id"], parsed, sha)
+                if args.action == "plan":  # writes nothing
+                    db.rollback()
+                    return {"ready": True, "action": "plan_override", **planned}
                 if args.approved_plan_sha != planned["plan_sha256"]:
                     refuse("plan_sha_mismatch")
                 result = apply_override(db, parsed["tenant_id"], planned, operator_ref=operator)
@@ -568,7 +840,13 @@ def main(argv: list[str] | None = None) -> int:
         with Session(engine) as db:
             db.execute(sa.text("SELECT set_config('app.current_tenant', :t, true)"), {"t": str(parsed["tenant_id"])})
             check_namespace(db, parsed["tenant_id"], parsed)
-            planned = plan(parsed, sha, receipt, treatments=vat_opening.configured_treatments(db, parsed["tenant_id"]))
+            planned = plan(
+                parsed,
+                sha,
+                receipt,
+                treatments=vat_opening.configured_treatments(db, parsed["tenant_id"]),
+                carried_world=read_carried_world(db, parsed["tenant_id"], receipt["snapshot_sha256"]),
+            )
             if args.action == "plan":
                 db.rollback()
                 return {"ready": True, "action": "plan", **planned}

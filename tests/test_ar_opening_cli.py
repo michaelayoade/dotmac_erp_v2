@@ -26,6 +26,10 @@ def _argv(command, tmp_path, *extra):
         str(tmp_path / "r.json"),
         "--cutoff",
         "2025-12-31T23:59:59+00:00",
+        "--captured-at",
+        "2026-11-20T08:00:00+00:00",
+        "--occurred-at",
+        "2026-11-20T09:00:00+00:00",
         *extra,
     ]
 
@@ -92,3 +96,53 @@ def test_attribution_sha_is_canonical_and_changes_with_any_edit():
     a = {"parties": [{"customer": "c", "gl_minor": 1}], "held": []}
     assert attribution_sha256(a) == attribution_sha256({"held": [], "parties": [{"gl_minor": 1, "customer": "c"}]})
     assert attribution_sha256(a) != attribution_sha256({"parties": [{"customer": "c", "gl_minor": 2}], "held": []})
+
+
+def _typed_args(command, tmp_path, *, drop=()):
+    argv = _argv(command, tmp_path)
+    for flag in drop:
+        i = argv.index(flag)
+        del argv[i : i + 2]
+    return cli.build_parser().parse_args(argv)
+
+
+def test_b10_plan_and_apply_with_the_same_values_carry_identical_inputs(tmp_path) -> None:
+    plan_args = _typed_args("plan", tmp_path)
+    apply_args = _typed_args("apply", tmp_path)
+    assert (plan_args.captured_at, plan_args.occurred_at) == (apply_args.captured_at, apply_args.occurred_at)
+    assert plan_args.captured_at == "2026-11-20T08:00:00+00:00"
+    manifest = SimpleNamespace(candidate_revision="a" * 40, source_database="db", snapshot_sha256="b" * 64)
+
+    def capture(a):
+        params = {
+            "cutoff": a.cutoff,
+            "captured_at": a.captured_at,
+            "source_schema_heads": "",
+            "source_authority_ref": "ref",
+        }
+        return cli._capture(manifest, params)
+
+    assert capture(plan_args) == capture(apply_args)
+    other = cli.build_parser().parse_args([*_argv("plan", tmp_path)[:-1], "2026-11-21T09:00:00+00:00"])
+    assert other.occurred_at != plan_args.occurred_at
+
+
+@pytest.mark.parametrize("flag", ["--captured-at", "--occurred-at"])
+@pytest.mark.parametrize("command", ["plan", "apply"])
+def test_b10_omitting_either_timestamp_refuses(tmp_path, flag, command) -> None:
+    with pytest.raises(SystemExit) as exc:
+        _typed_args(command, tmp_path, drop=(flag,))
+    assert exc.value.code == 2
+
+
+def test_b10_main_refuses_a_missing_or_offsetless_timestamp_before_any_receipt(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("ERP_AR_OPENING_APPLY", "1")
+    argv = _argv("plan", tmp_path)
+    missing = [a for a in argv]
+    del missing[missing.index("--occurred-at") : missing.index("--occurred-at") + 2]
+    with pytest.raises(SystemExit):
+        cli.main(missing)
+    naive = [*argv[:-1], "2026-11-20T09:00:00"]
+    with pytest.raises(SystemExit):
+        cli.main(naive)
+    assert not (tmp_path / "r.json").exists()

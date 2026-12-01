@@ -19,6 +19,21 @@ postable account that is not a control or tax-role account:
 | `migration.holding_account.1410` | Staff-loan migration clearing |
 | `migration.writeoff_offset_codes` | empty = any postable non-control, non-tax-role, non-holding account |
 
+### The holding accounts are settings with defaults (DR6/B5)
+
+Each `migration.holding_account.<code>` is also a tenant setting (domain `accounting_policy`) whose default is the name in
+the table above. The value used is, in order: the run-spec param, else the tenant setting, else that default. So:
+
+- if the default names exist after the import, nothing needs configuring;
+- otherwise Finance maps each key to an **existing** account, through `python -m erp_v2.billing_gl.settings_cli` (see
+  `docs/billing-gl-mapper.md`) or a run-spec param. The CLI applies the same check as the plan: exactly one active, postable
+  account that is not a control, tax-role or prepayment account, shared only where allowed;
+- nothing here ever creates an account, and a key that resolves to nothing usable refuses `holding_account_invalid`
+  (the key is named in the detail). An unreadable stored value refuses instead of degrading to the default.
+
+The resolved accounts are in the plan body, so the plan sha binds them: a setting changed between plan and apply fails the
+binding. `ar.prepayment_liability_account` has no run-spec override; it is mapped only through the settings CLI.
+
 Runtime kernel settings (`erp_v2/ledger_settings.py`, domain `accounting_policy`): `ar.prepayment_liability_account`
 (default "Customer prepayments"), `ar.prepaid_funding_account` (unset: T6). Other sharing refuses `holding_account_invalid`.
 
@@ -108,3 +123,21 @@ function, and nets, type, `s_j` are recomputed from the lines.
 
 The gate wiring (`holdings.ties.holding_tie` and the `verify` receipt as gate items 2/3, class rows), the control-code
 tightening and the supplier-invoice V1 guard adoption (S9), the AR release (R8).
+
+
+## Late-item owner commands (R8 G1): `late-commands plan`
+
+`python -m erp_v2.holdings.cli late-commands plan ...` derives one sealed owner command per releasable 1400 late item
+(read only; files 0600 in a new 0700 directory) and a manifest whose sha is what is approved. `release` takes the entry's
+file as `--owner-command` and its `seal_sha256` as `--seal-sha`; the 1400 owner refuses anything unsealed.
+
+- **Release order.** Release entries in manifest order. A credit split across several invoices (setting
+  `holdings_late_credit` `split_across_targets`) is several entries of one item; their shares are cumulative, so the
+  parts must be released in the order the manifest lists them. A part released out of order is refused
+  (`late_command_shares_changed`), recording nothing.
+- **Split parts.** `remaining_after_part` is the note's 1455 not yet absorbed once that part is recorded;
+  `unabsorbable_share` is given on the last part of an item only.
+- **One item per note.** The plan assumes one open holding item per legacy credit note. A second item naming the same
+  note is planned against the credits already recorded and planned for it, and is refused if it does not fit.
+- **Held by setting.** With `target_rule` `hold` every late credit is listed as not releasable (`held_by_setting`).
+- Every basis key and every open 1400 item appears once in the manifest `coverage`, with its outcome or reason.

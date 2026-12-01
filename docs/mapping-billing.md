@@ -108,8 +108,33 @@ freeze and no repair/backfill rule remain in force.
     total and the non-zero tax per treatment must equal the loaded basis (a snapshot's `treatment_code` and the basis
     treatment are both the `billing_gl.tax_accounts` keys). A credit's declared `source_total` must equal the loaded
     legacy note's total (`late_credit_source_total_differs`).
-  - **C5.** `vat-tie` (also the `as_is_v1` check `vat_deferral_tie`): GL 1455 = sum R_k + late bases not yet admitted
-    - credit-note debits not yet absorbed + named residue - AP input deferral.
+  - **C5.** `vat-tie` (also the `as_is_v1` check `vat_deferral_tie`): GL 1455 = sum R_k + carried bases with no VAT
+    position (G2c, below) + late bases not yet admitted - credit-note debits not yet absorbed + named residue - AP input
+    deferral.
+  - **G2c carried bases.** `vat-extract --late-out` writes LATE.json v2: a `carried` section with one row per carried
+    (legacy key, treatment): the GL 1455 `remainder` (the late-invoice rule: consistent = tax less derived reclass,
+    inconsistent = the whole remaining on the first row), the `deferred` / E38 state `vat-opening` is meant to load and
+    any Finance override sha. The extract refuses `carried_remainders_untied` unless the rows sum to the carried remaining
+    its own GL tie already holds. ITEMS.json and the residue sha are byte-identical. Carried overrides follow the late
+    rule: `override_difference_nonzero` / `override_key_incomplete` per (key, deferral account), so a real difference
+    leaves the key E38 and in the manual exceptions review. `vat-late-bases apply` (generation 1) loads the rows into
+    `erp_billing_vat_carried_bases` (e2_0038) in the same transaction, bound into the plan sha, and refuses
+    `carried_bases_incomplete`, `carried_remainder_total_mismatch`, `carried_position_unexpected`,
+    `carried_position_mismatch`, `vat_opening_not_applied` and `carried_override_difference_nonzero`. Order: T2
+    `vat-opening`, then T4 `vat-late-bases`; `vat-opening apply` refuses `vat_opening_after_late_bases` once a load
+    exists. `vat-tie` adds the sealed remainder of every carried row with no position (reported as a count and total,
+    never per key), reports `override_drift` for carried overrides, and fails `vat_carried_bases_missing` for a
+    pre-G2c load. After the flip a payment on such a document BLOCKs `vat_position_missing` and moves nothing.
+  - **G2 override balance.** C5 carries NO term for an override. A `vat-late-bases override` may only re-attribute
+    within its key: per (legacy key, deferral account) the overridden rows' sum of `deferred` must equal their sum of
+    `remainder` (invoice) or of `journal_1455` (credit note), else `override_difference_nonzero`; every E38 row of a named
+    key must be in the same plan (`override_key_incomplete`). Apply re-derives both inside its own transaction from the
+    database rows. The debit and credit previews repeat the check from the basis rows (not from any counts) and refuse
+    `late_override_difference_nonzero` before any write. `vat-late-bases plan --overrides O.json` previews an override
+    and writes nothing (its sha is the one `override` takes); rows show `override_vs_basis` as information only. A real
+    difference (misstatement) stays in the 1400 holding and goes to the manual exceptions review; Finance corrects the GL
+    under the error policy. `vat-tie` reports `override_drift` and fails `vat_override_difference_nonzero` if an effective
+    overridden key nets non-zero (loaded around the guard).
   - **Concurrency.** Document VAT state is serialised by an advisory lock (`vat_plan.vat_lock_key`): the mapper takes it in
     `load_doc`/`persist`; the release takes it on a dedicated connection BEFORE its snapshot (a lock taken inside a
     REPEATABLE READ transaction would be granted after the snapshot). Every release wait is bounded by `lock_timeout`
@@ -159,11 +184,11 @@ manifest per currency (the seam for B-14's `ar_opening_credit`; cross-check agai
 is held). T2/T3 are the B-15 mapper, not here. M3 `batch_controls` is NOT built (see the PR description).
 
 Writer role (R5): `e2_0029` creates `erp_billing_opening_writer` (or verifies an existing one: login, superuser,
-bypassrls, createrole, createdb, replication or any membership is refused; PostgreSQL below 15 is refused) and grants
+bypassrls, createrole, createdb, replication or any membership is refused; PostgreSQL below 16 is refused) and grants
 exactly the R5 list (20 INSERT tables, 9 SELECT-only, `UPDATE(generation)` on `opening_windows`, `UPDATE(id)` on
 `billing_accounts`, kernel `idempotency_records` / `outbox_events` SELECT+INSERT). It grants NO membership, not to the
-migrator. The operator's `SET ROLE` membership is a Michael root step for the window only
-(`GRANT erp_billing_opening_writer TO <operator> WITH SET TRUE, INHERIT FALSE`), revoked after the seal with the
+migrator. The operator (`erp_owner`)'s `SET ROLE` membership is a Michael root step for the window only
+(`GRANT erp_billing_opening_writer TO erp_owner WITH SET TRUE, INHERIT FALSE, ADMIN FALSE`), revoked after the seal with the
 writer's INSERT grants (runbook F9).
 
 Review af472276 hardening (architect findings):
@@ -203,11 +228,31 @@ Review af472276 hardening (architect findings):
   follows SET-only chains too) a role holding ADMIN on the writer. The migration tolerates only its own freshly created
   creator row and only if no other role reaches the creator; apply tolerates nothing. Revoke-after-migrate is NOT a
   substitute (the migration refuses first).
-- Operator (window-only login, a widening): Michael creates a dedicated login (for example `erp_ar_opening_operator`) that
-  is NOT `app_admin`, NOT `erp_owner` and not reachable from either (anything granted to `erp_owner` flows to `app_admin`).
-  `GRANT app_admin TO <op> WITH SET TRUE, INHERIT TRUE` (the CLI reads billing and inserts the admission rows as the
-  session user) and `GRANT erp_billing_opening_writer TO <op> WITH SET TRUE, INHERIT FALSE, ADMIN FALSE`. After the seal:
-  REVOKE both, plus the writer's INSERT grants (F9), then `ALTER ROLE <op> NOLOGIN` or DROP. The credential is Michael's.
+- Operator (DR2/B3, replaces the earlier dedicated-login wording W9): the AR apply runs as `erp_owner`, the table owner
+  and migrator. The command needs three things of the session user: it can `SET ROLE app_admin` (provision; bi_0009
+  insists on current_user = app_admin), it holds SET on the writer (import and seal), and it can INSERT into
+  `public.erp_ar_opening_admissions` (e2_0029 grants that table only SELECT to `app_user`, so only the owner can). A
+  dedicated login would need more grants for no gain, so there is none. Michael, as superuser, immediately before the
+  apply: `GRANT erp_billing_opening_writer TO erp_owner WITH SET TRUE, INHERIT FALSE, ADMIN FALSE;` (window-only SET,
+  never INHERIT or ADMIN). This is safe in graph C because `app_admin` does not reach `erp_owner`, so the
+  `writer_admin_reachable` guard still passes (the earlier concern came from the reversed test graph). After the seal:
+  `REVOKE erp_billing_opening_writer FROM erp_owner;`, plus the writer's INSERT grants (F9).
+- App_admin provision grants (DR3/B2, review F1/F5): **only on the dedicated v2 cluster (graph C, after the move to it,
+  "L2"), never on the shared `dotmac-erp` cluster.** The AR-opening apply is not run on the shared cluster at all.
+  Provision needs a CLOSED set of grants (`ar_opening_role.PROVISION_GRANTS`, proved minimal by the PG test that provisions,
+  imports and seals holding only these): `USAGE ON SCHEMA mod_billing`, `INSERT` and `SELECT` on
+  `mod_billing.opening_windows`, and `SELECT` on `mod_billing.opening_import_receipts`. A fresh genesis gives `app_admin`
+  only the schema `USAGE` (bi_0001), and no migration grants more (main stays deployable). `app_admin` ALREADY holds other
+  privileges on `public` tables from genesis (kernel 0007, 0009, 0011/0012 for the outbox claim/settle functions, 0018,
+  0031), so the window grant is a **delta against its own snapshot**, never `GRANT/REVOKE ... ON ALL TABLES`:
+  1. Snapshot `app_admin`'s ACL and record its sha256 (A0): `SELECT n.nspname, c.relname, a.privilege_type FROM pg_class c
+     JOIN pg_namespace n ON n.oid = c.relnamespace CROSS JOIN LATERAL aclexplode(c.relacl) a WHERE a.grantee =
+     'app_admin'::regrole ORDER BY 1, 2, 3` (plus the schema ACL of `mod_billing`), hashed as one text.
+  2. As `erp_owner` grant ONLY the members of `PROVISION_GRANTS` that the preflight reports missing.
+  3. After the seal, revoke exactly that delta (the pairs granted in step 2) and nothing else.
+  4. Read back: the ACL sha equals A0. Any difference is a stop.
+  Apply checks the set read-only before any write and refuses `app_admin_grants_missing:<grant>;...` naming each missing
+  grant (for example `INSERT ON mod_billing.opening_windows`) instead of the generic permission error. It grants nothing.
 - Non-functional currency: `plan` refuses any partition whose currency is not NGN (`ar_opening_fx_unsupported`) before
   anything is imported or sealed, until the P-4/P-7 ruling.
 - Merge precondition (deploy): `e2_0029` runs the role guard on every target. Probe production and rehearsal read-only
@@ -222,5 +267,5 @@ Review af472276 hardening (architect findings):
 - Migrator (reader facts): the deploy pipeline runs NO alembic step. `mod_billing` and `public` tables, the `mod_billing`
   schema and `alembic_version` are owned by `erp_owner`; the `public` schema is owned by `app_admin`. So `erp_owner` is the
   migrator, and migrations (including `e2_0029`) are run by an operator as `erp_owner`, not by the pipeline.
-- R1 and W9 are approved by Michael (he pre-creates the writer as superuser, and creates the window-only operator login);
+- R1 is approved by Michael (he pre-creates the writer as superuser) and the operator is `erp_owner` with window-only SET (DR2);
   the PG tests model R1 (superuser pre-create, adopt) as the expected path.
