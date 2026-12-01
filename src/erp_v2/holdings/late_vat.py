@@ -91,6 +91,10 @@ def _usable(rows: dict[str, LateBasis]) -> dict[str, LateBasis]:
     for row in rows.values():
         if row.deferred is None:
             refuse(f"late_vat_basis_e38:{row.e38_reason}"[:80])
+    # G2: an overridden key must still hold exactly what the legacy GL holds, per deferral account; computed from the
+    # basis rows themselves (not from any recorded counts), before anything is written
+    if late_bases.balance_differences(late_bases.effective_override_rows(list(rows.values()))):
+        refuse("late_override_difference_nonzero", "the overridden deferral differs from the legacy GL amount")
     return rows
 
 
