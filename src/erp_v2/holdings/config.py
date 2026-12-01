@@ -5,7 +5,9 @@ Each ``migration.holding_account.<code>`` value is an account CODE or exact acco
 one active, postable account that is neither a control account nor a tax-role account. The value is, in order: the
 run-spec param, else the tenant SETTING of the same key (DR6/B5; default = the name in ``DEFAULTS``). So when the default
 names exist after import they are used as they are; otherwise Finance maps each key to an existing account by setting
-(or param). Nothing here creates an account: a key that resolves to nothing usable refuses ``holding_account_invalid``. A holding account may be shared
+(or param). Nothing here creates an account: a key that resolves to nothing usable refuses ``holding_account_invalid``.
+The resolved accounts (id and code) are part of the plan body, so the plan sha binds them: a setting changed between
+plan and apply fails the plan-sha binding. The settings are written only through ``billing_gl.settings_cli``. A holding account may be shared
 only across the code groups ``SHARING`` allows; any other sharing refuses ``holding_account_invalid``.
 """
 
@@ -30,8 +32,8 @@ from erp_v2.ledger_settings import (
     LEDGER_POLICY_DOMAIN,
     PREPAID_FUNDING_SPEC,
     PREPAYMENT_SPEC,
-    _account_ref,
     account_ref_matches,
+    account_ref_validator,
 )
 
 KEY_PREFIX: Final = "migration.holding_account."
@@ -61,7 +63,7 @@ HOLDING_SPECS: Final = {
         ),
         required_at=None,
         inherits=False,
-        validator=_account_ref,
+        validator=account_ref_validator,
     )
     for code in DEFAULTS
 }
@@ -133,7 +135,7 @@ class HoldingConfig:
         }
 
 
-def _holding_reference(db: Session, tenant: UUID, code: str, params: dict[str, Any]) -> object:
+def holding_reference(db: Session, tenant: UUID, code: str, params: dict[str, Any]) -> object:
     """The run-spec param, else the tenant setting (default = the name in ``DEFAULTS``); an unreadable stored value
     refuses rather than degrading to the default."""
     key = f"{KEY_PREFIX}{code}"
@@ -153,7 +155,7 @@ def resolve_config(db: Session, tenant: UUID, params: dict[str, Any]) -> Holding
     tax_roles = tax_role_account_ids(db, tenant)
     resolved: dict[str, AccountRef] = {}
     for code in HOLDING_CODES:
-        ref = resolve_account(db, tenant, _holding_reference(db, tenant, code, params), what=f"{KEY_PREFIX}{code}")
+        ref = resolve_account(db, tenant, holding_reference(db, tenant, code, params), what=f"{KEY_PREFIX}{code}")
         if ref.code in TIE_CONTROL_CODES or str(ref.id) in tax_roles:
             refuse("holding_account_invalid", f"{KEY_PREFIX}{code}: a control or tax-role account cannot hold")
         resolved[code] = ref
