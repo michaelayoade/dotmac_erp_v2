@@ -255,6 +255,45 @@ def preflight(conn, role: str = WRITER_ROLE, *, operator: str | None = None, all
     assert_exact_privileges(conn, role)
 
 
+PROVISION_ROLE = "app_admin"
+_PROVISION_REPORT_CAP = 12
+
+
+def provision_grant_problems(conn, role: str = PROVISION_ROLE) -> list[str]:
+    """The exact grants billing's provision step needs that ``role`` (app_admin) lacks, as stable names.
+
+    Provision runs ``SET LOCAL ROLE app_admin`` and inserts into ``mod_billing.opening_windows`` (bi_0009 insists on
+    current_user = app_admin). On a fresh ERP genesis erp_owner owns mod_billing, so app_admin holds only the schema
+    USAGE from bi_0001; the runbook's window-only grant (W-R4) adds the rest. This is a READ-ONLY check so a missing
+    grant is named BEFORE any write instead of surfacing as a generic permission error. It adds no migration and
+    grants nothing. Each item reads ``USAGE ON SCHEMA mod_billing`` or ``<PRIVILEGE> ON <schema>.<table>``.
+    """
+
+    _ident(role)
+    problems: list[str] = []
+    if not conn.scalar(sa.text("SELECT has_schema_privilege(:r, 'mod_billing', 'USAGE')"), {"r": role}):
+        problems.append("USAGE ON SCHEMA mod_billing")
+    for privilege in ("SELECT", "INSERT"):
+        ok = conn.scalar(
+            sa.text("SELECT has_table_privilege(:r, 'mod_billing.opening_windows', :p)"), {"r": role, "p": privilege}
+        )
+        if not ok:
+            problems.append(f"{privilege} ON mod_billing.opening_windows")
+    rows = conn.execute(
+        sa.text(
+            "SELECT n.nspname || '.' || c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname IN ('mod_billing', 'public') AND c.relkind IN ('r', 'p') "
+            "AND NOT has_table_privilege(:r, c.oid, 'SELECT') ORDER BY 1"
+        ),
+        {"r": role},
+    ).all()
+    named = [f"SELECT ON {name}" for (name,) in rows if name != "mod_billing.opening_windows"]
+    problems += named[:_PROVISION_REPORT_CAP]
+    if len(named) > _PROVISION_REPORT_CAP:
+        problems.append(f"SELECT ON {len(named) - _PROVISION_REPORT_CAP} further tables")
+    return problems
+
+
 def prepare_role(conn, role: str = WRITER_ROLE) -> bool:
     """Create the role, or verify and narrow an existing one. Returns True when it was created here."""
 

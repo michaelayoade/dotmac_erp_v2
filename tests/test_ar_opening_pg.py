@@ -321,6 +321,29 @@ def test_apply_refuses_a_plan_whose_variances_are_not_the_manifests(engine):
         _apply(engine, w, tampered, oid, approved=plan["plan_sha256"])
 
 
+def test_apply_names_the_missing_app_admin_grant_before_any_write(engine):
+    """DR3/B2: on a fresh genesis app_admin lacks INSERT on opening_windows. Apply refuses naming that exact grant,
+    before provisioning anything (no window, no admission), instead of the generic permission error."""
+
+    w = _world(engine)
+    plan, oid = _plan(engine, w)
+    with engine.begin() as c:
+        c.exec_driver_sql("REVOKE INSERT ON mod_billing.opening_windows FROM app_admin")
+    try:
+        with pytest.raises(OperatorRefusal) as refused:
+            _apply(engine, w, plan, oid)
+        assert refused.value.reason == "app_admin_grants_missing:INSERT ON mod_billing.opening_windows"
+        assert refused.value.receipt["admitted"] == [] and not refused.value.receipt["sealed"]
+        with Session(engine) as db, db.begin():
+            db.execute(sa.text("SELECT set_config('app.current_tenant', :t, true)"), {"t": str(w.tenant)})
+            assert get_opening_window(db, scope=w.scope) is None
+    finally:
+        with engine.begin() as c:
+            c.exec_driver_sql("GRANT INSERT ON mod_billing.opening_windows TO app_admin")
+    receipt = _apply(engine, w, plan, oid)  # with the grant restored the same plan proceeds
+    assert receipt["sealed"]
+
+
 def test_variances_are_listed_sha_bound_and_apply_proceeds_without_any_env_switch(engine):
     w = _world(engine, variance=True)
     plan, oid = _plan(engine, w)
