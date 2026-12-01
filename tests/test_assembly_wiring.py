@@ -36,6 +36,7 @@ EXPECTED_MODULE_VERSIONS = {
     "erp_access": None,
     "erp_governance": None,
     "erp_billing_gl": None,
+    "erp_holdings": None,
     "erp_payroll": None,
     "erp_payroll_run": None,
     "accounting": "0.1.0a3",

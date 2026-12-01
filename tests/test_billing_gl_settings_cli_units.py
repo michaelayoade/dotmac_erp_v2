@@ -110,6 +110,9 @@ def test_the_allow_list_is_exactly_the_reviewed_keys_and_matches_the_holdings_co
         ("billing_gl", "tax_accounts"),
         ("accounting_policy", "ar.prepayment_liability_account"),
         *{("accounting_policy", f"migration.holding_account.{c}") for c in HOLDING_CODES},
+        ("holdings_late_credit", "target_rule"),
+        ("holdings_late_credit", "order"),
+        ("holdings_late_credit", "split_across_targets"),
     }
     assert {r.value_type for k, r in cli.ALLOWED.items() if k[1] == "tax_accounts"} == {"json"}
 
@@ -119,7 +122,8 @@ def test_every_allow_listed_key_is_a_registered_spec_of_the_declared_type():
     from dotmac_kernel.settings_resolver import get_spec
 
     import erp_v2.billing_gl.settings
-    import erp_v2.holdings.config  # noqa: F401
+    import erp_v2.holdings.config
+    import erp_v2.holdings.late_settings  # noqa: F401
 
     for (domain, key), rule in cli.ALLOWED.items():
         assert get_spec(SettingDomain(domain), key).value_type.value == rule.value_type

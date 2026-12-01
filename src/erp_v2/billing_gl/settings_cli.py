@@ -15,6 +15,9 @@ Allow-list:
     postable account that is not a control, tax-role or holding account.
   * ``accounting_policy.migration.holding_account.<code>``: the holdings consumer's check (``resolve_account``: exactly
     one active, postable account; not control, not tax-role, not the prepayment account; shared only where allowed).
+  * ``holdings_late_credit.target_rule`` / ``order`` / ``split_across_targets``: how ``holdings late-commands plan``
+    targets a late credit (typed: the rule and order are one of the allowed values, the split flag a real boolean). A
+    change refuses ``settings_change_after_use`` once a late credit has been recorded.
 
     {"version": 1, "tenant_id": "<uuid>", "domain": "...", "key": "...", "value": ..., "evidence_ref": "<why, <=255>"}
 
@@ -63,7 +66,7 @@ _HOLDING_CODES: Final = (
 @dataclass(frozen=True, slots=True)
 class Rule:
     value_type: str
-    check: str  # tax_accounts | prepayment | holding
+    check: str  # tax_accounts | prepayment | holding | late_credit
     freeze_after_use: bool  # an UPDATE refuses once the mapping is in use
 
 
@@ -71,6 +74,9 @@ ALLOWED: Final = {
     ("billing_gl", "tax_accounts"): Rule("json", "tax_accounts", True),
     ("accounting_policy", "ar.prepayment_liability_account"): Rule("string", "prepayment", True),
     **{("accounting_policy", f"{_HOLDING_PREFIX}{c}"): Rule("string", "holding", False) for c in _HOLDING_CODES},
+    ("holdings_late_credit", "target_rule"): Rule("string", "late_credit", True),
+    ("holdings_late_credit", "order"): Rule("string", "late_credit", True),
+    ("holdings_late_credit", "split_across_targets"): Rule("boolean", "late_credit", True),
 }
 
 
@@ -230,11 +236,42 @@ def _check_holding(db, tenant_id: UUID, key: str, value: object) -> None:
             _refuse("holding_account_shared")
 
 
+def _check_late_credit(key: str, value: object) -> None:
+    from erp_v2.holdings import late_settings
+
+    allowed = {
+        "target_rule": {late_settings.TARGET_OLDEST, late_settings.TARGET_HOLD},
+        "order": {late_settings.ORDER_OLDEST, late_settings.ORDER_NEWEST},
+    }
+    if key == "split_across_targets":
+        if type(value) is not bool:
+            _refuse("invalid_value")
+    elif value not in allowed[key]:
+        _refuse("invalid_value")
+
+
+def _late_credit_in_use(db, tenant_id: UUID) -> bool:
+    """A late credit has been recorded (its VAT evidence row exists): the targeting policy has been used."""
+    from sqlalchemy import select
+
+    from erp_v2.billing_gl.models import EVIDENCE_CREDIT, LateItemVat
+
+    return (
+        db.scalar(
+            select(LateItemVat.id)
+            .where(LateItemVat.tenant_id == tenant_id, LateItemVat.kind == EVIDENCE_CREDIT)
+            .limit(1)
+        )
+        is not None
+    )
+
+
 def _validated(db, spec: SettingSpecInput):
     from dotmac_kernel.settings_models import SettingDomain
     from dotmac_kernel.settings_resolver import get_spec, validate_spec_value
 
-    import erp_v2.holdings.config  # noqa: F401  (registers the migration.holding_account.* specs)
+    import erp_v2.holdings.config
+    import erp_v2.holdings.late_settings  # noqa: F401  (registers the holdings_late_credit specs)
 
     rule = ALLOWED[(spec.domain, spec.key)]
     domain = SettingDomain(spec.domain)
@@ -252,6 +289,8 @@ def _validated(db, spec: SettingSpecInput):
         _check_tax_accounts(db, spec.tenant_id, value)
     elif rule.check == "prepayment":
         _check_prepayment(db, spec.tenant_id, value)
+    elif rule.check == "late_credit":
+        _check_late_credit(spec.key, value)
     else:
         _check_holding(db, spec.tenant_id, spec.key, value)
     return domain, value, rule
@@ -343,12 +382,14 @@ def observe(
         action = "unchanged"
     else:
         action = "update"
-    if (
-        action == "update"
-        and rule.freeze_after_use
-        and _in_use(db, spec.tenant_id, holdings=rule.check == "prepayment")
-    ):
-        _refuse("settings_change_after_use")
+    if action == "update" and rule.freeze_after_use:
+        used = (
+            _late_credit_in_use(db, spec.tenant_id)
+            if rule.check == "late_credit"
+            else _in_use(db, spec.tenant_id, holdings=rule.check == "prepayment")
+        )
+        if used:
+            _refuse("settings_change_after_use")
     if action == "update" and rule.check == "holding" and _pinned(db, spec.tenant_id, spec.key[len(_HOLDING_PREFIX) :]):
         _refuse("holding_account_pinned")  # a flip run already persisted this code's account
     if write and action != "unchanged":

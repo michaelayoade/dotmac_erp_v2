@@ -17,6 +17,7 @@ from erp_v2.billing_gl.feature import billing_gl_feature
 from erp_v2.cash_gl.routes import cash_gl_feature
 from erp_v2.customers_web.routes import customers_web_feature
 from erp_v2.governance.policy import governance_feature
+from erp_v2.holdings.feature import holdings_feature
 from erp_v2.journals.routes import journals_web_feature
 from erp_v2.payees.routes import payee_bank_feature
 from erp_v2.payroll_payouts.routes import payroll_payouts_feature
@@ -55,4 +56,5 @@ ERP_FEATURES: tuple[FeatureManifest, ...] = (
     access_feature,
     governance_feature,
     billing_gl_feature,
+    holdings_feature,
 )
