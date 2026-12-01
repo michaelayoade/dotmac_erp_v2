@@ -20,6 +20,7 @@ from erp_v2.billing_gl import settings_cli as cli
 from erp_v2.billing_gl.feature import billing_gl_feature
 from erp_v2.holdings import late_commands, late_settings
 from erp_v2.holdings.feature import holdings_feature
+from erp_v2.journals.routes import journals_web_feature
 
 DOMAIN = "holdings_late_credit"
 SHA = "a" * 64
@@ -32,7 +33,7 @@ def engine(_bridge_engine):  # noqa: F811
 
 @pytest.fixture(autouse=True, scope="module")
 def _registries():
-    manifests = [billing_gl_feature, holdings_feature, FeatureManifest(name="kernel_stub")]
+    manifests = [journals_web_feature, billing_gl_feature, holdings_feature, FeatureManifest(name="kernel_stub")]
     install_audit_actions(AuditActionRegistry.from_manifests(manifests))
     install_setting_domains(SettingDomainRegistry.from_manifests(manifests))
     install_setting_value_types(SettingValueTypeRegistry.from_manifests(manifests))
