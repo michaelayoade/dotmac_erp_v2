@@ -23,13 +23,13 @@ from test_ar_opening_pg import (  # noqa: F401  (hosted-Postgres fixtures)
 )
 from test_billing_gl_pg import _registries  # noqa: F401  (setting registries)
 from test_late_bases_units import refused
-from test_late_extract_units import estate
+from test_late_extract_units import I1, invoice, late, line  # noqa: F401
 from test_posting_bridge_pg import engine as _bridge_engine  # noqa: F401  (hosted-Postgres fixture)
 
 from erp_v2.billing_gl import late_bases as lb
-from erp_v2.billing_gl import settings
+from erp_v2.billing_gl import settings, vat_opening
 from erp_v2.billing_gl import vat_extract as vx
-from erp_v2.billing_gl.models import LateBasis, LateBasisLoad, LateItemVat
+from erp_v2.billing_gl.models import CarriedBasis, LateBasis, LateBasisLoad, LateItemVat
 from erp_v2.migration_ledger.common import canonical_sha
 
 NS = ("legacy-snapshot-1", "legacy-erp")  # the capture of tests/ar_opening_support.capture()
@@ -55,21 +55,64 @@ def sealed_world(engine):
     return w
 
 
-def files(w, tmp_path, *, namespace=NS, mutate=None):
-    body, _, report = estate()
-    body = {**body, "tenant_id": str(w.tenant), "installation_id": namespace[0], "source_system": namespace[1]}
+SNAPSHOT = "b" * 64  # the capture of tests/ar_opening_support
+
+
+def real_carried(engine, w):
+    """The world's carried invoices exactly as the extract reads them (the #72 receipt's receivable bases)."""
+    with Session(engine) as db:
+        db.execute(sa.text("SELECT set_config('app.current_tenant', :t, true)"), {"t": str(w.tenant)})
+        out = vx.read_carried(db, w.tenant, SNAPSHOT)
+        db.rollback()
+    return out
+
+
+def estate_for(carried):
+    """The test estate (a late invoice, two credit notes) over the REAL carried invoices, each a clean 20.00 deferral."""
+    gl = [line("INVOICE", c.invoice_key, "20.00") for c in carried] + [
+        line("INVOICE", "gone", "4.00"),
+        line("INVOICE", "cn1", "-5.00"),
+        line("INVOICE", "cn2", "-3.00"),
+    ]
+    invoices = {c.invoice_key: invoice() for c in carried} | {
+        "gone": invoice("G", "40.00", "4.00"),
+        "cn1": invoice("CN1", "30.00", "5.00"),
+        "cn2": invoice("CN2", "30.00", "5.00"),
+    }
+    return late(gl, invoices, credit_notes={"cn1", "cn2"}, carried_items=carried)
+
+
+def load_opening(engine, w, items_body):
+    """T2: vat-opening loads the carried positions, before the late-bases load."""
+    body = {**items_body, "tenant_id": str(w.tenant)}
+    planned = vat_opening.plan(
+        vat_opening.parse(vx.seal(body)[0]), "d" * 64, check=lambda _item: None, treatments=frozenset({"VAT7.5"})
+    )
+    with Session(engine) as db:
+        vat_opening.apply(db, w.tenant, planned)
+        db.commit()
+    return planned
+
+
+def files(engine, w, tmp_path, *, namespace=NS, mutate=None, opening=True):
+    carried = real_carried(engine, w)
+    out, items_body, report = estate_for(carried)
+    if opening:
+        load_opening(engine, w, items_body)
+    body = {**out, "tenant_id": str(w.tenant), "installation_id": namespace[0], "source_system": namespace[1]}
     if mutate:
         mutate(body)
     raw, sha = vx.seal(body)
     residue = report["residue"]
     receipt = {
         "ready": True, "residue": residue, "residue_sha256": canonical_sha(residue), "items_sha256": "1" * 64,
+        "snapshot_sha256": SNAPSHOT, "tie": {"carried_remaining": report["tie"]["carried_remaining"]},
         "late": {"late_file_sha256": sha, **vx.late_report(body, residue)},
     }  # fmt: skip
-    late, extract = tmp_path / f"late-{uuid4().hex[:6]}.json", tmp_path / f"extract-{uuid4().hex[:6]}.json"
-    late.write_bytes(raw)
+    late_path, extract = tmp_path / f"late-{uuid4().hex[:6]}.json", tmp_path / f"extract-{uuid4().hex[:6]}.json"
+    late_path.write_bytes(raw)
     extract.write_text(json.dumps(receipt))
-    return late, extract
+    return late_path, extract
 
 
 def cli(engine, monkeypatch, tmp_path, w, action, late, extract, *, sha=None, apply=True):
@@ -89,9 +132,13 @@ def cli(engine, monkeypatch, tmp_path, w, action, late, extract, *, sha=None, ap
 
 def test_plan_writes_nothing_then_apply_loads_once_with_the_approved_sha(engine, monkeypatch, tmp_path):
     w = sealed_world(engine)
-    late, extract = files(w, tmp_path)
+    late, extract = files(engine, w, tmp_path)
     code, planned = cli(engine, monkeypatch, tmp_path, w, "plan", late, extract, apply=False)
-    assert code == 0 and planned["counts"] == {"rows": 3, "e38": 1, "load": 2}
+    n = len(real_carried(engine, w))
+    assert code == 0 and planned["counts"] == {
+        "rows": 3, "e38": 1, "load": 2, "carried_rows": n, "carried_loaded": n, "carried_not_loaded": 0,
+        "carried_remainder_total": f"{20 * n}.000000",
+    }  # fmt: skip
     with Session(engine) as db:
         assert (
             db.scalar(sa.select(sa.func.count()).select_from(LateBasisLoad).where(LateBasisLoad.tenant_id == w.tenant))
@@ -100,7 +147,10 @@ def test_plan_writes_nothing_then_apply_loads_once_with_the_approved_sha(engine,
     code, bad = cli(engine, monkeypatch, tmp_path, w, "apply", late, extract, sha="0" * 64)
     assert code == 2 and bad["refusal"] == "plan_sha_mismatch"
     code, done = cli(engine, monkeypatch, tmp_path, w, "apply", late, extract, sha=planned["plan_sha256"])
-    assert code == 0 and done["written"] == 3
+    assert code == 0 and done["written"] == 3 and done["carried_written"] == n
+    with Session(engine) as db:
+        carried_rows = list(db.scalars(sa.select(CarriedBasis).where(CarriedBasis.tenant_id == w.tenant)))
+    assert len(carried_rows) == n and all(D(r.deferred) == D("20") == D(r.remainder) for r in carried_rows)
     with Session(engine) as db:
         (load,) = db.scalars(sa.select(LateBasisLoad).where(LateBasisLoad.tenant_id == w.tenant)).all()
         rows = {
@@ -117,21 +167,21 @@ def test_plan_writes_nothing_then_apply_loads_once_with_the_approved_sha(engine,
 
 def test_apply_needs_the_explicit_environment_switch(engine, monkeypatch, tmp_path):
     w = sealed_world(engine)
-    late, extract = files(w, tmp_path)
+    late, extract = files(engine, w, tmp_path)
     code, out = cli(engine, monkeypatch, tmp_path, w, "apply", late, extract, sha="0" * 64, apply=False)
     assert code == 2 and out == {}  # refused before the receipt is even created
 
 
 def test_the_capture_namespace_must_be_the_sealed_windows(engine, monkeypatch, tmp_path):
     w = sealed_world(engine)
-    late, extract = files(w, tmp_path, namespace=("other-install", "legacy-erp"))
+    late, extract = files(engine, w, tmp_path, namespace=("other-install", "legacy-erp"))
     code, out = cli(engine, monkeypatch, tmp_path, w, "plan", late, extract, apply=False)
     assert code == 2 and out["refusal"] == "capture_namespace_mismatch"
 
 
 def test_a_tampered_file_and_an_unconfigured_treatment_refuse(engine, monkeypatch, tmp_path):
     w = sealed_world(engine)
-    late, extract = files(w, tmp_path)
+    late, extract = files(engine, w, tmp_path)
     late.write_bytes(late.read_bytes() + b" ")
     code, out = cli(engine, monkeypatch, tmp_path, w, "plan", late, extract, apply=False)
     assert code == 2 and out["refusal"] == "late_file_sha_mismatch"
@@ -140,14 +190,14 @@ def test_a_tampered_file_and_an_unconfigured_treatment_refuse(engine, monkeypatc
         for item in body["items"]:
             item["treatment"] = "UNKNOWN" if item["tax"] != "0.000000" else item["treatment"]
 
-    late, extract = files(w, tmp_path, mutate=rename)
+    late, extract = files(engine, w, tmp_path, mutate=rename)
     code, out = cli(engine, monkeypatch, tmp_path, w, "plan", late, extract, apply=False)
     assert code == 2 and out["refusal"] == "treatment_not_in_settings"
 
 
 def test_the_loader_refuses_after_the_flip_and_the_runtime_role_cannot_write_the_bases(engine, monkeypatch, tmp_path):
     w = sealed_world(engine)
-    late, extract = files(w, tmp_path)
+    late, extract = files(engine, w, tmp_path)
     _, planned = cli(engine, monkeypatch, tmp_path, w, "plan", late, extract, apply=False)
     with engine.begin() as c:
         c.execute(
@@ -186,7 +236,7 @@ def _override(engine, monkeypatch, tmp_path, w, entries, *, sha=None):
 
 def test_an_override_adds_a_generation_for_an_e38_key_only_and_lookups_take_the_highest(engine, monkeypatch, tmp_path):
     w = sealed_world(engine)
-    late, extract = files(w, tmp_path)
+    late, extract = files(engine, w, tmp_path)
     _, planned = cli(engine, monkeypatch, tmp_path, w, "plan", late, extract, apply=False)
     cli(engine, monkeypatch, tmp_path, w, "apply", late, extract, sha=planned["plan_sha256"])
     entry = {
@@ -259,3 +309,55 @@ def test_an_override_adds_a_generation_for_an_e38_key_only_and_lookups_take_the_
         lambda: lb.apply_override(Session(engine), w.tenant, {"generation": 2, "rows": []}, operator_ref="x"),
         "override_plan_stale",
     )
+
+
+def _refusal(engine, monkeypatch, tmp_path, w, code, **kw):
+    late, extract = files(engine, w, tmp_path, **kw)
+    got, out = cli(engine, monkeypatch, tmp_path, w, "plan", late, extract, apply=False)
+    assert got == 2 and out["refusal"] == code, out
+    with Session(engine) as db:  # a refused plan writes nothing
+        assert (
+            db.scalar(sa.select(sa.func.count()).select_from(CarriedBasis).where(CarriedBasis.tenant_id == w.tenant))
+            == 0
+        )
+
+
+def test_the_carried_binding_refusals_each_refuse_before_any_write(engine, monkeypatch, tmp_path):
+    def drop_row(body):
+        body["carried"] = body["carried"][1:]
+
+    def skew(body):
+        body["carried"][0]["remainder"] = "19.990000"
+
+    def retreat(body):  # the file names another treatment than the one vat-opening loaded
+        body["carried"][0]["treatment"] = "OTHER"
+
+    def other_deferral(body):
+        body["carried"][0]["deferred"] = "19.000000"
+
+    _refusal(engine, monkeypatch, tmp_path, sealed_world(engine), "carried_bases_incomplete", mutate=drop_row)
+    _refusal(engine, monkeypatch, tmp_path, sealed_world(engine), "carried_remainder_total_mismatch", mutate=skew)
+    _refusal(engine, monkeypatch, tmp_path, sealed_world(engine), "carried_position_unexpected", mutate=retreat)
+    _refusal(engine, monkeypatch, tmp_path, sealed_world(engine), "carried_position_mismatch", mutate=other_deferral)
+    _refusal(engine, monkeypatch, tmp_path, sealed_world(engine), "vat_opening_not_applied", opening=False)
+
+
+def test_vat_opening_refuses_once_the_late_bases_load_has_sealed_the_carried_bases(engine, monkeypatch, tmp_path):
+    w = sealed_world(engine)
+    late, extract = files(engine, w, tmp_path)
+    _, planned = cli(engine, monkeypatch, tmp_path, w, "plan", late, extract, apply=False)
+    code, done = cli(engine, monkeypatch, tmp_path, w, "apply", late, extract, sha=planned["plan_sha256"])
+    assert code == 0, done
+    carried = real_carried(engine, w)
+    again = vat_opening.plan(
+        vat_opening.parse(vx.seal({**estate_for(carried)[1], "tenant_id": str(w.tenant)})[0]),
+        "d" * 64,
+        check=lambda _item: None,
+        treatments=frozenset({"VAT7.5"}),
+    )
+    refused(lambda: _opening_apply(engine, w, again), "vat_opening_after_late_bases")
+
+
+def _opening_apply(engine, w, planned):
+    with Session(engine) as db:
+        vat_opening.apply(db, w.tenant, planned)

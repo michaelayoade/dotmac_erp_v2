@@ -263,8 +263,12 @@ def apply(db, tenant_id: UUID, plan_body: dict[str, Any]) -> dict[str, int]:
     """
     from sqlalchemy import select
 
-    from erp_v2.billing_gl.models import ORIGIN_OPENING, VatMovement, VatPosition
+    from erp_v2.billing_gl.models import ORIGIN_OPENING, LateBasisLoad, VatMovement, VatPosition
 
+    # G2c (M3): the late-bases load seals the carried bases against the positions that exist, so nothing may change
+    # them afterwards (T2 vat-opening, then T4 vat-late-bases).
+    if db.scalar(select(LateBasisLoad.id).where(LateBasisLoad.tenant_id == tenant_id).limit(1)) is not None:
+        refuse("vat_opening_after_late_bases", "the late-bases load has sealed the carried bases")
     refuse_after_flip(db, tenant_id, [UUID(item["document_id"]) for item in plan_body["load"]])
 
     written = skipped = 0

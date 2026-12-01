@@ -58,6 +58,16 @@ def derive(carried, data, mapping=None, *, opening=None, ap=None):
     )
 
 
+def derive_with_remainders(carried, data):
+    """``derive`` plus the sealed carried remainders ``apply_overrides`` needs: {(document id, treatment): D}."""
+    gl_total = sum((g.net_credit for g in data.gl), D(0))
+    out: dict = {}
+    body, report = vx.derive(
+        TENANT, carried, data, None, v2_opening_net_credit=gl_total, ap_positions=D(0), carried_out=out
+    )
+    return body, report, {(r["document_id"], r["treatment"]): D(r["remainder"]) for r in out["rows"]}
+
+
 def test_remaining_is_the_credit_less_legacys_own_prorate() -> None:
     inv = carried("i1", "60.00")
     data = legacy(
@@ -197,8 +207,8 @@ def test_the_sealed_output_is_deterministic_and_input_order_independent() -> Non
 
 def test_finance_overrides_are_a_separate_named_input_bound_by_sha() -> None:
     inv = carried("i1")
-    body, _ = derive([inv], legacy([line("INVOICE", "i1", "19.99")], {"i1": invoice()}))  # E38
-    item = body["items"][0]
+    body, _, remainders = derive_with_remainders([inv], legacy([line("INVOICE", "i1", "19.99")], {"i1": invoice()}))
+    item = body["items"][0]  # E38: the legacy credit 19.99 is not the invoice's 20.00 of tax; its remainder is 19.99
     override = {
         "version": 1,
         "named_by": "finance.lead",
@@ -206,15 +216,15 @@ def test_finance_overrides_are_a_separate_named_input_bound_by_sha() -> None:
             {
                 "document_id": item["document_id"],
                 "treatment": item["treatment"],
-                "deferred": "20.00",
+                "deferred": "19.99",
                 "evidence_sha256": "e" * 64,
                 "ref": "FIN-9",
             }
         ],
     }
     raw = json.dumps(override).encode()
-    merged, meta = vx.apply_overrides(body, raw)
-    assert merged["items"][0]["finance_override"]["deferred"] == "20.000000" and meta["count"] == 1
+    merged, meta = vx.apply_overrides(body, raw, remainders=remainders)
+    assert merged["items"][0]["finance_override"]["deferred"] == "19.990000" and meta["count"] == 1
     assert meta["named_by"] == "finance.lead" and len(meta["sha256"]) == 64
     assert (
         vat_opening.plan(
@@ -227,7 +237,7 @@ def test_finance_overrides_are_a_separate_named_input_bound_by_sha() -> None:
     )
     override["overrides"][0]["document_id"] = str(uuid4())
     with pytest.raises(LedgerRefused) as unmatched:
-        vx.apply_overrides(body, json.dumps(override).encode())
+        vx.apply_overrides(body, json.dumps(override).encode(), remainders=remainders)
     assert unmatched.value.code == "override_unmatched"
 
 
@@ -312,7 +322,9 @@ def test_credit_note_deferral_is_residue_and_invoices_it_was_applied_to_are_e38(
 
 def test_only_e38_items_may_be_overridden() -> None:
     clean_inv = carried("i1")
-    body, _ = derive([clean_inv], legacy([line("INVOICE", "i1", "20.00")], {"i1": invoice()}))  # loads cleanly
+    body, _, remainders = derive_with_remainders(
+        [clean_inv], legacy([line("INVOICE", "i1", "20.00")], {"i1": invoice()})
+    )  # loads cleanly
     item = body["items"][0]
     override = {
         "version": 1,
@@ -328,7 +340,7 @@ def test_only_e38_items_may_be_overridden() -> None:
         ],
     }
     with pytest.raises(LedgerRefused) as refused:
-        vx.apply_overrides(body, json.dumps(override).encode())
+        vx.apply_overrides(body, json.dumps(override).encode(), remainders=remainders)
     assert refused.value.code == "override_on_loadable_item"
 
 
@@ -345,3 +357,71 @@ def test_the_residue_acknowledgement_gate_refuses_then_passes_with_the_sha_and_a
     assert vx.residue_gate(with_residue, sha, "finance.lead") is None
     clean = derive([inv], legacy([line("INVOICE", "i1", "20.00")], {"i1": invoice()}))[1]
     assert vx.residue_gate(clean, None, None) is None  # no residue: nothing to acknowledge
+
+
+def _override_doc(body, entries):
+    return json.dumps(
+        {
+            "version": 1,
+            "named_by": "finance.lead",
+            "overrides": [
+                {
+                    "document_id": body["items"][i]["document_id"],
+                    "treatment": body["items"][i]["treatment"],
+                    "deferred": deferred,
+                    "evidence_sha256": "e" * 64,
+                    "ref": "FIN-1",
+                }
+                for i, deferred in entries
+            ],
+        }
+    ).encode()
+
+
+def _two_treatment_estate(second_account=None):
+    """One carried invoice whose lines carry two treatments (4.00 and 5.00) and whose legacy credit (8.00) is NOT their
+    tax (E38, inconsistent): the whole 8.00 remaining sits on the first row (VAT2), none on the second."""
+    other = "tax-2"
+    tax = tax_map()
+    tax[other] = vx.TaxInfo("VAT2", second_account or DEF, CUR)
+    inv = vx.Invoice(
+        "O", D("120.00"), "NGN", [(TAX, D("5.00")), (other, D("4.00"))], [(TAX, D("5.00")), (other, D("4.00"))]
+    )
+    data = vx.Legacy(
+        tax, [line("INVOICE", "i1", "8.00")], {"i1": inv}, [], [DEF], frozenset(), {"ar_invoice": {"count": 1}}
+    )
+    return derive_with_remainders([carried("i1")], data)
+
+
+def test_a_carried_override_must_re_attribute_within_its_key_and_deferral_account() -> None:
+    body, _, remainders = _two_treatment_estate()
+    assert sorted(remainders.values()) == [D("0.00"), D("8.00")] and len(body["items"]) == 2
+    first, second = [i for i, _ in sorted(enumerate(body["items"]), key=lambda x: x[1]["treatment"])]
+    # zero difference across the key's rows (4.00 + 4.00 = the 8.00 remaining): accepted
+    _, meta = vx.apply_overrides(body, _override_doc(body, [(first, "4.00"), (second, "4.00")]), remainders=remainders)
+    assert meta["count"] == 2
+    for entries, code in (
+        ([(first, "4.00"), (second, "3.00")], "override_difference_nonzero"),  # 7.00 against 8.00
+        ([(first, "4.00")], "override_key_incomplete"),  # the other E38 row of the key is not named
+    ):
+        body, _, remainders = _two_treatment_estate()  # fresh: a refused attempt may have stamped its rows
+        with pytest.raises(LedgerRefused) as refused:
+            vx.apply_overrides(body, _override_doc(body, entries), remainders=remainders)
+        assert refused.value.code == code
+
+
+def test_a_carried_override_that_nets_zero_across_two_deferral_accounts_is_refused() -> None:
+    other_account = str(uuid4())
+    body, _, remainders = _two_treatment_estate(other_account)
+    first, second = [i for i, _ in sorted(enumerate(body["items"]), key=lambda x: x[1]["treatment"])]
+    with pytest.raises(
+        LedgerRefused
+    ) as refused:  # the key nets zero, but the first account lost what the second gained
+        vx.apply_overrides(body, _override_doc(body, [(first, "4.00"), (second, "4.00")]), remainders=remainders)
+    assert refused.value.code == "override_difference_nonzero"
+
+
+def test_a_carried_override_needs_its_sealed_remainders_and_cannot_omit_them() -> None:
+    body, _, _ = _two_treatment_estate()
+    with pytest.raises(TypeError):
+        vx.apply_overrides(body, _override_doc(body, [(0, "1.00")]))  # type: ignore[call-arg]

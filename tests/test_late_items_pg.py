@@ -120,7 +120,7 @@ class Late:
             load = LateBasisLoad(
                 tenant_id=self.tenant, generation=1, extract_items_sha256=SHA, late_file_sha256=SHA, residue_sha256=SHA,
                 plan_sha256=SHA, installation_id=NS[0], source_system=NS[1], residue_ar_unowned=0,
-                residue_reclass_mismatch=0, residue_manual=0, counts={}, loaded_by="t",
+                residue_reclass_mismatch=0, residue_manual=0, counts={"carried_rows": 0}, loaded_by="t",
             )  # fmt: skip
             db.add(load)
             db.flush()

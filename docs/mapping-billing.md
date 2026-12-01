@@ -108,8 +108,23 @@ freeze and no repair/backfill rule remain in force.
     total and the non-zero tax per treatment must equal the loaded basis (a snapshot's `treatment_code` and the basis
     treatment are both the `billing_gl.tax_accounts` keys). A credit's declared `source_total` must equal the loaded
     legacy note's total (`late_credit_source_total_differs`).
-  - **C5.** `vat-tie` (also the `as_is_v1` check `vat_deferral_tie`): GL 1455 = sum R_k + late bases not yet admitted
-    - credit-note debits not yet absorbed + named residue - AP input deferral.
+  - **C5.** `vat-tie` (also the `as_is_v1` check `vat_deferral_tie`): GL 1455 = sum R_k + carried bases with no VAT
+    position (G2c, below) + late bases not yet admitted - credit-note debits not yet absorbed + named residue - AP input
+    deferral.
+  - **G2c carried bases.** `vat-extract --late-out` writes LATE.json v2: a `carried` section with one row per carried
+    (legacy key, treatment): the GL 1455 `remainder` (the late-invoice rule: consistent = tax less derived reclass,
+    inconsistent = the whole remaining on the first row), the `deferred` / E38 state `vat-opening` is meant to load and
+    any Finance override sha. The extract refuses `carried_remainders_untied` unless the rows sum to the carried remaining
+    its own GL tie already holds. ITEMS.json and the residue sha are byte-identical. Carried overrides follow the late
+    rule: `override_difference_nonzero` / `override_key_incomplete` per (key, deferral account), so a real difference
+    leaves the key E38 and in the manual exceptions review. `vat-late-bases apply` (generation 1) loads the rows into
+    `erp_billing_vat_carried_bases` (e2_0038) in the same transaction, bound into the plan sha, and refuses
+    `carried_bases_incomplete`, `carried_remainder_total_mismatch`, `carried_position_unexpected`,
+    `carried_position_mismatch`, `vat_opening_not_applied` and `carried_override_difference_nonzero`. Order: T2
+    `vat-opening`, then T4 `vat-late-bases`; `vat-opening apply` refuses `vat_opening_after_late_bases` once a load
+    exists. `vat-tie` adds the sealed remainder of every carried row with no position (reported as a count and total,
+    never per key), reports `override_drift` for carried overrides, and fails `vat_carried_bases_missing` for a
+    pre-G2c load. After the flip a payment on such a document BLOCKs `vat_position_missing` and moves nothing.
   - **G2 override balance.** C5 carries NO term for an override. A `vat-late-bases override` may only re-attribute
     within its key: per (legacy key, deferral account) the overridden rows' sum of `deferred` must equal their sum of
     `remainder` (invoice) or of `journal_1455` (credit note), else `override_difference_nonzero`; every E38 row of a named
