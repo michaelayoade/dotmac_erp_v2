@@ -48,6 +48,12 @@
       "erp_v2.importer.ar_opening_cli",
       "plan"
     ],
+    "billing_gl_settings_plan": [
+      "python",
+      "-m",
+      "erp_v2.billing_gl.settings_cli",
+      "plan"
+    ],
     "billing_gl_vat_extract": [
       "python",
       "-m",

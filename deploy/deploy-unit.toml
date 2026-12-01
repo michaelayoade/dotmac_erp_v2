@@ -2955,6 +2955,31 @@ max_length = 36
 required = true
 
 [[jobs]]
+name = "billing_gl_settings_plan"
+role = "import"
+command = ["python", "-m", "erp_v2.billing_gl.settings_cli", "plan"]
+trigger = "operator"
+timeout_seconds = 780
+materials = ["MIGRATION_DATABASE_URL"]
+runbook = "docs/rehearsal.md"
+
+[[jobs.args]]
+flag = "--spec"
+type = "path"
+io = "input"
+pattern = "^/job/in/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+max_length = 160
+required = true
+
+[[jobs.args]]
+flag = "--receipt"
+type = "path"
+io = "output"
+pattern = "^/job/out/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+max_length = 160
+required = true
+
+[[jobs]]
 name = "ledger_opening_plan"
 role = "import"
 command = ["python", "-m", "erp_v2.migration_ledger.opening_cli", "plan"]

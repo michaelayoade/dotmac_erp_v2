@@ -991,6 +991,7 @@ def test_per_mode_materials_are_the_hand_reviewed_ones() -> None:
         "billing_gl_vat_opening_apply": [mig],
         "billing_gl_vat_late_bases_plan": [mig],
         "billing_gl_vat_tie": [mig],  # read-only; one tenant
+        "billing_gl_settings_plan": [mig],  # plan only; the settings write (apply) is not declared
         "governance_sod_verification": [mig],  # read-only; one tenant
         "ledger_exceptions_gate": [mig],
         "held_drafts_plan": [mig, leg],
@@ -1229,6 +1230,9 @@ def test_only_the_read_only_late_bases_plan_is_a_job_until_a_recorded_go() -> No
         if any("late_bases" in part or "vat-late-bases" in part for part in argv):
             assert argv[-1] == "plan", job["name"]
             assert not {"apply", "override"} & set(argv), job["name"]
+        if any("settings_cli" in part for part in argv):
+            # The governed settings write (apply) is billing-adjacent and not approved.
+            assert argv[-1] == "plan", job["name"]
         if any("vat_extract" in part or "vat-extract" in part for part in argv):
             assert "--late-out" not in {a["flag"] for a in job.get("args", [])}, job["name"]
     assert "billing_gl_vat_late_apply" not in unit["params"]
