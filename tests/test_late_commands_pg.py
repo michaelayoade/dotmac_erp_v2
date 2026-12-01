@@ -18,6 +18,8 @@ import pytest
 from dotmac_billing.contracts import PartyDocumentSnapshotV1, PostalAddressSnapshotV1
 from dotmac_billing.models import OpeningLateItem
 from sqlalchemy.orm import Session
+from test_ar_opening_pg import _app_admin_provision_grants  # noqa: F401  (hosted-Postgres fixture)
+from test_billing_gl_pg import _registries  # noqa: F401  (setting registries)
 from test_late_items_pg import Late, _debit_doc
 from test_posting_bridge_pg import engine as _bridge_engine  # noqa: F401  (hosted-Postgres fixture)
 
