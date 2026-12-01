@@ -1,3 +1,4 @@
+# ruff: noqa: S603, S607
 """Deploy-file checks for the ERP v2 dedicated cluster (D1, PR-1).
 
 Pure text/structure checks always run; the `docker compose config` checks
