@@ -207,21 +207,38 @@ kind = "platform_app"
 login = true
 bypassrls = false
 
-# Group roles the logins above are members of (docs/deployment.md).
+# Roles the kernel migrations create (kernel a111: 0001 app_admin LOGIN BYPASSRLS and
+# the object owner; 0011/0012 the outbox dispatchers, LOGIN NOBYPASSRLS). The PG test
+# derives each of these attributes from a genesis cluster (review b8a2a4b6, M-1).
 [[database.roles]]
 name = "app_admin"
-kind = "read_only"
-login = false
+kind = "migration_owner"
+login = true
+bypassrls = true
 
 [[database.roles]]
 name = "app_user"
 kind = "tenant_app"
-login = false
+login = true
 
-# Empty NOLOGIN role created by the AR-opening migration (no membership).
+[[database.roles]]
+name = "outbox_dispatcher"
+kind = "dispatcher"
+login = true
+bypassrls = false
+
+[[database.roles]]
+name = "platform_outbox_dispatcher"
+kind = "dispatcher"
+login = true
+bypassrls = false
+
+# Empty NOLOGIN writer created by the AR-opening migration (no membership). It is a
+# NOBYPASSRLS writer under RLS, so "tenant_app" is the closest kind; "dispatcher"
+# would misname it.
 [[database.roles]]
 name = "erp_billing_opening_writer"
-kind = "dispatcher"
+kind = "tenant_app"
 login = false
 
 # Q-B: the dedicated backup login, granted CONNECT on erp_v2 only. BYPASSRLS is
@@ -243,12 +260,27 @@ objects = [
   "public.erp_billing_vat_late_bases",
   "public.erp_billing_late_item_vat",
 ]
-privileges = ["INSERT", "UPDATE", "DELETE", "TRUNCATE"]
+privileges = ["INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"]
+denied = true
+
+# The backup login is read-only: no write, reference or trigger privilege on the same
+# tables (SELECT is its whole purpose). Function EXECUTE denials are added once the
+# PG test lists the SECURITY DEFINER functions with PUBLIC EXECUTE (see the test).
+[[database.isolation]]
+code = "backup_no_write_late_item_vat"
+role = "erp_v2_backup"
+objects = [
+  "public.erp_billing_vat_late_basis_loads",
+  "public.erp_billing_vat_late_bases",
+  "public.erp_billing_late_item_vat",
+]
+privileges = ["INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"]
 denied = true
 
 # The single product-scope catalog coordinate (it must cover every expected
-# schema). It is produced in ERP v2 CI by the kernel product catalog and bound
-# by the release record, like the image digest: the zero digest is a sentinel.
+# schema). SENTINEL: no ERP v2 producer exists yet and release_record.py does not
+# bind it; Foundation parses an all-zero digest. Nothing on the recovery-bundle,
+# restore or compose path reads it (review b8a2a4b6, item 1); it is debt.
 # BLOCKED upstream: see docs/deployment.md "Database catalog (S5)".
 [[database.catalogs]]
 schema = "dotmac.product-database-catalog/v1"

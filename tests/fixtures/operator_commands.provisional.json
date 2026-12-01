@@ -53,18 +53,6 @@
       "-m",
       "erp_v2.billing_gl.vat_extract"
     ],
-    "billing_gl_vat_late_bases_apply": [
-      "python",
-      "-m",
-      "erp_v2.billing_gl.late_bases",
-      "apply"
-    ],
-    "billing_gl_vat_late_bases_override": [
-      "python",
-      "-m",
-      "erp_v2.billing_gl.late_bases",
-      "override"
-    ],
     "billing_gl_vat_late_bases_plan": [
       "python",
       "-m",

@@ -8,18 +8,19 @@
 # a CLIENT container (pg_dump | age); decrypt with the CI-ephemeral key; restore
 # into a fresh database; compare table sets and stamped heads with the image.
 #
-# GATE: the job that calls this is skipped unless the repository variable
-# ERP_V2_RESTORE_REHEARSAL is "enabled". The generic recovery-bundle rehearsal
+# NOT YET PROVEN: this has not run green. The job runs unconditionally on same-repo
+# changes (no variable gate). The generic recovery-bundle rehearsal
 # (Starter S2/S3) is a separate, later step and is NOT run here.
 set -euo pipefail
 
 IMAGE="${ERP_V2_IMAGE:?ERP_V2_IMAGE (the image built from this commit) is required}"
 PG_CLIENT_IMAGE="${PG_CLIENT_IMAGE:-postgres:16}"
 PGHOST_CI="${PGHOST_CI:-127.0.0.1}"
+PG_ADMIN_PASSWORD="${PG_ADMIN_PASSWORD:?PG_ADMIN_PASSWORD (the CI service password) is required}"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
-psql_admin() { docker run --rm --network host "$PG_CLIENT_IMAGE" psql -h "$PGHOST_CI" -U postgres -v ON_ERROR_STOP=1 "$@"; }
+psql_admin() { docker run --rm -i --network host -e PGPASSWORD="${PG_ADMIN_PASSWORD}" "$PG_CLIENT_IMAGE" psql -h "$PGHOST_CI" -U postgres -v ON_ERROR_STOP=1 "$@"; }
 
 SUFFIX="$(date +%s)"
 SRC_DB="erp_v2_rehearsal_src_${SUFFIX}"
@@ -44,11 +45,13 @@ CREATE DATABASE ${SRC_DB} OWNER ${OWNER};
 SQL
 psql_admin -d "${SRC_DB}" -c "ALTER SCHEMA public OWNER TO app_admin; GRANT USAGE, CREATE ON SCHEMA public TO ${OWNER};"
 
+# The disposable service uses scram-sha-256, so the passwords below are exercised.
 MIG_URL="postgresql+psycopg://${OWNER}:${OWNER_PW}@${PGHOST_CI}:5432/${SRC_DB}"
 docker run --rm --network host -e MIGRATION_DATABASE_URL="${MIG_URL}" "$IMAGE" \
   python -m erp_v2.migrate upgrade heads
 
 # 2. The backup login exactly as host step H1 describes (no pg_read_all_data).
+# Disposable database only: on seabone's shared erp_v2 this REVOKE would cut serving logins (docs/deployment.md H1).
 psql_admin -d postgres -c "CREATE ROLE ${BACKUP_ROLE} LOGIN BYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD '${BACKUP_PW}';"
 psql_admin -d postgres -c "REVOKE CONNECT ON DATABASE ${SRC_DB} FROM PUBLIC; GRANT CONNECT ON DATABASE ${SRC_DB} TO ${BACKUP_ROLE};"
 psql_admin -d "${SRC_DB}" <<SQL
@@ -82,6 +85,8 @@ age -d -i "${WORK}/key.txt" "${WORK}/dump.age" \
 # 5. Compare: same tables and the same stamped heads, the latter read by the image.
 tables() { psql_admin -d "$1" -Atc "SELECT schemaname||'.'||tablename FROM pg_tables WHERE schemaname NOT IN ('pg_catalog','information_schema') ORDER BY 1"; }
 diff <(tables "${SRC_DB}") <(tables "${DST_DB}")
+rowcounts() { psql_admin -d "$1" -Atc "SELECT table_schema||'.'||table_name||'='||(xpath('/row/c/text()', query_to_xml(format('SELECT count(*) AS c FROM %I.%I', table_schema, table_name), false, true, '')))[1]::text FROM information_schema.tables WHERE table_type='BASE TABLE' AND table_schema NOT IN ('pg_catalog','information_schema') ORDER BY 1"; }
+diff <(rowcounts "${SRC_DB}") <(rowcounts "${DST_DB}")
 heads() { docker run --rm --network host -e MIGRATION_DATABASE_URL="postgresql+psycopg://${OWNER}:${OWNER_PW}@${PGHOST_CI}:5432/$1" "$IMAGE" python -m erp_v2.migrate current; }
 diff <(heads "${SRC_DB}") <(heads "${DST_DB}")
 echo "RESTORE REHEARSAL: capture, decrypt and restore of the real image's genesis database matched."

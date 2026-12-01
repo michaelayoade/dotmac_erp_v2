@@ -990,8 +990,6 @@ def test_per_mode_materials_are_the_hand_reviewed_ones() -> None:
         "payroll_accounts": [mig],
         "billing_gl_vat_opening_apply": [mig],
         "billing_gl_vat_late_bases_plan": [mig],
-        "billing_gl_vat_late_bases_apply": [mig],
-        "billing_gl_vat_late_bases_override": [mig],
         "billing_gl_vat_tie": [mig],  # read-only; one tenant
         "governance_sod_verification": [mig],  # read-only; one tenant
         "ledger_exceptions_gate": [mig],
@@ -1169,15 +1167,24 @@ def test_placeholders_are_zero_only_until_p0_and_the_catalog_producer() -> None:
         assert digest == ZERO_DIGEST or (re.fullmatch(r"sha256:[0-9a-f]{64}", digest) and set(digest[7:]) != {"0"})
 
 
-def test_restore_rehearsal_job_is_gated_and_never_claims_the_bundle_rehearsal() -> None:
+def _ci_job(name: str) -> str:
     workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    job = workflow[workflow.index("  restore-rehearsal:") :]
-    assert "vars.ERP_V2_RESTORE_REHEARSAL == 'enabled'" in job
-    assert "head.repo.full_name == github.repository" in job  # never for forks
+    start = workflow.index(f"\n  {name}:") + 1
+    nxt = re.search(r"\n  [a-z][a-z-]*:\n", workflow[start + 1 :])
+    return workflow[start : start + 1 + nxt.start()] if nxt else workflow[start:]
+
+
+def test_restore_rehearsal_job_has_no_variable_gate_and_never_claims_the_bundle_rehearsal() -> None:
+    job = _ci_job("restore-rehearsal")
+    # A variable gate lets the job skip, and a skipped job reads as green (review M-3).
+    assert "vars." not in job
+    assert "head.repo.full_name == github.repository" in job  # never for forks (no secret)
+    assert "POSTGRES_HOST_AUTH_METHOD" not in job  # scram, so the passwords are exercised
     script = (ROOT / "scripts" / "ci_restore_rehearsal.sh").read_text(encoding="utf-8")
     assert "NOT RUN: recovery-bundle rehearsal" in script
     assert "set -euo pipefail" in script
     assert "AGE-SECRET-KEY-" in script  # the recipients file is checked to hold no private key
+    assert "rowcounts" in script
     assert not re.search(r"bao://|hvs\.", script)
 
 
@@ -1190,12 +1197,70 @@ def test_compose_topology_derives_its_compose_asset() -> None:
     assert not list((ROOT / "deploy").glob("*retained*"))
 
 
-def test_foundation_render_job_is_gated_until_an_a2_wheel_with_ab5f_is_pinned() -> None:
-    workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    job = workflow[workflow.index("  foundation-render:") :].split("\n  restore-rehearsal:")[0]
-    assert "vars.ERP_V2_FOUNDATION_A2_VERSION != ''" in job
-    assert "vars.ERP_V2_FOUNDATION_A2_SHA256 != ''" in job
-    assert "--require-hashes" in job
-    assert "docker compose" in job and "config -q" in job
-    # Once pinned, a skip is a failure: the check must not be importorskip-able.
-    assert "ERP_V2_REQUIRE_FOUNDATION" in job
+def test_foundation_render_job_is_pinned_in_the_repo_and_has_no_skip_once_pinned() -> None:
+    job = _ci_job("foundation-render")
+    pin = tomllib.loads((ROOT / "deploy" / "foundation-a2.pin").read_text(encoding="utf-8"))
+    assert set(pin) == {"version", "sha256"}
+    assert "vars." not in job  # the pin is code-reviewed, not a repository variable
+    assert "ERP_V2_REQUIRE_FOUNDATION" not in job  # it was read by nothing
+    assert "--require-hashes" in job and "config -q" in job
+    # No job-level skip: only the steps after an UNPINNED warning are conditional.
+    assert not re.search(r"(?m)^    if:", job)
+    assert "NOT PROVEN" in job
+    # The render regexes cover ${NAME:?...} and digit names, and replace the sentinels by key.
+    assert "[A-Z_][A-Z0-9_]*" in job
+    assert "^source_revision" in job and "^reference" in job
+    # Credentials are not put in argv: the named index uses UV_INDEX_FORGEJO_* env.
+    assert "@registry" not in job and "UV_INDEX_FORGEJO_PASSWORD" in job
+    if pin["version"] or pin["sha256"]:
+        assert re.fullmatch(r"[0-9a-f]{64}", pin["sha256"]) and pin["version"]
+
+
+def test_only_the_read_only_late_bases_plan_is_a_job_until_a_recorded_go() -> None:
+    # Review b8a2a4b6 H-2 / Michael Q1: the apply and override modes (and the gate
+    # param) are not declared; vat_extract never gets --late-out.
+    unit = _unit()
+    modes = {j["command"][3] for j in unit["jobs"] if j["command"][2] == "erp_v2.billing_gl.late_bases"}
+    assert modes == {"plan"}
+    assert "billing_gl_vat_late_apply" not in unit["params"]
+    assert all(p.get("material") != "ERP_BILLING_GL_VAT_LATE_APPLY" for p in unit["params"].values())
+    (extract,) = [j for j in unit["jobs"] if j["name"] == "billing_gl_vat_extract"]
+    assert "--late-out" not in {a["flag"] for a in extract["args"]}
+
+
+def test_import_jobs_stay_inert_because_the_legacy_dsn_binding_is_pre_staged() -> None:
+    # Review b8a2a4b6 M-5 / Michael Q2: MIGRATION_DATABASE_URL is active for the migrate
+    # role, so the ONLY thing keeping ~40 MIGRATION-only import jobs from being
+    # proposable is Control's whole-role rule (a18 service.py _require_whole_role_active):
+    # an import-role binding that is not active refuses every import job. This pin is
+    # that control; the flip release removes it deliberately, never incidentally.
+    unit = _unit()
+    import_bindings = [b for b in unit["bindings"] if "import" in b["roles"]]
+    assert any(b["state"] == "pre_staged" for b in import_bindings)
+    (legacy,) = [b for b in unit["bindings"] if b["name"] == "LEGACY_DATABASE_URL"]
+    assert legacy["state"] == "pre_staged" and legacy["roles"] == ["import"]
+    # The import copy of the migration DSN is never written: the docs name no such path.
+    docs = (ROOT / "docs" / "deployment.md").read_text(encoding="utf-8")
+    assert "kv/import/" not in docs
+
+
+def test_database_role_kinds_and_openbao_paths_follow_the_review() -> None:
+    roles = {r["name"]: r for r in _spec()["database"]["roles"]}
+    assert roles["app_admin"]["kind"] == "migration_owner" and roles["app_admin"]["bypassrls"] is True
+    assert roles["app_user"]["kind"] == "tenant_app"
+    for name in ("outbox_dispatcher", "platform_outbox_dispatcher"):
+        assert roles[name]["kind"] == "dispatcher"
+    assert roles["erp_billing_opening_writer"]["kind"] == "tenant_app"
+    assert roles["erp_billing_opening_writer"]["login"] is False
+    docs = (ROOT / "docs" / "deployment.md").read_text(encoding="utf-8")
+    assert "bao://staging/erp/kv/backup/backup_database_url" in docs
+    assert "bao://staging/erp/kv/migrate/migration_database_url" in docs
+    assert "kv/backup/BACKUP_DATABASE_URL" not in docs
+
+
+def test_isolation_covers_every_table_privilege_but_select() -> None:
+    by_code = {i["code"]: i for i in _spec()["database"]["isolation"]}
+    for code in ("runtime_no_write_late_item_vat", "backup_no_write_late_item_vat"):
+        assert {"INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"} <= set(by_code[code]["privileges"])
+        assert "SELECT" not in by_code[code]["privileges"]
+    assert by_code["backup_no_write_late_item_vat"]["role"] == "erp_v2_backup"

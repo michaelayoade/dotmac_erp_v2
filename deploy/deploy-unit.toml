@@ -174,13 +174,6 @@ default = "0"
 material = "ERP_BILLING_GL_VAT_OPENING_APPLY"
 jobs = ["billing_gl_vat_opening_plan", "billing_gl_vat_opening_apply"]
 
-[params.billing_gl_vat_late_apply]
-type = "enum"
-choices = ["0", "1"]
-default = "0"
-material = "ERP_BILLING_GL_VAT_LATE_APPLY"
-jobs = ["billing_gl_vat_late_bases_plan", "billing_gl_vat_late_bases_apply", "billing_gl_vat_late_bases_override"]
-
 [params.migration_ledger_apply]
 type = "enum"
 choices = ["0", "1"]
@@ -2928,83 +2921,6 @@ io = "output"
 pattern = "^/job/out/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
 max_length = 160
 required = true
-
-[[jobs]]
-name = "billing_gl_vat_late_bases_apply"
-role = "import"
-apply_command = true
-command = ["python", "-m", "erp_v2.billing_gl.late_bases", "apply"]
-trigger = "operator"
-timeout_seconds = 780
-materials = ["MIGRATION_DATABASE_URL"]
-runbook = "docs/rehearsal.md"
-
-[[jobs.args]]
-flag = "--late"
-type = "path"
-io = "input"
-pattern = "^/job/in/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
-max_length = 160
-
-[[jobs.args]]
-flag = "--extract-receipt"
-type = "path"
-io = "input"
-pattern = "^/job/in/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
-max_length = 160
-
-[[jobs.args]]
-flag = "--receipt"
-type = "path"
-io = "output"
-pattern = "^/job/out/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
-max_length = 160
-required = true
-
-[[jobs.args]]
-flag = "--approved-plan-sha"
-type = "sha256"
-
-[[jobs.args]]
-flag = "--operator-ref"
-type = "string"
-pattern = "^[A-Za-z0-9._:@=,/+-]{1,200}$"
-max_length = 200
-
-[[jobs]]
-name = "billing_gl_vat_late_bases_override"
-role = "import"
-apply_command = true
-command = ["python", "-m", "erp_v2.billing_gl.late_bases", "override"]
-trigger = "operator"
-timeout_seconds = 780
-materials = ["MIGRATION_DATABASE_URL"]
-runbook = "docs/rehearsal.md"
-
-[[jobs.args]]
-flag = "--overrides"
-type = "path"
-io = "input"
-pattern = "^/job/in/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
-max_length = 160
-
-[[jobs.args]]
-flag = "--receipt"
-type = "path"
-io = "output"
-pattern = "^/job/out/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
-max_length = 160
-required = true
-
-[[jobs.args]]
-flag = "--approved-plan-sha"
-type = "sha256"
-
-[[jobs.args]]
-flag = "--operator-ref"
-type = "string"
-pattern = "^[A-Za-z0-9._:@=,/+-]{1,200}$"
-max_length = 200
 
 [[jobs]]
 name = "billing_gl_vat_tie"

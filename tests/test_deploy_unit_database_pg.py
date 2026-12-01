@@ -69,17 +69,62 @@ def engine():
 
 
 def test_expected_schemas_equal_the_genesis_schemas(engine) -> None:
+    # Every non-system schema, like the capture enumeration; no "has tables" filter.
     with engine.connect() as connection:
         found = sorted(
             connection.scalars(
                 sa.text(
-                    "SELECT nspname FROM pg_namespace WHERE nspname NOT LIKE 'pg\\_%' "
-                    "AND nspname <> 'information_schema' AND EXISTS "
-                    "(SELECT 1 FROM pg_class c WHERE c.relnamespace = pg_namespace.oid AND c.relkind IN ('r','p'))"
+                    "SELECT nspname FROM pg_namespace "
+                    "WHERE nspname NOT LIKE 'pg\\_%' AND nspname <> 'information_schema'"
                 )
             )
         )
     assert sorted(SPEC["database"]["expected_schemas"]) == found
+
+
+# Roles the kernel and assembly migrations create (the fixture's own roles are not evidence).
+MIGRATION_ROLES = ("outbox_dispatcher", "platform_outbox_dispatcher", "erp_billing_opening_writer")
+
+
+def test_migration_created_roles_match_the_declared_attributes(engine) -> None:
+    declared = {r["name"]: r for r in SPEC["database"]["roles"]}
+    with engine.connect() as connection:
+        for name in MIGRATION_ROLES:
+            row = connection.execute(
+                sa.text("SELECT rolcanlogin, rolbypassrls, rolinherit, rolsuper FROM pg_roles WHERE rolname = :n"),
+                {"n": name},
+            ).one_or_none()
+            assert row is not None, f"{name} is declared but genesis did not create it"
+            assert row.rolsuper is False
+            assert row.rolcanlogin is declared[name]["login"], name
+            assert row.rolbypassrls is declared[name].get("bypassrls", False), name
+            members = sorted(
+                connection.scalars(
+                    sa.text(
+                        "SELECT g.rolname FROM pg_auth_members m JOIN pg_roles g ON g.oid = m.roleid "
+                        "JOIN pg_roles r ON r.oid = m.member WHERE r.rolname = :n"
+                    ),
+                    {"n": name},
+                )
+            )
+            assert members == sorted(declared[name].get("member_of", [])), name
+
+
+def test_no_security_definer_function_is_public_executable(engine) -> None:
+    # The backup login must not gain a write path through a PUBLIC-executable SECURITY DEFINER
+    # function (review b8a2a4b6 H-1b/M-2). If this lists any, they become function-scope
+    # isolation denials for erp_v2_backup in deploy/product.toml.
+    with engine.connect() as connection:
+        found = sorted(
+            connection.scalars(
+                sa.text(
+                    "SELECT n.nspname || '.' || p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
+                    "WHERE p.prosecdef AND n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema' "
+                    "AND has_function_privilege('public', p.oid, 'EXECUTE')"
+                )
+            )
+        )
+    assert found == []
 
 
 def test_isolation_objects_exist_in_the_genesis_database(engine) -> None:
