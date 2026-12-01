@@ -1,0 +1,10 @@
+[Unit]
+Description=ERP v2 dedicated cluster verified backup (daily)
+
+[Timer]
+OnCalendar=*-*-* 02:30:00 UTC
+Persistent=true
+RandomizedDelaySec=300
+
+[Install]
+WantedBy=timers.target
