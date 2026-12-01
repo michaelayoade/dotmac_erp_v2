@@ -296,6 +296,17 @@ def _validated(db, spec: SettingSpecInput):
     return domain, value, rule
 
 
+def _typed_stored(domain, key: str, raw: object) -> object:
+    """The stored value in its typed form (the kernel stores a boolean as 'true'), so compare-and-set and the unchanged
+    no-op compare like with like. A value that does not validate is compared as stored."""
+    from dotmac_kernel.settings_resolver import get_spec, validate_spec_value
+
+    try:
+        return validate_spec_value(get_spec(domain, key), raw)
+    except Exception:  # BadRequestError or a missing spec: never echo, compare the raw value
+        return raw
+
+
 def _pinned(db, tenant_id: UUID, code: str) -> bool:
     """A holdings run already persisted this control code's holding account (``erp_migration_holding_accounts``)."""
     from sqlalchemy import select
@@ -369,7 +380,7 @@ def observe(
     db.execute(text("SELECT set_config('app.current_tenant', :t, true)"), {"t": str(spec.tenant_id)})
     domain, value, rule = _validated(db, spec)
     stored = stored_at(db, domain, spec.key, scope=SettingScope.tenant(spec.tenant_id))
-    current_sha = ABSENT if stored is None else value_sha256(stored.raw)
+    current_sha = ABSENT if stored is None else value_sha256(_typed_stored(domain, spec.key, stored.raw))
     if write:
         if expected_current_sha256 is None:
             _refuse("expected_current_sha256_required")
