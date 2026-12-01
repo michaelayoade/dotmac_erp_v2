@@ -15,6 +15,7 @@ Rules (replan section 2.7, architect review af472276 findings 1, 2, 10):
 from __future__ import annotations
 
 import re
+from typing import Final
 
 import sqlalchemy as sa
 
@@ -256,41 +257,43 @@ def preflight(conn, role: str = WRITER_ROLE, *, operator: str | None = None, all
 
 
 PROVISION_ROLE = "app_admin"
-_PROVISION_REPORT_CAP = 12
+#: The CLOSED set app_admin needs for the provision block, as (kind, object, privilege). Derived from the block itself:
+#: the INSERT into opening_windows (bi_0009 ``guard_opening_window`` demands current_user = app_admin), the guard's read
+#: of opening_import_receipts (SECURITY INVOKER), and the read-back (``get_opening_window``, dual-control check) that
+#: still runs as app_admin. Never "ALL TABLES": a production R-step grants exactly these, and the window-only grant is
+#: the delta against app_admin's own snapshot (docs/mapping-billing.md). Proved minimal by tests/test_ar_opening_pg.py.
+PROVISION_GRANTS: Final = (
+    ("schema", "mod_billing", "USAGE"),
+    ("table", "mod_billing.opening_windows", "INSERT"),
+    ("table", "mod_billing.opening_windows", "SELECT"),
+    ("table", "mod_billing.opening_import_receipts", "SELECT"),
+)
+
+
+def grant_name(kind: str, target: str, privilege: str) -> str:
+    return f"{privilege} ON SCHEMA {target}" if kind == "schema" else f"{privilege} ON {target}"
 
 
 def provision_grant_problems(conn, role: str = PROVISION_ROLE) -> list[str]:
-    """The exact grants billing's provision step needs that ``role`` (app_admin) lacks, as stable names.
+    """The members of ``PROVISION_GRANTS`` that ``role`` (app_admin) lacks, as stable names, in set order.
 
-    Provision runs ``SET LOCAL ROLE app_admin`` and inserts into ``mod_billing.opening_windows`` (bi_0009 insists on
-    current_user = app_admin). On a fresh ERP genesis erp_owner owns mod_billing, so app_admin holds only the schema
-    USAGE from bi_0001; the runbook's window-only grant (W-R4) adds the rest. This is a READ-ONLY check so a missing
-    grant is named BEFORE any write instead of surfacing as a generic permission error. It adds no migration and
-    grants nothing. Each item reads ``USAGE ON SCHEMA mod_billing`` or ``<PRIVILEGE> ON <schema>.<table>``.
+    Read-only: it grants nothing and adds no migration, so a missing grant is named BEFORE any write instead of
+    surfacing as a generic permission error.
     """
 
     _ident(role)
     problems: list[str] = []
-    if not conn.scalar(sa.text("SELECT has_schema_privilege(:r, 'mod_billing', 'USAGE')"), {"r": role}):
-        problems.append("USAGE ON SCHEMA mod_billing")
-    for privilege in ("SELECT", "INSERT"):
-        ok = conn.scalar(
-            sa.text("SELECT has_table_privilege(:r, 'mod_billing.opening_windows', :p)"), {"r": role, "p": privilege}
-        )
+    for kind, target, privilege in PROVISION_GRANTS:
+        if kind == "schema":
+            ok = conn.scalar(
+                sa.text("SELECT has_schema_privilege(:r, :t, :p)"), {"r": role, "t": target, "p": privilege}
+            )
+        else:
+            ok = conn.scalar(
+                sa.text("SELECT has_table_privilege(:r, :t, :p)"), {"r": role, "t": target, "p": privilege}
+            )
         if not ok:
-            problems.append(f"{privilege} ON mod_billing.opening_windows")
-    rows = conn.execute(
-        sa.text(
-            "SELECT n.nspname || '.' || c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
-            "WHERE n.nspname IN ('mod_billing', 'public') AND c.relkind IN ('r', 'p') "
-            "AND NOT has_table_privilege(:r, c.oid, 'SELECT') ORDER BY 1"
-        ),
-        {"r": role},
-    ).all()
-    named = [f"SELECT ON {name}" for (name,) in rows if name != "mod_billing.opening_windows"]
-    problems += named[:_PROVISION_REPORT_CAP]
-    if len(named) > _PROVISION_REPORT_CAP:
-        problems.append(f"SELECT ON {len(named) - _PROVISION_REPORT_CAP} further tables")
+            problems.append(grant_name(kind, target, privilege))
     return problems
 
 
