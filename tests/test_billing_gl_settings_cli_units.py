@@ -34,7 +34,9 @@ def test_a_well_formed_spec_for_the_allow_listed_key_parses():
     "over",
     [
         {"key": "enabled"},  # real billing_gl key, not allow-listed
-        {"domain": "accounting_policy", "key": "ar.prepayment_liability_account"},
+        {"domain": "accounting_policy", "key": "ar.prepaid_funding_account"},
+        {"domain": "accounting_policy", "key": "functional_currency"},
+        {"domain": "migration", "key": "holding_account.2000"},
         {"key": 5},
     ],
 )
@@ -97,3 +99,73 @@ def test_serving_database_materials_are_refused(tmp_path, monkeypatch):
     receipt = tmp_path / "r.json"
     assert cli.main(["plan", "--spec", str(spec), "--receipt", str(receipt)]) == 2
     assert json.loads(receipt.read_text())["refusal"] == "serving_database_materials_forbidden"
+
+
+def test_the_allow_list_is_exactly_the_reviewed_keys_and_matches_the_holdings_codes():
+    from erp_v2.holdings.config import KEY_PREFIX
+    from erp_v2.holdings.models import HOLDING_CODES
+
+    assert tuple(cli._HOLDING_CODES) == tuple(HOLDING_CODES) and cli._HOLDING_PREFIX == KEY_PREFIX
+    assert set(cli.ALLOWED) == {
+        ("billing_gl", "tax_accounts"),
+        ("accounting_policy", "ar.prepayment_liability_account"),
+        *{("accounting_policy", f"migration.holding_account.{c}") for c in HOLDING_CODES},
+    }
+    assert {r.value_type for k, r in cli.ALLOWED.items() if k[1] == "tax_accounts"} == {"json"}
+
+
+def test_every_allow_listed_key_is_a_registered_spec_of_the_declared_type():
+    from dotmac_kernel.settings_models import SettingDomain
+    from dotmac_kernel.settings_resolver import get_spec
+
+    import erp_v2.billing_gl.settings  # noqa: F401
+    import erp_v2.holdings.config  # noqa: F401
+
+    for (domain, key), rule in cli.ALLOWED.items():
+        assert get_spec(SettingDomain(domain), key).value_type.value == rule.value_type
+
+
+def test_the_treatment_catalogue_is_pinned_to_the_installed_tax_module():
+    from dotmac_tax.contracts import _KNOWN_TREATMENTS
+
+    assert cli.TAX_TREATMENTS == frozenset(_KNOWN_TREATMENTS)
+
+
+def test_apply_without_the_expected_current_sha_refuses(tmp_path, monkeypatch):
+    monkeypatch.setenv("ERP_SETTINGS_APPLY", "1")
+    spec = tmp_path / "s.json"
+    spec.write_bytes(_spec())
+    receipt = tmp_path / "r.json"
+    import hashlib
+
+    sha = hashlib.sha256(spec.read_bytes()).hexdigest()
+    assert cli.main(["apply", "--spec", str(spec), "--receipt", str(receipt), "--approved-spec-sha256", sha,
+                     "--operator-ref", "op"]) == 2  # fmt: skip
+    assert json.loads(receipt.read_text())["refusal"] == "expected_current_sha256_required"
+
+
+def test_platform_database_materials_are_refused(tmp_path, monkeypatch):
+    monkeypatch.setenv("MIGRATION_DATABASE_URL", "postgresql://u@192.0.2.1/db")
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setenv("PLATFORM_DATABASE_URL", "postgresql://u@192.0.2.1/db")
+    spec = tmp_path / "s.json"
+    spec.write_bytes(_spec())
+    receipt = tmp_path / "r.json"
+    assert cli.main(["plan", "--spec", str(spec), "--receipt", str(receipt)]) == 2
+    assert json.loads(receipt.read_text())["refusal"] == "serving_database_materials_forbidden"
+
+
+def test_a_symlinked_receipt_or_receipt_parent_is_refused_and_nothing_is_written(tmp_path, capsys):
+    spec = tmp_path / "s.json"
+    spec.write_bytes(_spec())
+    target = tmp_path / "elsewhere.json"
+    link = tmp_path / "r.json"
+    link.symlink_to(target)
+    assert cli.main(["plan", "--spec", str(spec), "--receipt", str(link)]) == 2 and not target.exists()
+    real = tmp_path / "real"
+    real.mkdir()
+    linked_dir = tmp_path / "linked"
+    linked_dir.symlink_to(real)
+    assert cli.main(["plan", "--spec", str(spec), "--receipt", str(linked_dir / "r.json")]) == 2
+    assert not list(real.iterdir())
+    assert "refused" in capsys.readouterr().out
