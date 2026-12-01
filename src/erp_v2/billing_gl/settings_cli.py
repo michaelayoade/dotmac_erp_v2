@@ -17,7 +17,8 @@ Allow-list:
     one active, postable account; not control, not tax-role, not the prepayment account; shared only where allowed).
   * ``holdings_late_credit.target_rule`` / ``order`` / ``split_across_targets``: how ``holdings late-commands plan``
     targets a late credit (typed: the rule and order are one of the allowed values, the split flag a real boolean). A
-    change refuses ``settings_change_after_use`` once a late credit has been recorded.
+    change (or a first create of a non-default value) refuses ``settings_change_after_use`` once a late credit has
+    been recorded.
 
     {"version": 1, "tenant_id": "<uuid>", "domain": "...", "key": "...", "value": ..., "evidence_ref": "<why, <=255>"}
 
@@ -307,6 +308,12 @@ def _typed_stored(domain, key: str, raw: object) -> object:
         return raw
 
 
+def _default_of(domain, key: str) -> object:
+    from dotmac_kernel.settings_resolver import get_spec
+
+    return get_spec(domain, key).default
+
+
 def _pinned(db, tenant_id: UUID, code: str) -> bool:
     """A holdings run already persisted this control code's holding account (``erp_migration_holding_accounts``)."""
     from sqlalchemy import select
@@ -393,7 +400,10 @@ def observe(
         action = "unchanged"
     else:
         action = "update"
-    if action == "update" and rule.freeze_after_use:
+    # An absent late-credit key means the spec default is in force, so once a late credit exists a first create of any
+    # OTHER value is a change of the policy that was used (a create of the default changes nothing).
+    changes_default = action == "create" and rule.check == "late_credit" and value != _default_of(domain, spec.key)
+    if (action == "update" or changes_default) and rule.freeze_after_use:
         used = (
             _late_credit_in_use(db, spec.tenant_id)
             if rule.check == "late_credit"

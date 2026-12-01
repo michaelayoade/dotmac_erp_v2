@@ -90,18 +90,36 @@ def test_an_untyped_or_unknown_value_is_refused_and_nothing_is_stored(engine, ke
     assert str(e.value) == "invalid_value" and stored(engine, late, key) is None
 
 
-def test_a_change_after_a_late_credit_was_recorded_is_refused_but_a_first_create_is_not(engine, monkeypatch):
+def test_after_a_late_credit_only_the_default_may_still_be_created_and_nothing_may_change(engine, monkeypatch):
     late = Late(engine)
-    spec = spec_of(late, "target_rule", "hold")
     monkeypatch.setattr(cli, "_late_credit_in_use", lambda db, tenant: True)
-    assert observe(engine, spec, write=True, expected="absent")["change"] == "create"  # first create: always allowed
-    spec = spec_of(late, "target_rule", "oldest_open_covering")
-    with pytest.raises(cli.SettingsRefusal) as e:  # already in the plan, so the reviewer sees it before apply
-        observe(engine, spec, write=False)
-    assert str(e.value) == "settings_change_after_use"
+    # absent means the default is in force: a first create of any other value is a policy change (M1)
+    for key, value in (("target_rule", "hold"), ("order", "issued_at_desc,id"), ("split_across_targets", True)):
+        spec = spec_of(late, key, value)
+        with pytest.raises(cli.SettingsRefusal) as e:  # refused already in the plan
+            observe(engine, spec, write=False)
+        assert str(e.value) == "settings_change_after_use"
+        with pytest.raises(cli.SettingsRefusal) as e:
+            observe(engine, spec, write=True, expected="absent")
+        assert str(e.value) == "settings_change_after_use" and stored(engine, late, key) is None
+    # a first create of the default changes nothing, so it is allowed
+    default = spec_of(late, "target_rule", "oldest_open_covering")
+    assert observe(engine, default, write=False)["change"] == "create"
+    assert observe(engine, default, write=True, expected="absent")["change"] == "create"
+    assert (
+        observe(engine, spec_of(late, "split_across_targets", False), write=True, expected="absent")["change"]
+        == "create"
+    )
+    # and from there any change is refused
+    changed = spec_of(late, "target_rule", "hold")
     with pytest.raises(cli.SettingsRefusal) as e:
-        observe(engine, spec, write=True, expected=cli.value_sha256("hold"))
-    assert str(e.value) == "settings_change_after_use" and stored(engine, late, "target_rule") == "hold"
+        observe(engine, changed, write=False)
+    assert str(e.value) == "settings_change_after_use" and stored(engine, late, "target_rule") == "oldest_open_covering"
+
+
+def test_before_any_late_credit_a_first_create_of_any_valid_value_is_allowed(engine):
+    late = Late(engine)
+    assert observe(engine, spec_of(late, "target_rule", "hold"), write=True, expected="absent")["change"] == "create"
 
 
 def test_a_stored_setting_changes_the_manifest_and_its_sha(engine):
