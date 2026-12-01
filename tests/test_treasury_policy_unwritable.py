@@ -51,8 +51,13 @@ def test_only_provisioning_code_writes_settings_and_never_the_treasury_domain():
         text = path.read_text()
         if re.search(r"\b(upsert_by_key|ensure_by_key|clear_by_key)\b", text):
             writers[str(path.relative_to(SRC))] = text
-    assert set(writers) == {"journals/policy.py"}
+    # DR7/B6: the one other writer is the allow-listed billing_gl.tax_accounts CLI (an operator command, not a route).
+    assert set(writers) == {"journals/policy.py", "billing_gl/settings_cli.py"}
     assert "treasury_policy" not in writers["journals/policy.py"]
+    cli_text = writers["billing_gl/settings_cli.py"]
+    assert (
+        "treasury" not in cli_text.lower() and 'ALLOWED: Final = {("billing_gl", "tax_accounts"): "json"}' in cli_text
+    )
     for path in SRC.rglob("*.py"):
         text = path.read_text()
         if "BANK_FILE_KEY" in text or "TREASURY_POLICY_DOMAIN" in text:

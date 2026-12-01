@@ -5,6 +5,7 @@ import json
 import uuid
 
 import pytest
+from dotmac_accounting.contracts import AccountKind, NormalBalance
 from dotmac_accounting.models import Account
 from dotmac_kernel.audit import AuditEvent
 from dotmac_kernel.setting_scopes import SettingScope
@@ -87,11 +88,26 @@ def test_unknown_account_and_non_postable_account_refuse_and_write_nothing(engin
     ghost = {"standard": {"current": str(uuid.uuid4()), "deferral": str(env.accounts["2000"])}}
     with pytest.raises(cli.SettingsRefusal, match="account_not_found"):
         _run(engine, _spec(env, value=ghost), write=True)
-    with Session(engine) as db:
-        db.execute(Account.__table__.update().where(Account.id == env.accounts["1500"]).values(is_active=False))
+    with Session(engine) as db:  # an account the owner cannot post to (inserted so: flag updates are guarded)
+        category = db.scalar(select(Account.category_id).where(Account.id == env.accounts["1500"]))
+        header = Account(
+            tenant_id=env.tenant_id,
+            category_id=category,
+            code="1999",
+            name="Header",
+            kind=AccountKind.CONTROL,
+            normal_balance=NormalBalance.DEBIT,
+            posting_allowed=False,
+        )
+        db.add(header)
         db.commit()
+        header_id = header.id
     with pytest.raises(cli.SettingsRefusal, match="account_not_postable"):
-        _run(engine, _spec(env), write=True)
+        _run(
+            engine,
+            _spec(env, value={"standard": {"current": str(header_id), "deferral": str(env.accounts["2000"])}}),
+            write=True,
+        )
     assert _stored(engine, env) is None
 
 
