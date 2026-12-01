@@ -226,7 +226,7 @@ def post_opening_from_legacy(engine, env):
     ]
     as_of, parsed = opening.parse_tb({"version": 1, "as_of": CUTOFF.isoformat(), "rows": rows}, SHA)
     sub = {code: tb_net.get(code, Decimal(0)) for code in ("2000", "2040", "1410", "1400")}
-    inputs = opening.OpeningInputs(as_of, parsed, "c" * 64, sub, "d" * 64, (), "e" * 64, "a" * 64, "b" * 64)
+    inputs = opening.OpeningInputs(as_of, parsed, "c" * 64, sub, "d" * 64, (), "e" * 64, "a" * 64, "b" * 64, "f" * 64)
     with Session(engine) as db:
         out = opening.apply_opening(db, env.tenant_id, inputs, apply_inputs(env))
         db.commit()
@@ -539,7 +539,9 @@ def _real_receipt_and_side_files(engine, env, tmp_path):
     receipt = {
         "kind": "execute",
         "dry_run": False,
-        "complete": True,
+        "complete": False,
+        "ledger_complete": True,
+        "exceptions_sha256": "f" * 64,
         "history_cutoff": section["history_cutoff"],
         "history_cutoff_census": section,
     }

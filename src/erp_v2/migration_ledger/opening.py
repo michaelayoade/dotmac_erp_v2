@@ -27,7 +27,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
-from typing import Any, Final
+from typing import Any, Final, NamedTuple
 from uuid import UUID, uuid5
 
 import sqlalchemy as sa
@@ -36,6 +36,7 @@ from sqlalchemy.orm import Session
 from erp_v2.migration_ledger import models as m
 from erp_v2.migration_ledger.common import (
     OPENING_PERIOD,
+    SHA_RE,
     ZERO,
     canonical_sha,
     day,
@@ -80,6 +81,7 @@ class OpeningInputs:
     ias8_sha256: str
     recomputed_tb_sha256: str  # canonical sha of the TB generated from the legacy snapshot (mandatory binding)
     import_receipt_sha256: str  # sha of the importer execute receipt whose history cutoff equals ``as_of`` (B-13)
+    import_exceptions_sha256: str  # the receipt's ``exceptions_sha256``: exactly what did not land (DR11 A)
 
 
 # --- parsing ---------------------------------------------------------------------------------------------------
@@ -166,19 +168,33 @@ def require_declared_tb_matches(declared: dict[str, Decimal], generated: dict[st
         refuse("opening_tb_differs_from_legacy", "regenerate the TB with gen-tb; never declare one that differs")
 
 
-def parse_import_receipt(raw: object) -> date:
-    """The history cutoff of the B-13 importer EXECUTE receipt (applied and complete). ``history_cutoff`` is read as an
-    ISO date string or as the receipt section ``{"history_cutoff": "<date>", ...}`` (the shape #74 emits today)."""
+class ImportReceiptFacts(NamedTuple):
+    """What the opening and attribution tools take from an importer execute receipt (DR11 option A)."""
+
+    cutoff: date
+    exceptions_sha256: str
+
+
+def parse_import_receipt(raw: object) -> ImportReceiptFacts:
+    """The history cutoff and ``exceptions_sha256`` of an applied, LEDGER-COMPLETE B-13 importer execute receipt.
+
+    DR11 option A: ``ledger_complete`` (strict boolean) replaces ``complete`` as the precondition; ``complete`` is not
+    read at all, and a receipt without the new fields (an old one) is refused: there is no fallback.
+    ``history_cutoff`` is read as an ISO date string or as the receipt section ``{"history_cutoff": "<date>", ...}``
+    (the shape #74 emits today)."""
     if not isinstance(raw, dict) or raw.get("kind") != "execute" or raw.get("dry_run") is not False:
         refuse("invalid_import_receipt", "an applied importer execute receipt is required")
-    if raw.get("complete") is not True:
-        refuse("import_receipt_incomplete")
+    if raw.get("ledger_complete") is not True:
+        refuse("import_receipt_ledger_incomplete")
     cutoff = raw.get("history_cutoff")
     if isinstance(cutoff, dict):
         cutoff = cutoff.get("history_cutoff")
     if not isinstance(cutoff, str):
         refuse("import_receipt_history_cutoff_missing")
-    return day(cutoff, "import_receipt_history_cutoff_invalid")
+    exceptions_sha = raw.get("exceptions_sha256")
+    if not isinstance(exceptions_sha, str) or not SHA_RE.fullmatch(exceptions_sha):
+        refuse("import_receipt_exceptions_sha_missing")
+    return ImportReceiptFacts(day(cutoff, "import_receipt_history_cutoff_invalid"), exceptions_sha)
 
 
 def require_as_of_matches_cutoff(as_of: date, cutoff: date) -> None:
@@ -242,6 +258,8 @@ def require_proof(proof: dict[str, Any]) -> None:
 
 
 def plan_sha256(inputs: OpeningInputs, proof: dict[str, Any]) -> str:
+    if not SHA_RE.fullmatch(inputs.import_exceptions_sha256):
+        refuse("import_receipt_exceptions_sha_missing")
     return canonical_sha(
         {
             "as_of": inputs.as_of.isoformat(),
@@ -250,6 +268,7 @@ def plan_sha256(inputs: OpeningInputs, proof: dict[str, Any]) -> str:
             "ias8_sha256": inputs.ias8_sha256,
             "recomputed_tb_sha256": inputs.recomputed_tb_sha256,
             "import_receipt_sha256": inputs.import_receipt_sha256,
+            "import_exceptions_sha256": inputs.import_exceptions_sha256,
             "proof": proof,
         }
     )

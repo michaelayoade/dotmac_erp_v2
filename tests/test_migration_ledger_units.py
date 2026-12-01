@@ -45,7 +45,7 @@ SUBLEDGER = {"2000": D("-400.00"), "2040": D("-100.00"), "1410": D("50.00"), "14
 
 def inputs(tb_rows=GOOD_TB, sub=SUBLEDGER, ias8=()):
     as_of, tb = opening.parse_tb(tb_file(tb_rows), SHA)
-    return opening.OpeningInputs(as_of, tb, SHA, dict(sub), SHA, tuple(ias8), SHA, SHA, SHA)
+    return opening.OpeningInputs(as_of, tb, SHA, dict(sub), SHA, tuple(ias8), SHA, SHA, SHA, SHA)
 
 
 def ias8_item(item_id, code, amount):
@@ -105,14 +105,31 @@ def test_the_tb_is_generated_from_the_legacy_opening_period_and_a_differing_decl
 
 
 def test_the_import_receipt_cutoff_is_read_both_shapes_and_must_equal_the_opening_date():
-    ok = {"kind": "execute", "dry_run": False, "complete": True}
+    # DR11 A: ``ledger_complete`` (strict) + ``exceptions_sha256`` are the precondition; ``complete`` is not read.
+    base = {"kind": "execute", "dry_run": False, "complete": False, "ledger_complete": True, "exceptions_sha256": SHA}
+    ok = {**base, "history_cutoff": "2025-12-31"}
     d = date(2025, 12, 31)
-    assert opening.parse_import_receipt({**ok, "history_cutoff": "2025-12-31"}) == d
-    assert opening.parse_import_receipt({**ok, "history_cutoff": {"history_cutoff": "2025-12-31"}}) == d
+    assert opening.parse_import_receipt(ok) == (d, SHA)
+    parsed = opening.parse_import_receipt({**base, "history_cutoff": {"history_cutoff": "2025-12-31"}})
+    assert parsed.cutoff == d and parsed.exceptions_sha256 == SHA
+    # complete=True alone is NOT enough: no fallback to ``complete`` for an old receipt
+    old = {"kind": "execute", "dry_run": False, "complete": True, "history_cutoff": "2025-12-31"}
+    assert refusal(opening.parse_import_receipt, old) == "import_receipt_ledger_incomplete"
+    ledger, sha_missing = "import_receipt_ledger_incomplete", "import_receipt_exceptions_sha_missing"
     for bad, code in (
-        ({**ok, "dry_run": True, "history_cutoff": "2025-12-31"}, "invalid_import_receipt"),
-        ({**ok, "complete": False, "history_cutoff": "2025-12-31"}, "import_receipt_incomplete"),
-        ({**ok}, "import_receipt_history_cutoff_missing"),
+        ({**ok, "dry_run": True}, "invalid_import_receipt"),
+        ({**ok, "kind": "plan"}, "invalid_import_receipt"),
+        ({**ok, "ledger_complete": False}, ledger),
+        ({**ok, "ledger_complete": "true"}, ledger),
+        ({**ok, "ledger_complete": 1}, ledger),
+        ({**ok, "ledger_complete": None}, ledger),
+        ({**ok, "complete": True, "ledger_complete": False}, ledger),
+        ({**ok, "exceptions_sha256": None}, sha_missing),
+        ({**ok, "exceptions_sha256": "A" * 64}, sha_missing),
+        ({**ok, "exceptions_sha256": "a" * 63}, sha_missing),
+        ({**ok, "exceptions_sha256": 5}, sha_missing),
+        ({k: v for k, v in ok.items() if k != "exceptions_sha256"}, sha_missing),
+        ({**base}, "import_receipt_history_cutoff_missing"),
         ({**ok, "history_cutoff": "2025-13-01"}, "import_receipt_history_cutoff_invalid"),
         ([], "invalid_import_receipt"),
     ):
@@ -172,6 +189,19 @@ def test_the_plan_sha_binds_every_input_and_the_proof():
     base = opening.plan_sha256(inputs(), opening.opening_proof(inputs()))
     other_rows = [("1000", "501.00", "0") if r[0] == "1000" else r for r in GOOD_TB]
     assert opening.plan_sha256(inputs(other_rows), opening.opening_proof(inputs(other_rows))) != base
+
+
+def test_the_plan_sha_binds_the_import_exceptions_sha_and_refuses_a_malformed_one():
+    from dataclasses import replace
+
+    base_inputs = inputs()
+    proof = opening.opening_proof(base_inputs)
+    base = opening.plan_sha256(base_inputs, proof)
+    changed = replace(base_inputs, import_exceptions_sha256="b" * 64)
+    assert opening.plan_sha256(changed, proof) != base
+    assert refusal(opening.plan_sha256, replace(base_inputs, import_exceptions_sha256=""), proof) == (
+        "import_receipt_exceptions_sha_missing"
+    )
 
 
 # --- bridge -------------------------------------------------------------------------------------------------------
@@ -514,7 +544,8 @@ def _codes(raw):
 
 def _receipt(**sections):
     return {
-        "kind": "execute", "dry_run": False, "complete": True, "history_cutoff": "2025-12-31",
+        "kind": "execute", "dry_run": False, "complete": False, "ledger_complete": True, "exceptions_sha256": SHA,
+        "history_cutoff": "2025-12-31",
         "history_cutoff_census": {k: {"side_file_sha256": v} for k, v in sections.items()},
     }  # fmt: skip
 
@@ -580,6 +611,11 @@ def test_the_side_files_are_bound_to_the_import_receipt_and_the_opening_date():
         "unit_side_file_not_bound_to_receipt"
     )
     assert refusal(units.bind_and_parse, "E15", raw, sha, _receipt(), d, codes) == "unit_side_file_not_bound_to_receipt"
+    # DR11 A: the third consumer needs ledger_complete and the exceptions sha as well (no fallback to complete)
+    old_receipt = {**_receipt(subkobo=sha), "complete": True, "ledger_complete": False}
+    assert refusal(units.bind_and_parse, "E15", raw, sha, old_receipt, d, codes) == "import_receipt_ledger_incomplete"
+    no_sha = {k: v for k, v in _receipt(subkobo=sha).items() if k != "exceptions_sha256"}
+    assert refusal(units.bind_and_parse, "E15", raw, sha, no_sha, d, codes) == "import_receipt_exceptions_sha_missing"
     assert refusal(units.bind_and_parse, "E15", raw, sha, _receipt(subkobo=sha), date(2025, 12, 30), codes) == (
         "unit_cutoff_mismatch"
     )

@@ -795,7 +795,16 @@ def test_the_cli_reads_both_databases_read_only_pops_the_dsns_and_writes_only_06
     mpath.write_text(json.dumps(snap))
     cutoff = tmp_path / "cutoff.json"
     cutoff.write_text(
-        json.dumps({"kind": "execute", "dry_run": False, "complete": True, "history_cutoff": CUTOFF.isoformat()})
+        json.dumps(
+            {
+                "kind": "execute",
+                "dry_run": False,
+                "complete": False,
+                "ledger_complete": True,
+                "exceptions_sha256": "f" * 64,
+                "history_cutoff": CUTOFF.isoformat(),
+            }
+        )
     )
     pattr = tmp_path / "p-attr.json"
     pattr.write_text("{}")
@@ -831,6 +840,10 @@ def test_the_cli_reads_both_databases_read_only_pops_the_dsns_and_writes_only_06
         "gl-attribution-manifest.json",
     ]
     assert all(stat.S_IMODE(p.stat().st_mode) == 0o600 for p in out.iterdir())
+    # DR11 A: the cutoff receipt's exceptions sha is recorded in the manifest (and it needs ledger_complete, not complete)
+    manifest_body = json.loads((out / "gl-attribution-manifest.json").read_text())
+    assert manifest_body["import_exceptions_sha256"] == "f" * 64
+    assert "import_exceptions_sha256" not in manifest_body["sources"]
     again = tmp_path / "cli-out2"
     again.mkdir()
     # a snapshot sha that differs from the manifest's refuses
