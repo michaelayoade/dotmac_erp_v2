@@ -152,6 +152,7 @@ class VatMovement(Base):
 LATE_LOADS_TABLE: Final = "erp_billing_vat_late_basis_loads"
 LATE_BASES_TABLE: Final = "erp_billing_vat_late_bases"
 LATE_EVIDENCE_TABLE: Final = "erp_billing_late_item_vat"
+CARRIED_BASES_TABLE: Final = "erp_billing_vat_carried_bases"  # G2c (e2_0038)
 BASIS_LATE_INVOICE: Final = "late_invoice"
 BASIS_CREDIT_NOTE: Final = "credit_note"
 BASIS_KINDS: Final = (BASIS_LATE_INVOICE, BASIS_CREDIT_NOTE)
@@ -230,6 +231,33 @@ class LateBasis(Base):
     e38_reason: Mapped[str | None] = mapped_column(String(80))
     finance_override_sha256: Mapped[str | None] = mapped_column(String(64))
     legacy_ref: Mapped[str] = mapped_column(String(255), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
+class CarriedBasis(Base):
+    """G2c: one sealed row per carried (legacy key, treatment): the GL 1455 ``remainder`` the extract's own tie
+    holds for it, and the ``deferred`` / E38 state ``vat-opening`` is meant to load. Generation 1 only; migration role
+    only."""
+
+    __tablename__ = CARRIED_BASES_TABLE
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "document_id", "treatment_code", name=f"uq_{CARRIED_BASES_TABLE}_document"),
+        UniqueConstraint("tenant_id", "legacy_key", "treatment_code", name=f"uq_{CARRIED_BASES_TABLE}_key"),
+    )
+
+    id: Mapped[UUID] = uuid_pk()
+    tenant_id: Mapped[UUID] = _tenant_fk()
+    load_id: Mapped[UUID] = mapped_column(Uuid(), nullable=False)
+    legacy_key: Mapped[str] = mapped_column(String(255), nullable=False)
+    document_id: Mapped[UUID] = mapped_column(Uuid(), nullable=False)
+    treatment_code: Mapped[str] = mapped_column(String(80), nullable=False)
+    tax: Mapped[Decimal] = mapped_column(Numeric(20, 6), nullable=False)
+    remainder: Mapped[Decimal] = mapped_column(Numeric(20, 6), nullable=False)
+    deferred: Mapped[Decimal | None] = mapped_column(Numeric(20, 6))
+    e38_reason: Mapped[str | None] = mapped_column(String(80))
+    finance_override_sha256: Mapped[str | None] = mapped_column(String(64))
+    deferral_account_id: Mapped[UUID | None] = mapped_column(Uuid())
+    current_account_id: Mapped[UUID | None] = mapped_column(Uuid())
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
 

@@ -5,6 +5,7 @@
 The GL balance of the deferral accounts (1455, net credit) must equal, exactly:
 
     Σ R_k over every VAT position (opening, native and late)
+  + Σ sealed remainder of carried rows with no VAT position on (document, treatment) (G2c)
   + Σ late-invoice bases not yet admitted (the GL 1455 their remainder still stands for)
   - Σ credit-note bases (their 1455 debit) + Σ the 1455 shares late credits absorbed
   + the load's named residue (AR lines without an owner, reclass mismatch, manual) as net credit
@@ -35,6 +36,7 @@ from erp_v2.billing_gl.models import (
     BASIS_LATE_INVOICE,
     EVIDENCE_CREDIT,
     EVIDENCE_DEBIT,
+    CarriedBasis,
     LateItemVat,
     VatMovement,
     VatPosition,
@@ -54,6 +56,8 @@ def parts(db: Session, tenant: UUID) -> dict[str, Any] | None:
     }
     effective = late_bases.effective_all(db, tenant)
     accounts |= {r.deferral_account_id for r in effective if r.deferral_account_id}
+    carried = list(db.scalars(sa.select(CarriedBasis).where(CarriedBasis.tenant_id == tenant)))
+    accounts |= {r.deferral_account_id for r in carried if r.deferral_account_id}
     for mapped in settings.load(db, tenant).tax_accounts.values():
         if mapped.get("deferral"):
             accounts.add(UUID(str(mapped["deferral"])))
@@ -99,12 +103,32 @@ def parts(db: Session, tenant: UUID) -> dict[str, Any] | None:
         sa.select(LateItemVat).where(LateItemVat.tenant_id == tenant, LateItemVat.kind == EVIDENCE_CREDIT)
     ):
         absorbed += sum((Decimal(v) for v in (row.absorbed or {}).values()), ZERO)
+    # G2c: the GL still holds a carried row's sealed remainder while ERP has no VAT position on its
+    # (document, treatment) (an extract E38, a vat-opening plan-time E38, or an override refused as not
+    # zero-difference). The term leaves the tie only when a position appears, so a later governed resolution moves it
+    # into R_k on its own.
+    positioned = {
+        (row.document_id, row.treatment_code)
+        for row in db.execute(
+            sa.select(VatPosition.document_id, VatPosition.treatment_code).where(VatPosition.tenant_id == tenant)
+        )
+    }
+    unloaded = [r for r in carried if (r.document_id, r.treatment_code) not in positioned]
+    carried_not_loaded = sum((Decimal(r.remainder) for r in unloaded), ZERO)
+    carried_missing = bool(loads) and "carried_rows" not in (loads[0].counts or {})
     # G2: an override may only re-attribute within its key and deferral account. The formula carries NO term for it;
     # a key that nets non-zero (loaded around the guard) is a named drift, reported for information and failing the tie.
     override_drift = {
         f"{kind}:{key}:{account}": fmt(diff)
         for (kind, key, account), diff in late_bases.balance_differences(
-            late_bases.effective_override_rows(effective)
+            [
+                *late_bases.effective_override_rows(effective),
+                *(
+                    ("carried", r.legacy_key, r.deferral_account_id, Decimal(r.deferred), Decimal(r.remainder))
+                    for r in carried
+                    if r.finance_override_sha256 is not None and r.deferred is not None
+                ),
+            ]
         ).items()
     }
     first = loads[0] if loads else None
@@ -114,7 +138,7 @@ def parts(db: Session, tenant: UUID) -> dict[str, Any] | None:
         else Decimal(first.residue_ar_unowned) + Decimal(first.residue_reclass_mismatch) + Decimal(first.residue_manual)
     )
     ap = -vat_extract.read_ap_positions(db, tenant, [str(a) for a in sorted(accounts, key=str)]) if accounts else ZERO
-    expected = positions_r + late_invoices - (notes - absorbed) + residue + ap
+    expected = positions_r + carried_not_loaded + late_invoices - (notes - absorbed) + residue + ap
     return {
         "loaded": bool(loads),
         "gl_net_credit": gl,
@@ -122,19 +146,28 @@ def parts(db: Session, tenant: UUID) -> dict[str, Any] | None:
         "late_invoices_not_admitted": late_invoices,
         "credit_note_debits": notes,
         "credit_note_absorbed": absorbed,
+        "carried_not_loaded": carried_not_loaded,
+        "carried_not_loaded_count": len(unloaded),
+        "carried_bases_missing": carried_missing,
         "override_drift": override_drift,
         "named_residue": residue,
         "ap_input_deferral": ap,
         "expected": expected,
-        "ok": bool(loads) and gl == expected and not override_drift,
+        "ok": bool(loads) and gl == expected and not override_drift and not carried_missing,
     }
 
 
 def report(db: Session, tenant: UUID) -> dict[str, Any]:
+    """The CLI report: counts and totals only (no legacy key, no per-key amount; those stay in the database)."""
     p = parts(db, tenant)
     if p is None:
         return {"applicable": False, "ok": True}
-    return {"applicable": True, **{k: (fmt(v) if isinstance(v, Decimal) else v) for k, v in p.items()}}
+    drift = p.pop("override_drift")
+    return {
+        "applicable": True,
+        **{k: (fmt(v) if isinstance(v, Decimal) else v) for k, v in p.items()},
+        "override_drift_count": len(drift),
+    }
 
 
 def check(db: Session, tenant: UUID) -> list[str]:
@@ -145,6 +178,8 @@ def check(db: Session, tenant: UUID) -> list[str]:
     if not p["loaded"]:
         return ["vat_late_bases_not_loaded"]
     reasons = []
+    if p["carried_bases_missing"]:
+        reasons.append("vat_carried_bases_missing")
     if p["override_drift"]:
         reasons.append("vat_override_difference_nonzero")
     if p["gl_net_credit"] != p["expected"]:

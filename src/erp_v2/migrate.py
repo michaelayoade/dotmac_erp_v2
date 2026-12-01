@@ -61,7 +61,7 @@ EXPECTED_HEADS: tuple[str, ...] = (
     "cl_0001_collections",  # collections 0.1.0a1
     "cu_0001_customer_accounts",  # customers 0.1.0a2
     "do_0001_documents",  # documents 0.1.0a1
-    "e2_0037_billing_v7_dispositions",  # assembly e2 head, R8 late-item VAT (e2_0034 reserved for WHT)
+    "e2_0038_billing_carried_bases",  # assembly e2 head, R8 carried VAT bases (e2_0034 reserved for WHT)
     "dt_0001_durable_timers",  # durable-timers 0.1.0a1
     "ex_0002_claim_liabilities",  # expenses 0.1.0a2
     "fi_0002_selectable_planes",  # files 0.1.0a7
