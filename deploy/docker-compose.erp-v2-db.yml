@@ -3,7 +3,10 @@
 # unchanged, so main stays deployable against today's shared cluster
 # until the L2 move.
 #
-#   docker compose -f deploy/docker-compose.erp-v2-db.yml up -d
+#   docker compose -p erp-v2-candidate --env-file candidate.env --env-file materials.env \
+#     -f docker-compose.yml -f docker-compose.erp-v2-db.yml up -d erp_v2_db
+# (from /root/erp-v2-candidate, with erp-v2-db/ copied beside the compose
+# file; see docs/erp-v2-db.md. L1 starts ONLY erp_v2_db.)
 #
 # - Alpine image pinned by digest (Debian/glibc is forbidden: text
 #   ordering would change under the sha-bound importer receipts).

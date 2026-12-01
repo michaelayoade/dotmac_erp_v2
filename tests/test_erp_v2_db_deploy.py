@@ -15,6 +15,7 @@ import re
 import shutil
 import stat
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -119,6 +120,16 @@ def test_closure_has_the_nine_roles_and_no_passwords() -> None:
         assert line in sql
 
 
+def test_fresh_genesis_sets_public_schema_owner_and_grant() -> None:
+    sql = _text(DBDIR / "create-database.sql")
+    assert sql.index("CREATE DATABASE") < sql.index("\\connect erp_v2")
+    assert "ALTER SCHEMA public OWNER TO app_admin;" in sql
+    assert "GRANT CREATE, USAGE ON SCHEMA public TO erp_owner;" in sql
+    ver = _text(SCRIPTS / "verify_db_separation.sql")
+    assert "\\connect erp_v2" in ver
+    assert "not owned by app_admin" in ver and "lacks access to schema public" in ver
+
+
 def test_create_database_matches_old_cluster_shape() -> None:
     sql = _text(DBDIR / "create-database.sql")
     for frag in (
@@ -156,6 +167,7 @@ def test_verifier_is_read_only() -> None:
     sql = _text(SCRIPTS / "verify_db_separation.sql")
     code = re.sub(r"--.*", "", sql)
     assert "BEGIN READ ONLY" in code
+    code = re.sub(r"'[^']*'", "''", code)  # ignore string literals
     assert not re.search(r"\b(INSERT|UPDATE|DELETE|CREATE|ALTER|DROP|GRANT|REVOKE)\b", code)
 
 
@@ -181,6 +193,7 @@ def test_backup_is_new_and_v1_script_not_extended() -> None:
     assert "backup_erp_db.sh" in text  # only in the comment explaining why
     assert not (SCRIPTS / "backup_erp_db.sh").exists()
     assert not re.search(r"\b(rclone\s+(sync|delete|purge|deletefile))\b", text)
+    assert "--immutable" in text
 
 
 # --- docker compose config (skipped where compose is unavailable) ----------
@@ -255,6 +268,31 @@ def test_compose_base_alone_still_on_dotmac_default() -> None:
 # --- backup script behaviour (stub binaries) --------------------------------
 
 
+RCLONE_STUB = r"""#!/bin/sh
+# Stub rclone: config dump + copyto into $STUB_OFFHOST. Records flags.
+shift 2   # --config X
+case "$1" in
+  config) printf '{"%s": {"type": "%s"}}' "${STUB_REMOTE:-offsite}" "${STUB_TYPE:-s3}"; exit 0 ;;
+  copyto)
+    shift
+    imm=0
+    if [ "$1" = "--immutable" ]; then imm=1; shift; fi
+    src=$1; dst=$2
+    case "$src" in *:*) src="$STUB_OFFHOST/$(basename "$src")";; esac
+    case "$dst" in
+      *:*) dst="$STUB_OFFHOST/$(basename "$dst")"
+           [ "$imm" = 1 ] || { echo "upload without --immutable" >&2; exit 9; }
+           [ -n "$STUB_FAIL_UPLOAD" ] && exit 5
+           cp "$src" "$dst"
+           [ -n "$STUB_CORRUPT" ] && printf x >> "$dst"
+           exit 0 ;;
+      *) cp "$src" "$dst"; exit 0 ;;
+    esac ;;
+esac
+exit 8
+"""
+
+
 @pytest.fixture
 def sandbox(tmp_path: Path) -> dict:
     bindir = tmp_path / "bin"
@@ -262,6 +300,7 @@ def sandbox(tmp_path: Path) -> dict:
     stubs = {
         # flock may be missing (macOS): always succeed.
         "flock": "#!/bin/sh\nexit 0\n",
+        "rclone": RCLONE_STUB,
         "pg_dump": '#!/bin/sh\n[ -n "$FAIL_DUMP" ] && exit 3\nprintf "PGDMP-fake-dump"\n',
         "pg_dumpall": '#!/bin/sh\nprintf "CREATE ROLE erp_owner;\\nALTER ROLE erp_owner WITH LOGIN;\\n"\n'
         '[ -n "$LEAK_HASH" ] && printf "ALTER ROLE x PASSWORD '
@@ -274,14 +313,19 @@ def sandbox(tmp_path: Path) -> dict:
         p.chmod(0o755)
     off = tmp_path / "offhost"
     off.mkdir()
+    conf = tmp_path / "rclone.conf"
+    conf.write_text("[offsite]\ntype = s3\n")
+    conf.chmod(0o600)
     env = {
         "PATH": f"{bindir}:{os.environ['PATH']}",
+        "HOME": str(tmp_path / "home"),
         "ERP_V2_BACKUP_DIR": str(tmp_path / "backups"),
         "ERP_V2_DB_EXEC": "env",
-        "ERP_V2_BACKUP_OFFHOST_METHOD": "path",
-        "ERP_V2_BACKUP_OFFHOST_TARGET": str(off),
+        "ERP_V2_BACKUP_RCLONE_CONFIG": str(conf),
+        "ERP_V2_BACKUP_OFFHOST_TARGET": "offsite:bucket/erp",
+        "STUB_OFFHOST": str(off),
     }
-    return {"env": env, "dir": tmp_path / "backups", "off": off}
+    return {"env": env, "dir": tmp_path / "backups", "off": off, "conf": conf}
 
 
 def _run(sb: dict, *args: str, **extra: str) -> subprocess.CompletedProcess:
@@ -302,17 +346,43 @@ def test_backup_dry_run_writes_nothing(sandbox: dict) -> None:
 def test_backup_requires_offhost_target(sandbox: dict) -> None:
     r = _run(sandbox, "--apply", ERP_V2_BACKUP_OFFHOST_TARGET="")
     assert r.returncode != 0 and "no default" in r.stderr
-    assert not sandbox["dir"].exists()
+    # F3(a): failures before the main flow still leave a failure marker.
+    failure = json.loads((sandbox["dir"] / "last-failure").read_text())
+    assert failure["failed_step"] == "settings"
+    assert not (sandbox["dir"] / "last-success").exists()
 
 
 def test_backup_refuses_v1_backup_remote(sandbox: dict) -> None:
-    r = _run(
-        sandbox,
-        "--apply",
-        ERP_V2_BACKUP_OFFHOST_METHOD="rclone",
-        ERP_V2_BACKUP_OFFHOST_TARGET="Backup:erp",
-    )
+    r = _run(sandbox, "--apply", ERP_V2_BACKUP_OFFHOST_TARGET="Backup:erp")
     assert r.returncode != 0 and "Backup:" in r.stderr
+
+
+@pytest.mark.parametrize("rtype", ["local", "alias", "union"])
+def test_backup_refuses_non_offhost_remote_types(sandbox: dict, rtype: str) -> None:
+    r = _run(sandbox, "--apply", STUB_TYPE=rtype)
+    assert r.returncode != 0 and "not an off-host target" in r.stderr
+    assert not list(sandbox["off"].iterdir())
+
+
+def test_backup_refuses_path_style_target(sandbox: dict, tmp_path: Path) -> None:
+    r = _run(sandbox, "--apply", ERP_V2_BACKUP_OFFHOST_TARGET=str(tmp_path))
+    assert r.returncode != 0 and "remote:path" in r.stderr
+
+
+def test_backup_refuses_v1_default_rclone_config(sandbox: dict, tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    default = home / ".config" / "rclone" / "rclone.conf"
+    default.parent.mkdir(parents=True)
+    default.write_text("[offsite]\ntype = s3\n")
+    default.chmod(0o600)
+    r = _run(sandbox, "--apply", ERP_V2_BACKUP_RCLONE_CONFIG=str(default))
+    assert r.returncode != 0 and "default rclone config" in r.stderr
+
+
+def test_backup_refuses_loose_rclone_config(sandbox: dict) -> None:
+    sandbox["conf"].chmod(0o644)
+    r = _run(sandbox, "--apply")
+    assert r.returncode != 0 and "mode 600" in r.stderr
 
 
 def test_backup_apply_success_marker_and_modes(sandbox: dict) -> None:
@@ -338,13 +408,13 @@ def test_backup_apply_success_marker_and_modes(sandbox: dict) -> None:
         ({"FAIL_DUMP": "1"}, "dump"),
         ({"FAIL_RESTORE": "1"}, "read-through"),
         ({"LEAK_HASH": "1"}, "roles"),
+        ({"STUB_FAIL_UPLOAD": "1"}, "offhost-copy"),
+        ({"STUB_CORRUPT": "1"}, "offhost-fetch-back"),
     ],
 )
 def test_backup_failure_leaves_last_success_untouched(sandbox: dict, extra: dict, step: str) -> None:
     assert _run(sandbox, "--apply").returncode == 0
     before = (sandbox["dir"] / "last-success").read_text()
-    import time
-
     time.sleep(1.1)  # distinct artefact timestamps
     r = _run(sandbox, "--apply", **extra)
     assert r.returncode != 0
@@ -356,8 +426,6 @@ def test_backup_failure_leaves_last_success_untouched(sandbox: dict, extra: dict
 
 
 def test_backup_prunes_only_its_own_files(sandbox: dict) -> None:
-    import time
-
     d = sandbox["dir"]
     assert _run(sandbox, "--apply").returncode == 0
     foreign = d / "dotmac_erp-2020.dump"
@@ -370,13 +438,45 @@ def test_backup_prunes_only_its_own_files(sandbox: dict) -> None:
     assert len(list(sandbox["off"].glob("erp_v2-2*.dump"))) == 3  # off-host untouched
 
 
-def test_backup_detects_offhost_corruption(sandbox: dict, tmp_path: Path) -> None:
-    # A "copy" that corrupts the artefact must be caught by the fetch-back.
-    bindir = tmp_path / "bin"
-    cp = bindir / "cp"
-    cp.write_text('#!/bin/sh\n/bin/cp "$@" && case "$2" in *offhost*) printf x >> "$2";; esac\n')
-    cp.chmod(0o755)
-    r = _run(sandbox, "--apply")
-    assert r.returncode != 0
-    assert "mismatch" in r.stderr
-    assert not (sandbox["dir"] / "last-success").exists()
+# --- review F1/F3/F5/F6 text checks -----------------------------------------
+
+
+def test_postgresql_conf_pins_old_cluster_settings() -> None:
+    conf = _text(DBDIR / "postgresql.conf")
+    for key, val in {
+        "timezone": "'UTC'",
+        "log_timezone": "'UTC'",
+        "default_text_search_config": "'pg_catalog.english'",
+        "lc_messages": "'en_US.utf8'",
+        "lc_monetary": "'en_US.utf8'",
+        "lc_numeric": "'en_US.utf8'",
+        "lc_time": "'en_US.utf8'",
+        "dynamic_shared_memory_type": "posix",
+    }.items():
+        assert re.search(rf"^{key}\s*=\s*{re.escape(val)}", conf, re.M), key
+    ver = _text(SCRIPTS / "verify_db_separation.sql")
+    for key in ("timezone", "default_text_search_config", "lc_messages", "lc_time"):
+        assert f"'{key}'" in ver
+
+
+def test_verifier_checks_membership_options() -> None:
+    ver = _text(SCRIPTS / "verify_db_separation.sql")
+    assert "admin_option" in ver and "inherit_option" in ver and "set_option" in ver
+
+
+def test_override_waits_for_healthy_db() -> None:
+    text = _text(OVERRIDE)
+    assert re.search(r"depends_on:\n\s+erp_v2_db:\n\s+condition: service_healthy", text)
+
+
+def test_service_has_timeout() -> None:
+    assert re.search(r"^TimeoutStartSec=2h", _text(DBDIR / "erp-v2-db-backup.service"), re.M)
+
+
+def test_docs_give_one_compose_form() -> None:
+    doc = _text(ROOT / "docs" / "erp-v2-db.md")
+    assert "-p erp-v2-candidate" in doc
+    assert doc.count("--env-file candidate.env --env-file materials.env") >= 1
+    assert "up -d erp_v2_db" in doc
+    assert "from `deploy/`" not in doc
+    assert "26 h" in doc

@@ -47,16 +47,18 @@ BEGIN
             
             UNION ALL
             
-            -- 4. Memberships. The pg_monitor family (pg_* members) is ignored; any
+            -- 4. Memberships and their options. The pg_monitor family (pg_* members) is ignored; any
             --    non-pg_ member of anything, including a pg_* group, is listed.
-            SELECT 'memberships',
-              'app_admin<-erp_owner,app_user<-erp_owner,app_user<-erp_v2_runtime,platform_api<-erp_v2_platform',
-              (SELECT string_agg(g.rolname || '<-' || m.rolname, ',' ORDER BY g.rolname, m.rolname)
+            SELECT 'memberships (admin_option=f, inherit=t, set=t)',
+              'app_admin<-erp_owner(false,true,true),app_user<-erp_owner(false,true,true),app_user<-erp_v2_runtime(false,true,true),platform_api<-erp_v2_platform(false,true,true)',
+              (SELECT string_agg(g.rolname || '<-' || m.rolname || '(' || am.admin_option::text
+                                 || ',' || am.inherit_option::text || ',' || am.set_option::text || ')',
+                                 ',' ORDER BY g.rolname, m.rolname)
                  FROM pg_auth_members am
                  JOIN pg_roles g ON g.oid = am.roleid
                  JOIN pg_roles m ON m.oid = am.member
                 WHERE m.rolname NOT LIKE 'pg\_%')
-            
+
             UNION ALL
             
             -- 5. Database list: only erp_v2 and the postgres/template DBs.
@@ -93,6 +95,17 @@ BEGIN
               (SELECT coalesce(string_agg(pg_get_userbyid(a.grantee) || ':' || a.privilege_type, ',' ORDER BY pg_get_userbyid(a.grantee), a.privilege_type), '')
                  FROM pg_database d, aclexplode(coalesce(d.datacl, acldefault('d', d.datdba))) a
                 WHERE d.datname = 'erp_v2' AND a.privilege_type <> 'CONNECT' AND a.grantee <> d.datdba)
+
+            UNION ALL
+            SELECT 'server setting ' || e.k, e.v, (SELECT current_setting(e.k))
+              FROM (VALUES
+                ('timezone', 'UTC'), ('log_timezone', 'UTC'),
+                ('default_text_search_config', 'pg_catalog.english'),
+                ('lc_messages', 'en_US.utf8'), ('lc_monetary', 'en_US.utf8'),
+                ('lc_numeric', 'en_US.utf8'), ('lc_time', 'en_US.utf8'),
+                ('datestyle', 'ISO, MDY'), ('dynamic_shared_memory_type', 'posix'),
+                ('password_encryption', 'scram-sha-256'), ('log_connections', 'on')
+              ) AS e(k, v)
         )
         SELECT * FROM chk ORDER BY name
     LOOP
@@ -109,4 +122,22 @@ BEGIN
 END
 $verify$;
 
+ROLLBACK;
+
+-- Inside erp_v2: public schema owner and the migration identity's access.
+\connect erp_v2
+BEGIN READ ONLY;
+DO $schema$
+BEGIN
+    IF (SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname = 'public')
+       IS DISTINCT FROM 'app_admin' THEN
+        RAISE EXCEPTION 'verify_db_separation: schema public is not owned by app_admin';
+    END IF;
+    IF NOT (has_schema_privilege('erp_owner', 'public', 'CREATE')
+            AND has_schema_privilege('erp_owner', 'public', 'USAGE')) THEN
+        RAISE EXCEPTION 'verify_db_separation: erp_owner lacks access to schema public';
+    END IF;
+    RAISE NOTICE 'verify_db_separation: schema public owner/grants ok';
+END
+$schema$;
 ROLLBACK;
