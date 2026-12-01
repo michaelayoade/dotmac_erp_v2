@@ -57,7 +57,7 @@ def engine(_bridge_engine):  # noqa: F811
     return _bridge_engine
 
 
-def world(engine, *, dual: bool = False) -> SimpleNamespace:
+def world(engine, *, dual: bool = False, dec_adjustment: bool = False) -> SimpleNamespace:
     """A tenant with FY2025 (Dec open), FY2026 (Jan open, Feb future) and the accounts the B-9 tools touch."""
     env = seed(engine)
     set_dual_control_engine(engine, env.tenant_id, dual)
@@ -104,7 +104,7 @@ def world(engine, *, dual: bool = False) -> SimpleNamespace:
             name="Dec 2025",
             start_date=date(2025, 12, 1),
             end_date=date(2025, 12, 31),
-            is_adjustment=False,
+            is_adjustment=dec_adjustment,
             status=PeriodStatus.FUTURE,
         )
         db.add(december)
@@ -396,11 +396,8 @@ def test_a_future_opening_period_is_refused_by_name(engine):
 
 
 def test_an_adjustment_opening_period_is_refused_by_name_and_left_alone(engine):
-    env = world(engine)
+    env = world(engine, dec_adjustment=True)
     soft_close_dec(engine, env)
-    with Session(engine) as db:
-        db.get(FiscalPeriod, env.periods["dec25"]).is_adjustment = True
-        db.commit()
     before = dec_state(engine, env)
     with Session(engine) as db, pytest.raises(LedgerRefused) as caught:
         opening.apply_opening(db, env.tenant_id, opening_inputs(), apply_inputs(env))
