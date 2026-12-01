@@ -5,7 +5,10 @@
     python -m erp_v2.holdings.cli plan        --spec S.json --receipt P.json --operator-ref <who>
     ERP_HOLDING_APPLY=1 python -m erp_v2.holdings.cli apply --spec S.json --plan-receipt P.json --plan-sha <sha> ...
     python -m erp_v2.holdings.cli verify      --spec S.json --receipt V.json
-    python -m erp_v2.holdings.cli release     --spec S.json --exception <key> --owner-command C.json ...   (post-flip)
+    python -m erp_v2.holdings.cli late-commands plan --spec S.json --extract-receipt R.json --organization-id O \
+        --out-dir D --receipt P.json --operator-ref <who>
+    python -m erp_v2.holdings.cli release     --spec S.json --exception <key> --owner-command C.json --seal-sha S ...
+        (post-flip; the command is a sealed file from late-commands plan)
     python -m erp_v2.holdings.cli writeoff plan|apply --spec S.json --exception <key> --offset-account <code> ...
 
 DSN: ``MIGRATION_DATABASE_URL`` only (popped); serving DSNs are refused. The write commands also need
@@ -229,12 +232,81 @@ def _command(args) -> dict[str, Any]:
 
 def _do_release(args) -> dict[str, Any]:
     _require_apply(args.apply)
+    # G1: an owner that takes only sealed commands (1400) refuses a command without the approved seal sha, in the
+    # release itself (``requires_seal``), so no caller can skip it. Other owners are unaffected.
+    if args.seal_sha is not None:
+        sha_text(args.seal_sha, "seal_sha_required")
     spec, _ = planning.parse_spec(args.spec.read_bytes())
     out = releasing.release(
         _engine(), spec.tenant_id, args.exception, _command(args), operator=_operator(args.operator_ref),
-        actor_party_id=args.actor_party_id,
+        actor_party_id=args.actor_party_id, seal_sha256=args.seal_sha,
     )  # fmt: skip
     return out
+
+
+def _seller():
+    """The seller the operator states, if any (the plan derives it from the opening; a stated one must equal it)."""
+    from dotmac_billing.contracts import PartyDocumentSnapshotV1, PostalAddressSnapshotV1
+
+    name, line = os.environ.get("ERP_SELLER_LEGAL_NAME", ""), os.environ.get("ERP_SELLER_ADDRESS_LINE", "")
+    if not name and not line:
+        return None
+    if not name or not line:
+        refuse("seller_identity_required", "state both the seller name and address line, or neither")
+    return PartyDocumentSnapshotV1(legal_name=name, address=PostalAddressSnapshotV1(line_one=line, country_code="NG"))
+
+
+def _treatment_map(path: Path | None, receipt: dict[str, Any]) -> dict[str, str]:
+    """The treatment map ``vat-extract`` used, bound to the extract receipt's sha (none used = none may be given)."""
+    want = receipt.get("treatment_map_sha256")
+    if path is None:
+        if want is not None:
+            refuse("treatment_map_required", "the extract used a treatment map")
+        return {}
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != want:
+        refuse("treatment_map_mismatch", "the map is not the one the extract used")
+    return {str(k): str(v) for k, v in strict_json(raw).items()}
+
+
+def _do_late_commands(args) -> dict[str, Any]:
+    """Read only: derive the sealed owner command of every releasable late item. Writes the 0600 files in --out-dir."""
+    import sqlalchemy as sa
+
+    from erp_v2.billing_gl import late_bases
+    from erp_v2.holdings import late_commands, late_legacy
+
+    _operator(args.operator_ref)
+    spec, _ = planning.parse_spec(args.spec.read_bytes())
+    binding, extract = late_commands.parse_extract_receipt(args.extract_receipt.read_bytes())
+    mapping = _treatment_map(args.treatment_map, extract)
+    seller = _seller()
+    engine, legacy_engine = _engine(), cli_common.legacy_engine()
+    with applying.read_only_session(engine) as db:
+        db.execute(sa.text("SELECT set_config('app.current_tenant', :t, true)"), {"t": str(spec.tenant_id)})
+        late_commands.check_snapshot(db, spec.tenant_id, extract["snapshot_sha256"])
+        wanted = {row.legacy_key for row in late_bases.effective_all(db, spec.tenant_id)}
+        with legacy_engine.connect() as conn:
+            conn.execute(sa.text("SET TRANSACTION READ ONLY"))
+            conn.execute(sa.text("SET LOCAL row_security = off"))
+            legacy = late_legacy.read(conn, args.organization_id, late_commands.cutoff_of(extract), mapping, wanted)
+            conn.rollback()
+        plan = late_commands.build_plan(db, spec.tenant_id, legacy=legacy, binding=binding, seller=seller)
+        db.rollback()
+    manifest = late_commands.write_outputs(plan, args.out_dir)
+    by_code: dict[str, int] = {}
+    for row in manifest["refused"]:
+        by_code[row["code"]] = by_code.get(row["code"], 0) + 1
+    return {
+        "ready": True,
+        "dry_run": True,
+        "manifest_sha256": manifest["manifest_sha256"],
+        "debits": sum(1 for e in manifest["entries"] if e["kind"] == "debit"),
+        "credits": sum(1 for e in manifest["entries"] if e["kind"] == "credit"),
+        "refused": len(manifest["refused"]),
+        "refused_by_code": dict(sorted(by_code.items())),
+        "not_releasable": len(manifest["not_releasable"]),
+    }
 
 
 def _do_writeoff(args) -> dict[str, Any]:
@@ -294,6 +366,16 @@ def parser() -> argparse.ArgumentParser:
     rel.add_argument("--owner-command", type=Path, required=True)
     # R8 F1: the actor is a tenant person party (audit text stays --operator-ref). Required, never defaulted.
     rel.add_argument("--actor-party-id", type=UUID, required=True)
+    # G1: the seal sha of the entry's sealed command file in the approved late-commands manifest (an owner that takes
+    # only sealed commands refuses a release without it).
+    rel.add_argument("--seal-sha")
+    lc = sub.add_parser("late-commands").add_subparsers(dest="mode", required=True)
+    plan_sp = lc.add_parser("plan")
+    common(plan_sp)
+    plan_sp.add_argument("--extract-receipt", type=Path, required=True)
+    plan_sp.add_argument("--organization-id", type=UUID, required=True)
+    plan_sp.add_argument("--out-dir", type=Path, required=True)
+    plan_sp.add_argument("--treatment-map", type=Path)
     wo = sub.add_parser("writeoff").add_subparsers(dest="mode", required=True)
     for mode in ("plan", "apply"):
         sp = wo.add_parser(mode)
@@ -320,6 +402,7 @@ _HANDLERS = {
     ("subkobo", "apply"): _do_units,
     ("subkobo", "verify"): _do_units,
     ("release", None): _do_release,
+    ("late-commands", "plan"): _do_late_commands,
     ("writeoff", "plan"): _do_writeoff,
     ("writeoff", "apply"): _do_writeoff,
 }
