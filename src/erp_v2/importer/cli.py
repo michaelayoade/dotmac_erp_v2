@@ -56,6 +56,14 @@ from erp_v2.importer.history_cutoff import (
     write_private_json,
 )
 from erp_v2.importer.history_cutoff import bind as history_cutoff_bind
+from erp_v2.importer.ledger_complete import (
+    allowlisted_journal_keys,
+    exceptions_sha256,
+    itemised_written,
+    ledger_checks,
+    ledger_complete,
+    ledger_transition_exceptions_remaining,
+)
 from erp_v2.importer.minting import MintContext, MintResult
 from erp_v2.importer.pipeline import order_specs, partition_parent_blocked, run_import
 from erp_v2.importer.snapshot import ManifestError, SnapshotManifest
@@ -779,6 +787,36 @@ HISTORY_CUTOFF_HINT = (
 )
 
 
+def _journals_without_legacy_posted_lines(engine: sa.Engine, schemas, specs, keys: set[str]) -> set[str] | None:
+    """The subset of legacy journal ``keys`` that have NO posted ledger line in the legacy snapshot (DR11 A allow-list
+    proof). ``None`` means the proof could not be taken (no ledger spec, or the query failed): nothing is allow-listed.
+    """
+
+    if not keys:
+        return set()
+    ledger = next((s for s in specs if s.destination_table == "mod_accounting.posted_ledger_lines"), None)
+    column = ledger.column_map.get("journal_id") if ledger is not None else None
+    if ledger is None or not column:
+        return None
+    ordered = sorted(keys)
+    having: set[str] = set()
+    try:
+        with engine.connect() as conn:
+            _set_search_path(conn, schemas)
+            for start in range(0, len(ordered), 10000):
+                rows = conn.execute(
+                    sa.text(
+                        f"SELECT DISTINCT CAST({column} AS TEXT) AS jid FROM {ledger.source_table} "  # noqa: S608
+                        f"WHERE CAST({column} AS TEXT) IN :ids"
+                    ).bindparams(sa.bindparam("ids", expanding=True)),
+                    {"ids": ordered[start : start + 10000]},
+                )
+                having.update(str(r.jid) for r in rows)
+    except sa.exc.SQLAlchemyError:
+        return None
+    return keys - having
+
+
 def _history_cutoff(args: argparse.Namespace, executable, source_engine: sa.Engine, schemas):
     """Resolve and verify the B-13 cutoff BEFORE any write.
 
@@ -1083,6 +1121,34 @@ def cmd_execute(args: argparse.Namespace) -> int:
         and not resolution.get("refusal_sources_incomplete")
         and not destination_guard.not_empty
     )
+    # DR11 option A: ledger-scoped completeness, next to (never instead of) ``complete``.
+    proven_no_posted_lines = _journals_without_legacy_posted_lines(
+        source_engine, source_schemas, specs, allowlisted_journal_keys(transitions)
+    )
+    checks = ledger_checks(
+        dry_run=not args.apply,
+        history_cutoff=history_cutoff,
+        reports=result.reports,
+        non_executable=non_executable,
+        unsupplied=unsupplied,
+        parent_blocked=[s.destination_table for s in parent_blocked],
+        transition_outcomes=transitions,
+        proven_no_posted_lines=proven_no_posted_lines,
+        cutoff_side_error=cutoff_side_error,
+        cutoff_sections=cutoff_section,
+        cutoff_side_sha=cutoff_side_sha,
+        itemised_file_written=itemised_written(transforms_section),
+        refusal_sources_incomplete=bool(resolution.get("refusal_sources_incomplete")),
+        destination_not_empty=bool(destination_guard.not_empty),
+    )
+    ledger_ok: bool = ledger_complete(checks)
+    _refusing, allowlisted = ledger_transition_exceptions_remaining(transitions, proven_no_posted_lines)
+    exceptions_sha = exceptions_sha256(
+        (*result.exceptions, *transition_exceptions),
+        non_executable=non_executable,
+        unsupplied=unsupplied,
+        parent_blocked=[s.destination_table for s in parent_blocked],
+    )
     payload: dict[str, object] = {
         "kind": "execute",
         "manifest": manifest.as_dict(),
@@ -1091,6 +1157,10 @@ def cmd_execute(args: argparse.Namespace) -> int:
         "read": result.read,
         "written": result.written,
         "complete": complete,
+        "ledger_complete": ledger_ok,
+        "ledger_checks": checks,
+        "ledger_allowlisted_transition_exceptions": allowlisted,
+        "exceptions_sha256": exceptions_sha,
         "exceptions": [
             {
                 "source_table": e.source_table,

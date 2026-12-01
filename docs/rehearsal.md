@@ -25,6 +25,11 @@ All commands from the repo root. Receipts are private evidence:
 write them outside Git (`.cutover-private/` or the ops evidence
 store). Exit codes: 0 ok, 2 refusal (named), 3 incomplete receipt.
 
+The importer execute receipt is incomplete by design under the as-is ruling (`complete` false, exit 3). What the
+opening, the GL attribution and the holdings units accept is an **applied, ledger-complete** receipt: `ledger_complete`
+true and an `exceptions_sha256` (DR11 option A; `docs/migration-ledger.md`, "Ledger-complete receipt"). Anything else,
+including an old receipt without those fields, is a stop. `complete` stays an F8 gate input.
+
 1. **Dump + restore** (ops): read-only `pg_dump` of production;
    restore into the isolated test-server database; disable
    outbound SMTP/PSP/integration writers there. Record

@@ -42,3 +42,23 @@ def bind_rounding(items: list[dict], snapshot_sha: str, *, extra_lines=()):
         out.append(item)
     itemised = {"binding": {"snapshot_sha256": snapshot_sha}, "bridge_lines": [*lines, *extra_lines], "queue": []}
     return out, itemised, canonical_sha(itemised)
+
+
+def ledger_receipt_fields(exceptions=(), **blocked) -> dict:
+    """The DR11 A fields of a ledger-complete importer execute receipt, internally consistent: every check true, the
+    exception list and blocked-spec lists, and the exceptions_sha256 computed from them (``complete`` stays the
+    caller's: an incomplete-by-design import has it false)."""
+    from erp_v2.importer import ledger_complete as lc
+
+    lists = {k: list(blocked.get(k, ())) for k in lc.RECEIPT_BLOCKED_KEYS}
+    rows = [dict(e) for e in exceptions]
+    sha = lc.exceptions_sha256_from_receipt(
+        {"exceptions": rows, **{key: lists[kind] for kind, key in lc.RECEIPT_BLOCKED_KEYS.items()}}
+    )
+    return {
+        "ledger_complete": True,
+        "ledger_checks": dict.fromkeys(lc.CHECK_KEYS, True),
+        "exceptions": rows,
+        "exceptions_sha256": sha,
+        **{key: lists[kind] for kind, key in lc.RECEIPT_BLOCKED_KEYS.items()},
+    }

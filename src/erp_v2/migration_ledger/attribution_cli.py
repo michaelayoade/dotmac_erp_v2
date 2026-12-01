@@ -378,7 +378,7 @@ def produce(
     if positions.v2_posted_sha(db, tenant) != v2_sha:
         refuse("moved_during_attribution")  # a tripwire, see the note above
     manifest_sources = {
-        **{k: shas.get(k) for k in ("legacy_snapshot", "cutoff_receipt", "p_attr_receipt")},
+        **{k: shas.get(k) for k in ("legacy_snapshot", "cutoff_receipt", "p_attr_receipt", "import_exceptions_sha256")},
         **{
             name: sources.sha(name)
             for name in ("import_itemised", "unpaid_plan", "settled_plan", "s8_receipt", "s8_fragment")
@@ -462,7 +462,8 @@ def run(args: argparse.Namespace) -> dict[str, str]:
     cutoff_raw = _bound(args.cutoff_receipt, args.cutoff_receipt_sha256, "cutoff_receipt")
     p_attr_raw = _bound(args.p_attr_receipt, args.p_attr_receipt_sha256, "p_attr_receipt")
     cutoff_body = strict_json(cutoff_raw or b"", "invalid_import_receipt")
-    cutoff = opening.parse_import_receipt(cutoff_body)
+    import_facts = opening.parse_import_receipt(cutoff_body)
+    cutoff = import_facts.cutoff
     carried = cutoff_body.get("snapshot_sha256") or (cutoff_body.get("bindings") or {}).get("snapshot_sha256")
     if carried is not None and carried != manifest.snapshot_sha256:  # the receipt names a snapshot: it must be ours
         refuse("cutoff_receipt_snapshot_mismatch")
@@ -482,6 +483,7 @@ def run(args: argparse.Namespace) -> dict[str, str]:
         "legacy_snapshot": manifest.snapshot_sha256,
         "cutoff_receipt": sha256_bytes(cutoff_raw or b""),
         "p_attr_receipt": sha256_bytes(p_attr_raw or b""),
+        "import_exceptions_sha256": import_facts.exceptions_sha256,
     }
     destination = cli.engine()  # MIGRATION_DATABASE_URL, popped; serving DSNs refused
     legacy_engine = cli.legacy_engine()  # LEGACY_DATABASE_URL, popped

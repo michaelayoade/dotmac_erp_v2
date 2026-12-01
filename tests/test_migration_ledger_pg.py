@@ -36,7 +36,7 @@ from dotmac_accounting.models import (
 from dotmac_kernel.audit import AuditEvent
 from dotmac_kernel.cache import TenantScope
 from dual_control_support import set_dual_control_engine
-from migration_ledger_support import bind_rounding
+from migration_ledger_support import bind_rounding, ledger_receipt_fields
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 from test_journals_pg import NOW, _registries, seed  # noqa: F401  (hosted-Postgres fixtures)
@@ -137,7 +137,7 @@ def opening_inputs(*, two_thousand_sub="-399.00", ias8=True):
     as_of, parsed = opening.parse_tb(tb, SHA)
     sub = {"2000": Decimal(two_thousand_sub), "2040": Decimal("-100"), "1410": Decimal("50"), "1400": Decimal("300")}
     items = (opening.Ias8Item("IAS8-001", "2000", Decimal("1.00"), SHA, "AP overstated at 2025 close"),) if ias8 else ()
-    return opening.OpeningInputs(as_of, parsed, "c" * 64, sub, "d" * 64, items, "e" * 64, "a" * 64, "b" * 64)
+    return opening.OpeningInputs(as_of, parsed, "c" * 64, sub, "d" * 64, items, "e" * 64, "a" * 64, "b" * 64, "f" * 64)
 
 
 def apply_inputs(env, *, dual=False):
@@ -235,6 +235,7 @@ def test_the_opening_refuses_unproven_inputs_before_any_write(engine):
         "e" * 64,
         "a" * 64,
         "b" * 64,
+        "f" * 64,
     )
     with Session(engine) as db:
         with pytest.raises(LedgerRefused) as caught:
@@ -256,6 +257,7 @@ def test_a_second_trial_balance_is_refused_once_an_opening_exists(engine):
         other.ias8_sha256,
         other.recomputed_tb_sha256,
         other.import_receipt_sha256,
+        other.import_exceptions_sha256,
     )
     with Session(engine) as db:
         with pytest.raises(LedgerRefused) as caught:
@@ -1806,7 +1808,13 @@ def seed_cli_legacy(engine, env):
 def import_receipt_file(tmp_path, cutoff="2025-12-31", **over):
     """A FIXTURE importer execute receipt in the shape #74 (B-13, history cutoff) emits: ``history_cutoff`` section
     with the ISO date. Replace by a real receipt once #74 lands."""
-    body = {"kind": "execute", "dry_run": False, "complete": True, "history_cutoff": {"history_cutoff": cutoff}}
+    body = {
+        "kind": "execute",
+        "dry_run": False,
+        "complete": False,  # DR11 A: incomplete by design; the opening needs ledger_complete only
+        **ledger_receipt_fields(),
+        "history_cutoff": {"history_cutoff": cutoff},
+    }
     body.update(over)
     path = tmp_path / "import-receipt.json"
     write(path, body)
@@ -1960,7 +1968,11 @@ def test_opening_requires_the_import_receipt_and_its_cutoff_equal_to_the_opening
     for name, over, refusal in (
         ("dry", {"dry_run": True}, "invalid_import_receipt"),
         ("kind", {"kind": "plan"}, "invalid_import_receipt"),
-        ("incomplete", {"complete": False}, "import_receipt_incomplete"),
+        ("ledger_incomplete", {"ledger_complete": False}, "import_receipt_ledger_incomplete"),
+        ("old_receipt", {"ledger_complete": None, "exceptions_sha256": None}, "import_receipt_ledger_incomplete"),
+        ("no_sha", {"exceptions_sha256": None}, "import_receipt_exceptions_sha_missing"),
+        ("edited_checks", {"ledger_checks": None}, "import_receipt_ledger_checks_inconsistent"),
+        ("edited_sha", {"exceptions_sha256": "0" * 64}, "import_receipt_exceptions_sha_inconsistent"),
         ("nocutoff", {"history_cutoff": None}, "import_receipt_history_cutoff_missing"),
     ):
         code, out = plan(tmp_path / name, receipt_over=over)
@@ -1975,6 +1987,139 @@ def test_opening_requires_the_import_receipt_and_its_cutoff_equal_to_the_opening
                          "--import-receipt", str(import_receipt_file(tmp_path)), "--operator-ref", "o"])  # fmt: skip
     assert code == 2 and json.loads(out.read_text())["refusal"] == "invalid_as_of"
     assert count_journals(engine, env) == 0
+
+
+def dr11a_receipt(directory, *, ledger_exception=False, non_ledger_exception=True, cutoff="2025-12-31"):
+    """An importer EXECUTE receipt built from the importer's own DR11 A functions: incomplete by design
+    (`complete` false), ledger-complete unless a LEDGER-family row exception is seeded."""
+    from dataclasses import dataclass, field
+
+    from erp_v2.importer import ledger_complete as lc
+    from erp_v2.importer.executor import RowException
+
+    @dataclass
+    class Rep:
+        destination_table: str
+        read: int = 10
+        history_cutoff: str | None = None
+        history_cutoff_source: int | None = None
+        history_cutoff_excluded: int = 10
+        history_cutoff_undated: int = 0
+        history_cutoff_unit_refused: int = 0
+        history_cutoff_straddle_excluded: int = 0
+        exceptions: list = field(default_factory=list)
+
+        @property
+        def complete(self) -> bool:
+            return not self.exceptions
+
+    reports = []
+    for table in sorted(lc.LEDGER_FAMILY):
+        rep = Rep(table)
+        if table in lc.CUTOFF_TABLES:
+            rep.history_cutoff, rep.history_cutoff_source = cutoff, 20
+        reports.append(rep)
+    exceptions = []
+    if ledger_exception:
+        row = RowException("gl.journal_entry_line", "L1", "account_id", "no account id-map entry for source value")
+        reports[-1].exceptions.append(row)
+        exceptions.append(row)
+    non_executable = []
+    if non_ledger_exception:
+        exceptions.append(RowException("ap.supplier_invoice_line", "A1", "total", "total_mismatch_after_transform"))
+        non_executable = ["mod_tax.tax_returns"]  # a blocked non-ledger spec
+    checks = lc.ledger_checks(
+        dry_run=False, history_cutoff=cutoff, reports=reports, non_executable=non_executable, unsupplied=[],
+        parent_blocked=[], transition_outcomes=(), proven_no_posted_lines=set(), cutoff_side_error=None,
+        cutoff_sections={"straddlers": {"side_file": "r.straddlers.json"}, "subkobo": {"side_file": "r.subkobo.json"}},
+        cutoff_side_sha=SHA, itemised_file_written=True, refusal_sources_incomplete=False, destination_not_empty=False,
+    )  # fmt: skip
+    body = {
+        "kind": "execute", "dry_run": False, "complete": False, "ledger_complete": lc.ledger_complete(checks),
+        "ledger_checks": checks, "history_cutoff": cutoff,
+        "exceptions": [
+            {"source_table": e.source_table, "source_key": e.source_key, "column": e.column, "reason": e.reason}
+            for e in exceptions
+        ],
+        "specs_skipped_non_executable": non_executable, "specs_skipped_unsupplied_run_constants": [],
+        "specs_skipped_parent_not_imported": [],
+        "exceptions_sha256": lc.exceptions_sha256(
+            exceptions, non_executable=non_executable, unsupplied=[], parent_blocked=[]
+        ),
+    }  # fmt: skip
+    path = directory / "dr11a-import-receipt.json"  # not the name cli_files() writes its default fixture to
+    write(path, body)
+    return path, body
+
+
+def test_dr11a_a_non_ledger_exception_still_posts_the_opening_and_a_ledger_exception_refuses_before_any_write(
+    engine, monkeypatch, tmp_path, legacy_schema
+):
+    env = world(engine)
+    seed_cli_legacy(engine, env)
+    url = engine.url.render_as_string(hide_password=False)
+
+    def dsn():
+        monkeypatch.setenv("MIGRATION_DATABASE_URL", url)
+        monkeypatch.setenv("LEGACY_DATABASE_URL", url)
+        monkeypatch.delenv("DATABASE_URL", raising=False)
+
+    # a ledger row exception: ledger_complete is false, so gen-tb and plan refuse BEFORE any database access or write
+    refused = tmp_path / "refused"
+    refused.mkdir()
+    bad_path, bad = dr11a_receipt(refused, ledger_exception=True)
+    assert bad["ledger_complete"] is False and bad["ledger_checks"]["ledger_reports_complete"] is False
+    monkeypatch.delenv("MIGRATION_DATABASE_URL", raising=False)
+    monkeypatch.delenv("LEGACY_DATABASE_URL", raising=False)
+    out = refused / "tb.json"
+    assert opening_main(["gen-tb", "--tenant-id", str(env.tenant_id), "--as-of", "2025-12-31", "--receipt", str(out),
+                         "--import-receipt", str(bad_path), "--operator-ref", "operator-a"]) == 2  # fmt: skip
+    assert json.loads(out.read_text())["refusal"] == "import_receipt_ledger_incomplete"
+    assert count_journals(engine, env) == 0
+
+    # a non-ledger exception and a blocked non-ledger spec: `complete` is false, ledger_complete true, the opening posts
+    good_dir = tmp_path / "good"
+    good_dir.mkdir()
+    good_path, good = dr11a_receipt(good_dir)
+    assert good["complete"] is False and good["ledger_complete"] is True
+    assert all(v is True for v in good["ledger_checks"].values())
+    base = [*cli_files(good_dir, env, [])[:-2], "--import-receipt", str(good_path)]
+    dsn()
+    plan_receipt = good_dir / "plan.json"
+    assert opening_main(["plan", *base, "--receipt", str(plan_receipt), "--operator-ref", "operator-a"]) == 0
+    plan = json.loads(plan_receipt.read_text())
+    assert plan["import_exceptions_sha256"] == good["exceptions_sha256"]  # shown in the plan receipt
+    assert count_journals(engine, env) == 0
+
+    # the plan sha binds the exceptions sha: the same receipt facts with another exceptions sha plan differently
+    other_dir = tmp_path / "other"
+    other_dir.mkdir()
+    other_path, other = dr11a_receipt(other_dir, non_ledger_exception=False)
+    assert other["ledger_complete"] is True and other["exceptions_sha256"] != good["exceptions_sha256"]
+    other_base = [*cli_files(other_dir, env, [])[:-2], "--import-receipt", str(other_path)]
+    dsn()
+    other_plan = other_dir / "plan.json"
+    assert opening_main(["plan", *other_base, "--receipt", str(other_plan), "--operator-ref", "operator-a"]) == 0
+    assert json.loads(other_plan.read_text())["plan_sha256"] != plan["plan_sha256"]
+
+    # apply refuses a plan that was made against another exceptions sha, and writes nothing
+    monkeypatch.setenv("ERP_MIGRATION_LEDGER_APPLY", "1")
+    dsn()
+    mismatch = ["apply", *other_base, "--plan-receipt", str(plan_receipt), "--approved-plan-sha256", plan["plan_sha256"],
+                "--operator-ref", "operator-b", "--apply", "--receipt", str(tmp_path / "mismatch.json")]  # fmt: skip
+    assert opening_main(mismatch) == 2
+    assert json.loads((tmp_path / "mismatch.json").read_text())["refusal"] == "import_exceptions_sha256_mismatch"
+    assert count_journals(engine, env) == 0
+
+    # the matching apply posts the opening
+    dsn()
+    receipt = tmp_path / "applied.json"
+    apply_args = ["apply", *base, "--plan-receipt", str(plan_receipt), "--approved-plan-sha256", plan["plan_sha256"],
+                  "--operator-ref", "operator-b", "--apply", "--receipt", str(receipt)]  # fmt: skip
+    assert opening_main(apply_args) == 0, receipt.read_text()
+    applied = json.loads(receipt.read_text())
+    assert applied["applied"]["opening"] == 1 and applied["import_exceptions_sha256"] == good["exceptions_sha256"]
+    assert count_journals(engine, env) == 1
 
 
 def test_opening_cli_refuses_an_untied_tb_before_touching_the_database(engine, monkeypatch, tmp_path):

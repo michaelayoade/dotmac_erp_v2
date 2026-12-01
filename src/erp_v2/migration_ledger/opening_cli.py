@@ -128,7 +128,7 @@ def _gen_tb(args) -> dict[str, Any]:
     as_of = day(args.as_of, "invalid_as_of")
     receipt_data, _sha = cli.read_bound(args.import_receipt)
     opening.require_as_of_matches_cutoff(
-        as_of, opening.parse_import_receipt(strict_json(receipt_data, "invalid_import_receipt"))
+        as_of, opening.parse_import_receipt(strict_json(receipt_data, "invalid_import_receipt")).cutoff
     )
     eng = cli.engine()
     legacy_eng = cli.legacy_engine()
@@ -198,9 +198,11 @@ def _run(args) -> dict[str, Any]:
         out["refusal"] = "opening_tb_not_zero_sum"  # refused before any database access
         return out
     receipt_data, import_sha = cli.read_bound(args.import_receipt)
+    import_facts = opening.parse_import_receipt(strict_json(receipt_data, "invalid_import_receipt"))
     opening.require_as_of_matches_cutoff(
-        given["as_of"], opening.parse_import_receipt(strict_json(receipt_data, "invalid_import_receipt"))
+        given["as_of"], import_facts.cutoff
     )  # refused before any database access, i.e. before the irreversible opening post
+    out["import_exceptions_sha256"] = import_facts.exceptions_sha256
     eng = cli.engine()  # the DSNs leave the environment BEFORE the assembly is imported
     legacy_eng = cli.legacy_engine()
     cli.install_registries()
@@ -213,7 +215,7 @@ def _run(args) -> dict[str, Any]:
         inputs = opening.OpeningInputs(
             given["as_of"], given["tb"], given["tb_sha"], sub,
             canonical_sha({k: fmt(v) for k, v in sorted(sub.items())}), given["ias8"], given["ias8_sha"],
-            opening.tb_canonical_sha(generated), import_sha,
+            opening.tb_canonical_sha(generated), import_sha, import_facts.exceptions_sha256,
         )  # fmt: skip
         opening.require_no_ias8_before_flip(inputs)
         proof = opening.opening_proof(inputs)
@@ -234,6 +236,8 @@ def _run(args) -> dict[str, Any]:
                 or not prior.get("ready")
             ):
                 refuse("plan_binding_mismatch")
+            if prior.get("import_exceptions_sha256") != import_facts.exceptions_sha256:
+                refuse("import_exceptions_sha256_mismatch")  # the plan was made against another itemised outcome
             if plan != args.approved_plan_sha256:
                 refuse("plan_drift")
             planned_by = cli.operator(prior.get("prepared_by"))

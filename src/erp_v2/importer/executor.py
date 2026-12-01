@@ -544,11 +544,14 @@ def execute_transform(
 
         report.history_cutoff_excluded_sha256 = keys_sha256(_counted_keys())
         report.history_cutoff_excluded = count
+        # An undated row is a named refusal of its own (counted once, below), so it is never also counted as a
+        # straddler or an unbalanced unit: the census source = excluded + straddle + unit + undated + read balances.
+        not_undated = f" AND NOT ({refused_undated})" if refused_undated is not None else ""
         report.history_cutoff_unit_refused = (
             source_connection.execute(
                 bind(
                     f"SELECT count(*) FROM {spec.source_table} "  # noqa: S608
-                    f"WHERE NOT ({cutoff_exclusion}) AND NOT ({straddle}) AND {unit_refusal}",
+                    f"WHERE NOT ({cutoff_exclusion}) AND NOT ({straddle}) AND {unit_refusal}{not_undated}",
                     history_cutoff,
                 )
             ).scalar()
@@ -556,7 +559,10 @@ def execute_transform(
         )
         report.history_cutoff_straddle_excluded = (
             source_connection.execute(
-                bind(f"SELECT count(*) FROM {spec.source_table} WHERE {straddle}", history_cutoff)  # noqa: S608
+                bind(
+                    f"SELECT count(*) FROM {spec.source_table} WHERE {straddle}{not_undated}",  # noqa: S608
+                    history_cutoff,
+                )
             ).scalar()
             or 0
         )

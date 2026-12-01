@@ -387,7 +387,8 @@ def build_manifest(
     extra: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """``sources`` carries legacy_snapshot / cutoff_receipt / p_attr_receipt / import_itemised / unpaid_plan /
-    settled_plan / s8_receipt / s8_fragment shas (None when the source was not supplied)."""
+    settled_plan / s8_receipt / s8_fragment shas (None when the source was not supplied), plus the
+    import_exceptions_sha256 of the cutoff receipt (DR11 A), recorded at the manifest top level."""
     body: dict[str, Any] = {
         "kind": MANIFEST_KIND,
         "version": 1,
@@ -396,9 +397,12 @@ def build_manifest(
         "legacy_snapshot_sha256": sources["legacy_snapshot"],
         "cutoff_receipt_sha256": sources["cutoff_receipt"],
         "p_attr_receipt_sha256": sources["p_attr_receipt"],
+        "import_exceptions_sha256": sources.get("import_exceptions_sha256"),
         "v2_posted_sha256": v2_posted_sha256,
         "sources": {
-            k: v for k, v in sorted(sources.items()) if k not in ("legacy_snapshot", "cutoff_receipt", "p_attr_receipt")
+            k: v
+            for k, v in sorted(sources.items())
+            if k not in ("legacy_snapshot", "cutoff_receipt", "p_attr_receipt", "import_exceptions_sha256")
         },
         "codes": {
             code: {"receipt_sha256": r.sha256, **r.summary, "flags": r.flags} for code, r in sorted(receipts.items())

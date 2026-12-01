@@ -10,17 +10,20 @@ Hosted CI only (ERP_TEST_POSTGRES_URL), like test_migration_ledger_pg.
 import dataclasses
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 import sqlalchemy as sa
 from dotmac_accounting.models import Account, JournalEntry, PostedLedgerLine
+from migration_ledger_support import ledger_receipt_fields
 from sqlalchemy.orm import Session
 from test_journals_pg import _registries  # noqa: F401  (hosted-Postgres fixture)
 from test_migration_ledger_pg import SHA, apply_inputs, world
 from test_posting_bridge_pg import engine as _bridge_engine  # noqa: F401  (hosted-Postgres fixture)
 
 from erp_v2.importer import cli, history_cutoff
+from erp_v2.importer import ledger_complete as lc
 from erp_v2.importer.enrolment import EnrolmentMaps
 from erp_v2.importer.pipeline import order_specs, run_import
 from erp_v2.importer.transitions import run_transitions
@@ -192,6 +195,47 @@ def run_importer(engine, env, specs, cutoff):
     return receipt, transitions
 
 
+def real_ledger_checks(engine, receipt, transitions, specs):
+    """``ledger_checks`` built from the REAL executor reports and transitions of a run. The four family tables this
+    journal-only run does not import are padded with complete reports; the allow-list proof reads the legacy snapshot
+    exactly as the CLI does."""
+    proven = cli._journals_without_legacy_posted_lines(engine, ["gl"], specs, lc.allowlisted_journal_keys(transitions))
+    have = {r.destination_table for r in receipt.reports}
+    pad = [SimpleNamespace(destination_table=t, complete=True) for t in sorted(lc.LEDGER_FAMILY - have)]
+    return lc.ledger_checks(
+        dry_run=False,
+        history_cutoff=CUTOFF,
+        reports=[*receipt.reports, *pad],
+        non_executable=[],
+        unsupplied=[],
+        parent_blocked=[],
+        transition_outcomes=transitions,
+        proven_no_posted_lines=proven,
+        cutoff_side_error=None,
+        cutoff_sections={"straddlers": {"side_file": "s"}, "subkobo": {"side_file": "k"}},
+        cutoff_side_sha="a" * 64,
+        itemised_file_written=True,
+        refusal_sources_incomplete=False,
+        destination_not_empty=False,
+    )
+
+
+def assert_census_balanced(receipt):
+    """DR11 A: the cutoff census equation holds on the real executor's counters for the three ledger pairings."""
+    by_table = {r.destination_table: r for r in receipt.reports}
+    for table in lc.CUTOFF_TABLES:
+        r = by_table[table]
+        assert lc.census_balanced(r), (
+            table,
+            r.history_cutoff_source,
+            r.history_cutoff_excluded,
+            r.history_cutoff_straddle_excluded,
+            r.history_cutoff_unit_refused,
+            r.history_cutoff_undated,
+            r.read,
+        )
+
+
 def v2_net_by_code(engine, env, *, through: date, owner: str | None = None, after: date | None = None):
     with Session(engine) as db:
         query = (
@@ -226,7 +270,7 @@ def post_opening_from_legacy(engine, env):
     ]
     as_of, parsed = opening.parse_tb({"version": 1, "as_of": CUTOFF.isoformat(), "rows": rows}, SHA)
     sub = {code: tb_net.get(code, Decimal(0)) for code in ("2000", "2040", "1410", "1400")}
-    inputs = opening.OpeningInputs(as_of, parsed, "c" * 64, sub, "d" * 64, (), "e" * 64, "a" * 64, "b" * 64)
+    inputs = opening.OpeningInputs(as_of, parsed, "c" * 64, sub, "d" * 64, (), "e" * 64, "a" * 64, "b" * 64, "f" * 64)
     with Session(engine) as db:
         out = opening.apply_opening(db, env.tenant_id, inputs, apply_inputs(env))
         db.commit()
@@ -263,6 +307,9 @@ def test_v2_has_no_legacy_owner_lines_on_or_before_the_cutoff_and_the_opening_pl
     receipt, transitions = run_importer(engine, env, specs, CUTOFF)
     assert receipt.complete, [e for e in receipt.exceptions][:5]
     assert all(not outcome.exceptions for outcome in transitions)
+    assert_census_balanced(receipt)  # DR11 A on the real executor run
+    checks = real_ledger_checks(engine, receipt, transitions, specs)
+    assert lc.ledger_complete(checks), checks
 
     # 1. no legacy-owner journal or ledger line dated on or before the cutoff reached v2
     assert v2_net_by_code(engine, env, through=CUTOFF, owner=OWNER) == {}
@@ -389,6 +436,8 @@ def test_straddling_journals_are_classified_and_excluded_as_units_with_a_private
     # the run completes: neither straddler lands (journal, lines, ledger lines), and nothing is an exception
     receipt, transitions = run_importer(engine, env, specs, cutoff)
     assert receipt.complete and all(not t.exceptions for t in transitions)
+    assert_census_balanced(receipt)  # straddlers are unit exclusions, not exceptions: still ledger-complete
+    assert lc.ledger_complete(real_ledger_checks(engine, receipt, transitions, specs))
     with Session(engine) as db:
         landed = {str(j) for j in db.scalars(sa.select(JournalEntry.id).where(JournalEntry.tenant_id == env.tenant_id))}
     assert str(s1) not in landed and str(s2) not in landed and str(ids["j5"]) in landed
@@ -431,6 +480,8 @@ def test_p5_a_sub_kobo_unbalanced_journal_is_refused_as_a_unit_e15_and_the_run_s
     receipt, transitions = run_importer(engine, env, specs, CUTOFF)
     census = {r.destination_table: r for r in receipt.reports}
     assert receipt.complete and all(not t.exceptions for t in transitions)
+    assert_census_balanced(receipt)  # a sub-kobo unit is a unit exclusion, not an exception: ledger-complete
+    assert lc.ledger_complete(real_ledger_checks(engine, receipt, transitions, specs))
     assert all(r.written == 0 for r in receipt.reports)
     assert v2_net_by_code(engine, env, through=NEXT_DAY, owner=OWNER) == {}
     journals = census["mod_accounting.journal_entries"]
@@ -442,6 +493,82 @@ def test_p5_a_sub_kobo_unbalanced_journal_is_refused_as_a_unit_e15_and_the_run_s
     side_path = tmp_path / "receipt.json.history_cutoff.json"
     assert str(jid) in side_path.read_text() and "E15_unbalanced_journal_unit" in side_path.read_text()
     assert len(side) == 64 and (side_path.stat().st_mode & 0o777) == 0o600
+
+
+@pytest.mark.parametrize("overlap", ["unit", "straddle"])
+def test_dr11a_an_undated_journal_that_is_also_a_unit_is_counted_once_and_the_census_balances(engine, legacy, overlap):
+    """F4: an undated row is a named refusal of its own; it is not ALSO counted as a straddler or an unbalanced unit,
+    or the census would read unbalanced. The run is not ledger-complete (the undated refusal is a row exception)."""
+    env = world(engine)
+    jid = uuid4()
+    if overlap == "unit":  # unbalanced ledger lines (sub-kobo), dated after the cutoff
+        post_legacy(engine, env, jid, NEXT_DAY, [("1000", "10.000001", "0"), ("2000", "0", "10")], number="JE-undated")
+    else:  # all ledger lines on or before the cutoff, journal dates NULL: a straddler (S2) with no journal date
+        post_legacy(
+            engine, env, jid, date(2025, 12, 20), [("1000", "10", "0"), ("2000", "0", "10")], number="JE-undated"
+        )
+    with engine.begin() as c:
+        c.execute(
+            sa.text("UPDATE gl.journal_entry SET posting_date = NULL, entry_date = NULL WHERE journal_entry_id = :j"),
+            {"j": jid},
+        )
+    specs = journal_specs(engine)
+    receipt, transitions = run_importer(engine, env, specs, CUTOFF)
+    by_table = {r.destination_table: r for r in receipt.reports}
+    journals = by_table["mod_accounting.journal_entries"]
+    assert journals.history_cutoff_undated == 1 and journals.read == 0
+    assert journals.history_cutoff_unit_refused == 0 and journals.history_cutoff_straddle_excluded == 0
+    assert_census_balanced(receipt)
+    assert not receipt.complete  # the undated refusal is a named row exception
+    checks = real_ledger_checks(engine, receipt, transitions, specs)
+    assert checks["cutoff_census_balanced"] is True and checks["ledger_reports_complete"] is False
+    assert lc.ledger_complete(checks) is False
+
+
+@pytest.mark.parametrize("status", ["APPROVED", "SUBMITTED"])
+def test_dr11a_a_legacy_approved_journal_with_no_posted_lines_is_allow_listed_but_one_with_lines_refuses(
+    engine, legacy, status
+):
+    """F1: the transition allow-list on a real run. APPROVED/SUBMITTED has no module status, so the journal stays
+    DRAFT as a transition exception; it is tolerated only when the legacy snapshot shows no posted ledger line."""
+    env = world(engine)
+    seed_legacy(engine, env)
+    jid = uuid4()
+    post_legacy(
+        engine, env, jid, date(2026, 2, 2), [("1000", "4", "0"), ("2000", "0", "4")],
+        number="JE-approved", status=status, ledger=False,
+    )  # fmt: skip
+    specs = journal_specs(engine)
+    receipt, transitions = run_importer(engine, env, specs, CUTOFF)
+    assert_census_balanced(receipt)
+    exceptions = [e for t in transitions for e in t.exceptions]
+    assert [(e.source_key, e.column, e.reason) for e in exceptions] == [
+        (str(jid), "status", lc.NO_MODULE_STATUS_REASON.format(status=status))
+    ]
+    assert lc.allowlisted_journal_keys(transitions) == {str(jid)}
+    checks = real_ledger_checks(engine, receipt, transitions, specs)
+    assert checks["ledger_transition_exceptions_zero"] is True and lc.ledger_complete(checks), checks
+    # the same journal WITH a posted legacy ledger line: not allowed (a data fault with no remedy path in code)
+    with engine.begin() as c:
+        line = c.execute(
+            sa.text(
+                "SELECT journal_line_id FROM (SELECT line_id AS journal_line_id FROM gl.journal_entry_line WHERE journal_entry_id = :j LIMIT 1) s"
+            ),
+            {"j": jid},
+        ).scalar_one()
+        c.execute(
+            sa.text(
+                "INSERT INTO gl.posted_ledger_line VALUES (:id, :o, :j, :l, :p, :a, '1000', :d, :d, 'x', 'NGN', 4, 0, 4, 0, 1, "
+                "'JOURNAL', :j, 'legacy-user', :at)"
+            ),
+            {"id": uuid4(), "o": env.tenant_id, "j": jid, "l": line, "p": env.periods[1], "a": env.accounts["1000"],
+             "d": date(2026, 2, 2), "at": NOW},
+        )  # fmt: skip
+    proven = cli._journals_without_legacy_posted_lines(engine, ["gl"], specs, {str(jid)})
+    assert proven == set()  # the proof sees the line
+    refusing, allowed = lc.ledger_transition_exceptions_remaining(transitions, proven)
+    assert (refusing, allowed) == (1, 0)
+    assert real_ledger_checks(engine, receipt, transitions, specs)["ledger_transition_exceptions_zero"] is False
 
 
 def test_recompute_refuses_a_null_dated_legacy_ledger_line_instead_of_omitting_it(engine, legacy):
@@ -475,8 +602,11 @@ def test_a_reversal_of_an_e15_or_e39_journal_lands_with_the_link_empty_and_is_no
             number=f"JE-{name}",
             reverses=target,
         )
-    receipt, transitions = run_importer(engine, env, journal_specs(engine), CUTOFF)
+    specs = journal_specs(engine)
+    receipt, transitions = run_importer(engine, env, specs, CUTOFF)
     assert receipt.complete and all(not t.exceptions for t in transitions)
+    assert_census_balanced(receipt)
+    assert lc.ledger_complete(real_ledger_checks(engine, receipt, transitions, specs))
     journals = {r.destination_table: r for r in receipt.reports}["mod_accounting.journal_entries"]
     assert sorted(journals.history_cutoff_reversal_targets) == sorted(
         [(str(reversals["r_e39"]), str(s1)), (str(reversals["r_e15"]), str(unbalanced))]
@@ -539,7 +669,8 @@ def _real_receipt_and_side_files(engine, env, tmp_path):
     receipt = {
         "kind": "execute",
         "dry_run": False,
-        "complete": True,
+        "complete": False,
+        **ledger_receipt_fields(),
         "history_cutoff": section["history_cutoff"],
         "history_cutoff_census": section,
     }
