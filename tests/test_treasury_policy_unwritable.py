@@ -56,6 +56,9 @@ SETTINGS_WRITERS = {
         ("billing_gl", "tax_accounts"),
         ("accounting_policy", "ar.prepayment_liability_account"),
         *_HOLDING_KEYS,
+        ("holdings_late_credit", "target_rule"),
+        ("holdings_late_credit", "order"),
+        ("holdings_late_credit", "split_across_targets"),
     },
 }  # fmt: skip
 # NOTE: the key sets for journals/policy.py and importer/minting.py are DECLARATIVE (what those files are reviewed to
