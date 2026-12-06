@@ -1,0 +1,336 @@
+# ERP v2 deployment descriptor - ProductDeploymentSpec.v3 (DRAFT, INERT).
+#
+# Work package WP4 of the build-once generic deploy design. Nothing consumes
+# this file until Control a18 and the deploy agent exist: merging it changes no
+# deployment. The sidecar deploy/deploy-unit.toml carries the typed params,
+# bindings, jobs, hold point and companion; this file stays a plain Foundation
+# spec and holds NAMES only, never values.
+#
+# UNBOUND SENTINELS, deliberately (as in the sub_thin descriptor): the image
+# digest, source revision and manifest digest are supplied by the product CI
+# release record. Inventing a digest here would be false provenance.
+
+schema = "ProductDeploymentSpec.v3"
+product = "dotmac-erp-v2"
+# Q-E (Michael, 2026-11-30): the first deliverable target is the seabone STAGING
+# environment, so the recorded environment value is "staging". Foundation only
+# records it; the fixed role literal ENVIRONMENT = "production" below is the
+# application's own mode (kernel production checks stay on) and is unchanged.
+environment = "staging"
+
+[assembly]
+manifest_path = "deploy/product-manifest.json"
+manifest_digest = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+
+[image]
+reference = "ghcr.io/michaelayoade/dotmac_erp_v2@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+source_revision = "0000000000000000000000000000000000000000"
+
+[runtime_materials]
+# Names only. Secret-class values arrive from the M11 legacy file (existing
+# app, time-boxed) and then from [[bindings]]; non-secret values are typed
+# params in deploy/deploy-unit.toml. MIGRATION_DATABASE_URL is the owner
+# credential and never enters a serving container (see roles.materials).
+names = [
+  "DATABASE_URL",
+  "PLATFORM_DATABASE_URL",
+  "PLATFORM_ROOT_DOMAIN",
+  "TRUSTED_HOSTS",
+  "SEED_ON_STARTUP",
+  "JWT_SECRET",
+  "SESSION_HASH_SECRET",
+  "CSRF_SECRET",
+  "MIGRATION_DATABASE_URL",
+  "BACKUP_DATABASE_URL",
+  # Path of the age recipients file (PUBLIC recipients only, root-owned, host
+  # step H3). Consumed by the client-mode backup capture and by no role: it is
+  # in no [[roles]].materials list (F2 refuses it there).
+  "BACKUP_AGE_RECIPIENTS_FILE",
+]
+
+[[roles]]
+code = "app"
+# Product-owned launcher (src/erp_v2/runtime.py): runs the materials gate and
+# the role-posture check before it serves.
+command = ["python", "-m", "erp_v2.runtime", "--port", "8000"]
+replicas = 1
+stop_grace_seconds = 30
+materials = [
+  "DATABASE_URL",
+  "PLATFORM_DATABASE_URL",
+  "PLATFORM_ROOT_DOMAIN",
+  "TRUSTED_HOSTS",
+  "SEED_ON_STARTUP",
+  "JWT_SECRET",
+  "SESSION_HASH_SECRET",
+  "CSRF_SECRET",
+]
+
+# Fixed literals: a missing ENVIRONMENT would skip the kernel's production
+# checks, and the candidate compose pins the same values.
+[roles.environment]
+ENVIRONMENT = "production"
+ERP_WEB_ENABLED = "true"
+CSRF_ENABLED = "true"
+
+[roles.resources]
+cpus = "1.0"
+memory = "1g"
+pids = 256
+
+[roles.security]
+user = "10001:10001"
+read_only_root = true
+no_new_privileges = true
+cap_drop = ["ALL"]
+tmpfs = ["/tmp"]
+
+[roles.health.live]
+path = "/health"
+port = 8000
+interval_seconds = 10
+timeout_seconds = 3
+retries = 3
+start_period_seconds = 15
+
+[roles.health.ready]
+path = "/health/ready"
+port = 8000
+interval_seconds = 10
+timeout_seconds = 5
+retries = 6
+start_period_seconds = 15
+
+# Loopback only; the on-host edge proxies to this port at the traffic switch.
+[[roles.ports]]
+container = 8000
+host = 8013
+protocol = "tcp"
+exposure = "loopback"
+address_family = "ipv4"
+
+[migration]
+command = ["python", "-m", "erp_v2.migrate", "upgrade", "heads"]
+heads_command = ["python", "-m", "erp_v2.migrate", "current"]
+owner_material = "MIGRATION_DATABASE_URL"
+# Equals erp_v2.migrate.EXPECTED_STAMPED_HEADS (tests/test_deploy_unit.py
+# keeps them equal).
+expected_heads = [
+  "0036_typed_claim_grant",
+  "ac_0004_account_maintenance",
+  "ao_0001_ai_operations",
+  "ap_0003_withdrawals",
+  "as_0001_assets",
+  "ay_0001_analytics",
+  "bi_0021_opening_late_items",
+  "cg_0002_approval_withdrawals",
+  "cl_0001_collections",
+  "cu_0001_customer_accounts",
+  "do_0001_documents",
+  "dt_0001_durable_timers",
+  "e2_0038_billing_carried_bases",
+  "ex_0002_claim_liabilities",
+  "fi_0002_selectable_planes",
+  "fm_0001_forms",
+  "fn_0001_asset_accounting",
+  "ib_0003_transport_refs",
+  "im_0001_import_runs",
+  "iv_0001_inventory",
+  "nu_0001_numbering",
+  "pa_0007_separation_policy",
+  "pc_0001_procurement",
+  "pj_0001_projects",
+  "pm_0006_cash_qualification",
+  "pt_0001_party_context",
+  "py_0004_liability_adjustments",
+  "sa_0001_sales",
+  "tk_0001_tickets",
+  "tx_0005_tax_dependencies",
+  "wr_0001_runtime",
+]
+compatibility = "maintenance_required"
+lock_timeout_seconds = 300
+lock_retries = 4
+
+[backup]
+[[backup.datasets]]
+code = "primary"
+kind = "postgres"
+material = "BACKUP_DATABASE_URL"
+retention_days = 30
+checksum = "sha256"
+encryption = "age"
+restore_proof_max_age_days = 30
+
+# Client-mode capture (Foundation F2 contract, design 145dca24 section 3.1; NOT
+# yet in a released Foundation, so a Foundation without F2 refuses this table).
+# The shared database server is outside this Compose project, so the capture
+# runs pg_dump from a per-deploy client container on the internal "db" network.
+# The backup login (BACKUP_DATABASE_URL, Q-B) is delivered to that container
+# only; it never enters a serving role.
+[backup.datasets.capture]
+mode = "client"
+network = "db"
+# Q-D: pinned to the seabone DB server's image digest. The digest is read at P0
+# and written here in a follow-up commit; the zero digest is a placeholder that
+# tests/test_deploy_unit.py accepts ONLY while it is all zeros, and no deploy
+# can run with it (the image must exist on the host by digest, step H4).
+image = "docker.io/library/postgres@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+recipients_material = "BACKUP_AGE_RECIPIENTS_FILE"
+
+# ------------------------------------------------------------ [database]
+# The database contract for the recovery bundle (design dfdc9d40 section 2.4,
+# 145dca24 section 4). Roles are EXPECTATIONS, never a source: nothing here
+# creates a role. The backup login is created by host step H1, not by code.
+[database]
+postgres_major = 16  # CI image; the seabone value is a P0 read and must equal this
+expected_schemas = ["mod_accounting", "mod_agreements", "mod_aiops", "mod_analytics", "mod_approvals", "mod_assets", "mod_banking", "mod_billing", "mod_coll", "mod_customers", "mod_documents", "mod_expenses", "mod_files", "mod_finance", "mod_forms", "mod_imports", "mod_inbox", "mod_inventory", "mod_numbering", "mod_party", "mod_payables", "mod_payments", "mod_payroll", "mod_people", "mod_procurement", "mod_projects", "mod_sales", "mod_tax", "mod_timers", "mod_tkt", "mod_workflow", "public"]
+tablespaces = "none"
+
+[[database.roles]]
+name = "erp_owner"
+kind = "migration_owner"
+login = true
+bypassrls = true
+member_of = ["app_admin", "app_user"]
+
+[[database.roles]]
+name = "erp_v2_runtime"
+kind = "tenant_app"
+login = true
+bypassrls = false
+member_of = ["app_user"]
+
+[[database.roles]]
+name = "platform_api"
+kind = "platform_app"
+login = true
+bypassrls = false
+
+# Roles the kernel migrations create (kernel a111: 0001 app_admin LOGIN BYPASSRLS and
+# the object owner; 0011/0012 the outbox dispatchers, LOGIN NOBYPASSRLS). The PG test
+# derives each of these attributes from a genesis cluster (review b8a2a4b6, M-1).
+[[database.roles]]
+name = "app_admin"
+kind = "migration_owner"
+login = true
+bypassrls = true
+
+[[database.roles]]
+name = "app_user"
+kind = "tenant_app"
+login = true
+
+[[database.roles]]
+name = "outbox_dispatcher"
+kind = "dispatcher"
+login = true
+bypassrls = false
+
+[[database.roles]]
+name = "platform_outbox_dispatcher"
+kind = "dispatcher"
+login = true
+bypassrls = false
+
+# Empty NOLOGIN writer created by the AR-opening migration (no membership). It is a
+# NOBYPASSRLS writer under RLS, so "tenant_app" is the closest kind; "dispatcher"
+# would misname it.
+[[database.roles]]
+name = "erp_billing_opening_writer"
+kind = "tenant_app"
+login = false
+
+# Q-B: the dedicated backup login, granted CONNECT on erp_v2 only. BYPASSRLS is
+# approved because a pg_dump under FORCE RLS would otherwise read empty tables.
+[[database.roles]]
+name = "erp_v2_backup"
+kind = "read_only"
+login = true
+bypassrls = true
+
+# Declared denials for the runtime role: the late-item VAT tables are insert-only
+# by a BYPASSRLS session role (docs/deployment.md, e2_0036) and the runtime role
+# gains no write on them.
+[[database.isolation]]
+code = "runtime_no_write_late_item_vat"
+role = "erp_v2_runtime"
+objects = [
+  "public.erp_billing_vat_late_basis_loads",
+  "public.erp_billing_vat_late_bases",
+  "public.erp_billing_late_item_vat",
+]
+privileges = ["INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"]
+denied = true
+
+# The backup login is read-only: no write, reference or trigger privilege on the same
+# tables (SELECT is its whole purpose). Function EXECUTE denials are added once the
+# PG test lists the SECURITY DEFINER functions with PUBLIC EXECUTE (see the test).
+[[database.isolation]]
+code = "backup_no_write_late_item_vat"
+role = "erp_v2_backup"
+objects = [
+  "public.erp_billing_vat_late_basis_loads",
+  "public.erp_billing_vat_late_bases",
+  "public.erp_billing_late_item_vat",
+]
+privileges = ["INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"]
+denied = true
+
+# The single product-scope catalog coordinate (it must cover every expected
+# schema). SENTINEL: no ERP v2 producer exists yet and release_record.py does not
+# bind it; Foundation parses an all-zero digest. Nothing on the recovery-bundle,
+# restore or compose path reads it (review b8a2a4b6, item 1); it is debt.
+# BLOCKED upstream: see docs/deployment.md "Database catalog (S5)".
+[[database.catalogs]]
+schema = "dotmac.product-database-catalog/v1"
+scope = "product"
+path = "deploy/database-catalog.json"
+digest = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+complete_schemas = ["mod_accounting", "mod_agreements", "mod_aiops", "mod_analytics", "mod_approvals", "mod_assets", "mod_banking", "mod_billing", "mod_coll", "mod_customers", "mod_documents", "mod_expenses", "mod_files", "mod_finance", "mod_forms", "mod_imports", "mod_inbox", "mod_inventory", "mod_numbering", "mod_party", "mod_payables", "mod_payments", "mod_payroll", "mod_people", "mod_procurement", "mod_projects", "mod_sales", "mod_tax", "mod_timers", "mod_tkt", "mod_workflow", "public"]
+
+[database.catalogs.product_identity]
+descriptor_product = "dotmac-erp-v2"
+catalog_product = "dotmac-erp"
+catalog_version = "v1"
+mapping_ref = "docs/deployment.md#database-catalog-s5"
+
+[telemetry]
+logs = false
+metrics = false
+traces = false
+app_direct_shipping = false
+deployment_annotations = false
+
+[rollout]
+stability_window_seconds = 120
+rollback_images_retained = 2
+
+# The shared database server is attached to the internal "db" network by a
+# separate approved host step (companion packet W6); this file does not
+# create that attachment.
+[compose_topology]
+# AB5-E (design 7d29690f, Q-AB5-1 and W-AB5-1): the Compose bytes are derived by the
+# installed Foundation from the Control-bound descriptor; no retained asset is
+# supplied, fetched or read. Needs Foundation AB5-F (not yet released): an older
+# Foundation refuses the unknown key, which fails closed. Removing this line makes
+# every deploy refuse in the effects constructor.
+compose_asset = "derived"
+roles_depend_on_migrate = false
+
+[[compose_topology.networks]]
+code = "front"
+loopback_default = true
+
+[[compose_topology.networks]]
+code = "db"
+internal = true
+
+[[compose_topology.placements]]
+code = "app"
+networks = ["front", "db"]
+
+[[compose_topology.placements]]
+code = "migrate"
+networks = ["db"]
+profiles = ["ops"]
