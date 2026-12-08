@@ -243,9 +243,11 @@ def test_a_bad_legacy_fallback_is_a_named_refusal_before_any_write(
         declared = str(uuid4())  # the declared fallback is not in the legacy chart at all
     else:
         declared = fallback
-    for key in ("account_org", "category_org"):
-        if options.get(key) == "OTHER":
-            options[key] = str(uuid4())
+    other_org = str(uuid4())
+    if options.get("account_org") == "OTHER":
+        options["account_org"] = options["category_org"] = other_org  # the whole legacy chart is another organization's
+    if options.get("category_org") == "OTHER":
+        options["category_org"] = other_org  # the account's category belongs to another organization
     dsn = legacy_factory(tenant, fallback=fallback, **options)
     code, receipt = _run(engine, monkeypatch, tmp_path, dsn, tenant, declared)
     assert code == 2
@@ -282,7 +284,9 @@ def test_fresh_apply_lands_the_chart_then_the_fallback_line(engine, legacy_facto
     legacy = legacy_factory(tenant, fallback=fallback)
     code, receipt = _run(engine, monkeypatch, tmp_path, legacy, tenant, fallback, apply=True)
     assert code in (0, 3), code
-    validation = json.loads(receipt.read_text())["transforms"]["fallback_validation"]
+    data = json.loads(receipt.read_text())
+    assert not data["exceptions"], [(e["source_table"], e["reason"]) for e in data["exceptions"]]
+    validation = data["transforms"]["fallback_validation"]
     assert validation == {"pre_write": "legacy_projection", "post_chart": "destination", "trial": None}
     assert _scalar(engine, "SELECT count(*) FROM mod_accounting.accounts WHERE id = :a", a=UUID(fallback).hex) == 1
     ref = _scalar(
