@@ -51,7 +51,15 @@ from erp_v2.importer.tax_accounts import (
     class_counts,
     classify_snapshot,
 )
-from erp_v2.importer.transforms import TransformBuild, TransformParams, TransformParamsError, read_and_build
+from erp_v2.importer.transforms import (
+    ACCOUNT_CLASS_BY_LEGACY,
+    TransformBuild,
+    TransformParams,
+    TransformParamsError,
+    destination_chart,
+    read_and_build,
+    read_destination_chart,
+)
 
 
 class MapConflict(ValueError):
@@ -173,18 +181,9 @@ def _payroll_run_status_by_legacy(source: sa.Connection, dest: sa.Connection) ->
 def _account_class_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
     # Module CHECK uses singular IFRS classes; legacy GL categories
     # are plural. Literal closed mapping (live values verified on
-    # the production snapshot at Gate 4).
-    return {
-        "ASSETS": "ASSET",
-        "ASSET": "ASSET",
-        "LIABILITIES": "LIABILITY",
-        "LIABILITY": "LIABILITY",
-        "EQUITY": "EQUITY",
-        "REVENUE": "REVENUE",
-        "EXPENSES": "EXPENSE",
-        "EXPENSE": "EXPENSE",
-        "OTHER_COMPREHENSIVE_INCOME": "OTHER_COMPREHENSIVE_INCOME",
-    }
+    # the production snapshot at Gate 4). The table lives in transforms.py
+    # so the legacy-chart projection of the fallback check uses the same one.
+    return dict(ACCOUNT_CLASS_BY_LEGACY)
 
 
 def _pay_component_kind_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
@@ -1083,8 +1082,12 @@ MAP_BUILDERS: Final[Mapping[str, Any]] = {
 
 # Destination rows that must land before the first cached read of a map.
 # Parents without an import spec are pre-existing/enrolment-owned, not blockers.
+CHART_TABLES: Final = frozenset({"mod_accounting.accounts", "mod_accounting.account_categories"})
 MAP_DESTINATION_DEPENDENCIES: Final[Mapping[str, frozenset[str]]] = {
     "inventory_item": frozenset({"mod_inventory.items"}),
+    # The B-3 transforms judge the fallback expense account against the chart the lines land on: chart first.
+    "supplier_line_transforms": CHART_TABLES,
+    "supplier_invoice_transforms": CHART_TABLES,
 }
 
 
@@ -1133,7 +1136,10 @@ class EnrolmentMaps:
         mint_context: MintContext | None = None,
         transform_params: TransformParams | None = None,
         transform_binding: Mapping[str, str] | None = None,
+        project_legacy_chart: bool = False,
     ) -> None:
+        self._project_legacy_chart = project_legacy_chart
+        self._post_chart_validated = False
         self._transform_params = transform_params
         self._transform_binding = dict(transform_binding or {})
         self._transforms: TransformBuild | None = None
@@ -1156,8 +1162,32 @@ class EnrolmentMaps:
         if self._transforms is None:
             if self._transform_params is None:
                 raise TransformParamsError("fallback_expense_account_missing")
-            self._transforms = read_and_build(self._source, self._transform_params, self._dest, self._transform_binding)
+            self._transforms = read_and_build(
+                self._source,
+                self._transform_params,
+                self._dest,
+                self._transform_binding,
+                project_legacy_chart=self._project_legacy_chart,
+            )
         return self._transforms
+
+    def fallback_validation(self) -> dict[str, str | None]:
+        """Receipt evidence: what the fallback expense account was judged against, before any write and (when the
+        pre-write judgement used the legacy chart projection) again on the real destination chart."""
+
+        return {
+            "pre_write": "legacy_projection" if self._project_legacy_chart else "destination",
+            "post_chart": "destination" if self._post_chart_validated else None,
+        }
+
+    def _revalidate_fallback_on_landed_chart(self) -> None:
+        """Once the chart specs have landed (same transaction), judge the fallback again, with the identical rules,
+        on the REAL destination chart. Refuses (``TransformParamsError``) when it is not there or not usable."""
+
+        if self._post_chart_validated or not self._project_legacy_chart or self._transform_params is None:
+            return
+        self._transform_params.validate(destination_chart(read_destination_chart(self._dest)))
+        self._post_chart_validated = True
 
     def transform_ledger(self):
         """The itemised ledger once built, else None (receipt evidence)."""
@@ -1182,6 +1212,7 @@ class EnrolmentMaps:
                 self.mint(MAP_MINTS[name])
             if name in TRANSFORM_MAPS:
                 build = self.transforms()
+                self._revalidate_fallback_on_landed_chart()
                 self._cache["supplier_line_transforms"] = build.line_map
                 self._cache["supplier_invoice_transforms"] = build.header_map
                 self._tax_account_classes = build.classes
@@ -1220,6 +1251,7 @@ class EnrolmentMaps:
 
 
 __all__ = [
+    "CHART_TABLES",
     "MAP_BUILDERS",
     "MAP_DESTINATION_DEPENDENCIES",
     "EnrolmentMaps",

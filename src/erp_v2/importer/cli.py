@@ -41,7 +41,7 @@ from erp_v2.importer.destination_guard import (
     take_import_lock,
 )
 from erp_v2.importer.e2 import E2_PAIRINGS, FLEET_PAIRINGS, LEASE_PAIRINGS, PUBLIC_SECTOR_PAIRINGS
-from erp_v2.importer.enrolment import EnrolmentMaps, required_maps, unbuilt_maps
+from erp_v2.importer.enrolment import CHART_TABLES, EnrolmentMaps, required_maps, unbuilt_maps
 from erp_v2.importer.history_cutoff import (
     CLASS_STRADDLE,
     CLASS_SUBKOBO,
@@ -555,6 +555,18 @@ PARAMS_HINT = (
 )
 
 
+def _specs_before_transform_consumer(executable: Sequence[TransformSpec]) -> list[str]:
+    """Destination tables of the specs ordered before the first spec that consumes a transform map."""
+
+    ran: list[str] = []
+    for spec in executable:
+        if spec.source_row_refusal is None and required_maps((spec,)) & TRANSFORM_MAP_NAMES:
+            break
+        if spec.destination_table not in ran:
+            ran.append(spec.destination_table)
+    return ran
+
+
 def _transforms_receipt(enrolment: EnrolmentMaps, receipt_path: Path) -> tuple[dict[str, object], list[str]]:
     """Counts, per-rule amounts, the legacy = carried + transformed + queued partition and the declared parity delta of
     the supplier-invoice transforms. The itemised bridge goes to a mode-600 side file (sha256 in the receipt)."""
@@ -562,7 +574,11 @@ def _transforms_receipt(enrolment: EnrolmentMaps, receipt_path: Path) -> tuple[d
     ledger = enrolment.transform_ledger()
     if ledger is None:
         return {"ran": False}, []
-    section: dict[str, object] = {"ran": True, **ledger.summary()}
+    section: dict[str, object] = {
+        "ran": True,
+        **ledger.summary(),
+        "fallback_validation": enrolment.fallback_validation(),
+    }
     incomplete: list[str] = []
     side_path = receipt_path.with_name(receipt_path.name + TRANSFORMS_FILE_SUFFIX)
     try:
@@ -1026,6 +1042,9 @@ def cmd_execute(args: argparse.Namespace) -> int:
     mint_context = _mint_context(args, run_constants) if args.mint else None
     post_mints: tuple[MintResult, ...] = ()
     needs_transforms = bool(required_maps(executable) & TRANSFORM_MAP_NAMES)
+    # Chart-first: when this run lands the chart itself, the destination chart is empty before the first write, so
+    # the fallback is judged on the projection of the legacy chart (same rules) and again once the chart has landed.
+    executable_destinations = {s.destination_table for s in executable if s.source_row_refusal is None}
     try:
         transform_params = TransformParams.from_mapping(
             _json_arg(args.import_params_json, "--import-params-json"), run_constants.get("tenant_id")
@@ -1049,6 +1068,7 @@ def cmd_execute(args: argparse.Namespace) -> int:
             dest_conn,
             mint_context=mint_context,
             transform_params=transform_params,
+            project_legacy_chart=needs_transforms and CHART_TABLES <= executable_destinations,
             transform_binding={
                 "snapshot_sha256": manifest.snapshot_sha256,
                 "candidate_revision": manifest.candidate_revision,
@@ -1065,16 +1085,27 @@ def cmd_execute(args: argparse.Namespace) -> int:
         if mint_context is not None:
             for step in EXECUTE_PRE_MINTS:  # kernel_tenants: FK parent of every tenant-scoped row
                 enrolment.mint(step)
-        result = run_import(
-            source_conn,
-            dest_conn,
-            executable,
-            enrolment=enrolment,
-            run_constants=run_constants,
-            dry_run=not args.apply,
-            commit_per_spec=bool(args.apply),
-            history_cutoff=history_cutoff,
-        )
+        try:
+            result = run_import(
+                source_conn,
+                dest_conn,
+                executable,
+                enrolment=enrolment,
+                run_constants=run_constants,
+                dry_run=not args.apply,
+                commit_per_spec=bool(args.apply),
+                history_cutoff=history_cutoff,
+            )
+        except TransformParamsError as exc:
+            # Raised by the post-chart re-validation (or any lazy transform build) mid-run: a named refusal, never
+            # a traceback. Specs before the first transform consumer have already run (committed on --apply).
+            ran = _specs_before_transform_consumer(executable)
+            where = (
+                f"specs already committed: {', '.join(ran) or 'none'}"
+                if args.apply
+                else "dry run, rolled back; nothing written"
+            )
+            raise CliRefusal(f"{exc.code}: {PARAMS_HINT}; {where}") from exc
         tax_account_classes = enrolment.tax_account_classes()
         if mint_context is not None:
             # Non-map-feeding mints run after the specs so every parent
