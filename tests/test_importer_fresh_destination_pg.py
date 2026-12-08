@@ -116,9 +116,9 @@ def legacy_factory():
             c.execute(
                 sa.text(
                     "INSERT INTO supplier_invoice VALUES (:i, :o, :s, 'INV-1', 'SUP-1', '2026-01-10', '2026-01-11', "
-                    "'2026-02-10', 'NGN', 1, NULL, 30, 0, 30, 'DRAFT', NULL, NULL, NULL)"
+                    "'2026-02-10', 'NGN', 1, :ap, 30, 0, 30, 'DRAFT', NULL, NULL, NULL)"
                 ),
-                dict(i=invoice, o=tenant, s=supplier),
+                dict(i=invoice, o=tenant, s=supplier, ap=str(uuid4())),
             )
             c.execute(
                 sa.text(
