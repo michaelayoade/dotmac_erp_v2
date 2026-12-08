@@ -301,7 +301,7 @@ wheels = [
 
 [[package]]
 name = "dotmac-billing"
-version = "0.1.0a15"
+version = "0.1.0a16"
 source = { registry = "https://registry.dotmac.io/api/packages/dotmac/pypi/simple/" }
 dependencies = [
     { name = "alembic" },
@@ -309,9 +309,8 @@ dependencies = [
     { name = "dotmac-kernel" },
     { name = "sqlalchemy" },
 ]
-sdist = { url = "https://registry.dotmac.io/api/packages/dotmac/pypi/files/dotmac-billing/0.1.0a15/dotmac_billing-0.1.0a15.tar.gz", hash = "sha256:734dcbd79c700b199f8da5e385bb6f1a07992106422f3d21209c561b49cd76ca" }
 wheels = [
-    { url = "https://registry.dotmac.io/api/packages/dotmac/pypi/files/dotmac-billing/0.1.0a15/dotmac_billing-0.1.0a15-py3-none-any.whl", hash = "sha256:3927bb5612e5011cdc4dcb4765d43cb6d645014b2e452e6d0ffea720180bddbf" },
+    { url = "https://registry.dotmac.io/api/packages/dotmac/pypi/files/dotmac-billing/0.1.0a16/dotmac_billing-0.1.0a16-py3-none-any.whl", hash = "sha256:3dbaa3024d604f7b060ec494d22f4e9e1cec6469fd9aa2dca248206bd904c995" },
 ]
 
 [[package]]
@@ -441,7 +440,7 @@ requires-dist = [
     { name = "dotmac-approvals", specifier = "==0.1.0a9", index = "https://registry.dotmac.io/api/packages/dotmac/pypi/simple/" },
     { name = "dotmac-assets", specifier = "==0.1.0a1", index = "https://registry.dotmac.io/api/packages/dotmac/pypi/simple/" },
     { name = "dotmac-banking", specifier = "==0.1.0a1", index = "https://registry.dotmac.io/api/packages/dotmac/pypi/simple/" },
-    { name = "dotmac-billing", specifier = "==0.1.0a15", index = "https://registry.dotmac.io/api/packages/dotmac/pypi/simple/" },
+    { name = "dotmac-billing", specifier = "==0.1.0a16", index = "https://registry.dotmac.io/api/packages/dotmac/pypi/simple/" },
     { name = "dotmac-collections", specifier = "==0.1.0a1", index = "https://registry.dotmac.io/api/packages/dotmac/pypi/simple/" },
     { name = "dotmac-commercial-agreements", specifier = "==0.1.0a4", index = "https://registry.dotmac.io/api/packages/dotmac/pypi/simple/" },
     { name = "dotmac-customers", specifier = "==0.1.0a2", index = "https://registry.dotmac.io/api/packages/dotmac/pypi/simple/" },
