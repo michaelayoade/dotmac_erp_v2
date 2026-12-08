@@ -706,7 +706,7 @@ def read_legacy(conn, organization_id: UUID, cutoff: date, carried_keys: list[st
                 "l.debit_amount, l.credit_amount, j.currency_code FROM gl.posted_ledger_line l "
                 "JOIN gl.journal_entry j ON j.journal_entry_id = l.journal_entry_id "
                 "WHERE l.organization_id = :o AND l.account_id = ANY(CAST(:a AS uuid[])) AND l.posting_date <= :c "
-                "ORDER BY l.journal_entry_id, l.line_id"
+                "ORDER BY l.journal_entry_id, l.ledger_line_id"
             ),
             {"o": org, "a": accounts, "c": cutoff},
         )
@@ -782,7 +782,7 @@ def read_legacy(conn, organization_id: UUID, cutoff: date, carried_keys: list[st
     for name, sql in (
         (
             "gl_posted_ledger_line",
-            "SELECT count(*), max(line_id::text) FROM gl.posted_ledger_line WHERE organization_id = :o",
+            "SELECT count(*), max(ledger_line_id::text) FROM gl.posted_ledger_line WHERE organization_id = :o",
         ),
         ("ar_invoice", "SELECT count(*), max(invoice_id::text) FROM ar.invoice WHERE organization_id = :o"),
         (
