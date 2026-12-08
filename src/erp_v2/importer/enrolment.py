@@ -1137,8 +1137,11 @@ class EnrolmentMaps:
         transform_params: TransformParams | None = None,
         transform_binding: Mapping[str, str] | None = None,
         project_legacy_chart: bool = False,
+        dry_run: bool = False,
     ) -> None:
         self._project_legacy_chart = project_legacy_chart
+        self._dry_run = dry_run
+        self._trial: dict[str, Any] | None = None
         self._post_chart_validated = False
         self._transform_params = transform_params
         self._transform_binding = dict(transform_binding or {})
@@ -1171,20 +1174,35 @@ class EnrolmentMaps:
             )
         return self._transforms
 
-    def fallback_validation(self) -> dict[str, str | None]:
+    @property
+    def projects_legacy_chart(self) -> bool:
+        return self._project_legacy_chart
+
+    def record_trial(self, trial: Mapping[str, Any]) -> None:
+        """Dry run only: the trial landing of the chart judged the fallback on the real (rolled back) chart."""
+
+        self._trial = dict(trial)
+
+    def fallback_validation(self) -> dict[str, Any]:
         """Receipt evidence: what the fallback expense account was judged against, before any write and (when the
         pre-write judgement used the legacy chart projection) again on the real destination chart."""
 
         return {
             "pre_write": "legacy_projection" if self._project_legacy_chart else "destination",
-            "post_chart": "destination" if self._post_chart_validated else None,
+            "post_chart": "destination"
+            if self._post_chart_validated
+            else ("trial_landing" if self._trial is not None else None),
+            "trial": None if self._trial is None else dict(self._trial),
         }
 
     def _revalidate_fallback_on_landed_chart(self) -> None:
         """Once the chart specs have landed (same transaction), judge the fallback again, with the identical rules,
         on the REAL destination chart. Refuses (``TransformParamsError``) when it is not there or not usable."""
 
-        if self._post_chart_validated or not self._project_legacy_chart or self._transform_params is None:
+        # A dry run lands nothing: the chart is judged by the trial landing (cli), never here.
+        if self._dry_run or self._post_chart_validated or not self._project_legacy_chart:
+            return
+        if self._transform_params is None:
             return
         self._transform_params.validate(destination_chart(read_destination_chart(self._dest)))
         self._post_chart_validated = True

@@ -119,11 +119,13 @@ DEST_ACCOUNT_SQL: Final = (
 # The LEGACY chart in the shape of DEST_ACCOUNT_SQL. The importer lands every legacy account with its own id and
 # organization as tenant (waves36 accounts / account_categories pairings), so on a fresh destination this is the chart
 # the lines will land on. Column names are the pairings' legacy names (renames: posting_allowed <- is_posting_allowed,
-# account_class <- ifrs_category; the category is joined on the legacy PK).
+# account_class <- ifrs_category; the category is joined on its PK and organization, as the destination joins on
+# (tenant_id, id)).
 LEGACY_CHART_SQL: Final = (
     "SELECT a.account_id AS id, a.organization_id AS tenant_id, a.account_code AS code, a.is_active, "
     "a.is_posting_allowed AS posting_allowed, c.ifrs_category AS legacy_class "
-    "FROM account a JOIN account_category c ON c.category_id = a.category_id"
+    "FROM account a JOIN account_category c "
+    "ON c.category_id = a.category_id AND c.organization_id = a.organization_id"
 )
 # Legacy GL category -> module IFRS class: THE closed table of the account_categories pairing
 # (enrolment ``account_class_by_legacy`` returns a copy of this; a test pins both).

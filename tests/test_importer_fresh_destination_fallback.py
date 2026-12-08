@@ -34,7 +34,9 @@ FALLBACK, CATEGORY = uid(40), uid(41)
 INVOICE, LINE = uid(9001), uid(9101)
 
 
-def _legacy(tmp_path, *, code="5999", active=1, postable=1, klass="EXPENSES", org=TENANT, account=FALLBACK):
+def _legacy(
+    tmp_path, *, code="5999", active=1, postable=1, klass="EXPENSES", org=TENANT, account=FALLBACK, category_org=None
+):
     """A sqlite legacy snapshot with one unposted invoice whose only line has NO expense account."""
 
     engine = sa.create_engine(f"sqlite:///{tmp_path / 'legacy.db'}")
@@ -64,7 +66,8 @@ def _legacy(tmp_path, *, code="5999", active=1, postable=1, klass="EXPENSES", or
             dict(l=LINE, i=INVOICE),
         )
         c.execute(
-            sa.text("INSERT INTO account_category VALUES (:c, :o, 'X', 'X', :k)"), dict(c=CATEGORY, o=TENANT, k=klass)
+            sa.text("INSERT INTO account_category VALUES (:c, :o, 'X', 'X', :k)"),
+            dict(c=CATEGORY, o=category_org or org, k=klass),
         )
         c.execute(
             sa.text("INSERT INTO account VALUES (:a, :o, :code, :c, NULL, :ia, :ip)"),
@@ -134,6 +137,7 @@ def test_without_the_projection_the_destination_only_rule_still_refuses(tmp_path
         (dict(klass="ASSETS"), "account_not_expense_class"),
         (dict(klass="NOT_A_CLASS"), "account_not_expense_class"),
         (dict(org=OTHER_TENANT), "account_other_tenant"),
+        (dict(category_org=OTHER_TENANT), "account_unknown"),
         (dict(account=uid(99)), "account_unknown"),
     ],
 )
@@ -186,7 +190,7 @@ def _maps(tmp_path, *, project, dest):
 def test_post_chart_judgement_refuses_when_the_chart_did_not_land(tmp_path):
     maps = _maps(tmp_path, project=True, dest=_destination())
     maps.transforms()  # the pre-write build passes on the projection
-    assert maps.fallback_validation() == {"pre_write": "legacy_projection", "post_chart": None}
+    assert maps.fallback_validation() == {"pre_write": "legacy_projection", "post_chart": None, "trial": None}
     with pytest.raises(TransformParamsError) as err:
         maps.get("supplier_line_transforms")
     assert err.value.code == "fallback_expense_account_invalid:account_unknown"
@@ -198,21 +202,110 @@ def test_post_chart_judgement_passes_on_the_landed_chart_and_is_receipted(tmp_pa
     maps = _maps(tmp_path, project=True, dest=_destination(dest))
     maps.transforms()
     assert maps.get("supplier_line_transforms")[LINE]["posting_account_ref"] == FALLBACK
-    assert maps.fallback_validation() == {"pre_write": "legacy_projection", "post_chart": "destination"}
+    assert maps.fallback_validation() == {"pre_write": "legacy_projection", "post_chart": "destination", "trial": None}
 
 
 def test_without_the_projection_the_receipt_says_destination_and_no_second_judgement(tmp_path):
     dest = [dict(id=FALLBACK, t=TENANT, c="5999", k="EXPENSE")]
     maps = _maps(tmp_path, project=False, dest=_destination(dest))
     maps.get("supplier_line_transforms")
-    assert maps.fallback_validation() == {"pre_write": "destination", "post_chart": None}
+    assert maps.fallback_validation() == {"pre_write": "destination", "post_chart": None, "trial": None}
+
+
+def test_a_dry_run_does_not_judge_the_landed_chart_and_receipts_the_trial(tmp_path):
+    src = _legacy(tmp_path)
+    maps = EnrolmentMaps(
+        src.connect(), _destination().connect(), transform_params=_params(), project_legacy_chart=True, dry_run=True
+    )
+    maps.transforms()
+    maps.get("supplier_line_transforms")  # the chart never lands in a dry run: no second judgement, no refusal
+    assert maps.fallback_validation() == {"pre_write": "legacy_projection", "post_chart": None, "trial": None}
+    trial = {"ok": True, "accounts_landed": 1, "categories_landed": 1, "chart_exceptions": 0}
+    maps.record_trial(trial)
+    assert maps.fallback_validation() == {
+        "pre_write": "legacy_projection",
+        "post_chart": "trial_landing",
+        "trial": trial,
+    }
+
+
+class _Savepoint:
+    def __init__(self):
+        self.active, self.rolled_back = True, False
+
+    @property
+    def is_active(self):
+        return self.active
+
+    def rollback(self):
+        self.active, self.rolled_back = False, True
+
+
+class _FakeDest:
+    def __init__(self):
+        self.savepoint = _Savepoint()
+
+    def begin_nested(self):
+        return self.savepoint
+
+
+def _trial(monkeypatch, chart_rows, written=1):
+    from types import SimpleNamespace
+
+    from erp_v2.importer import cli
+
+    calls = {}
+
+    def fake_run_import(source, dest, specs, **kwargs):
+        calls.update(specs=[s.destination_table for s in specs], **kwargs)
+        reports = [
+            SimpleNamespace(destination_table=s.destination_table, written=written, exceptions=[]) for s in specs
+        ]
+        return SimpleNamespace(reports=reports)
+
+    monkeypatch.setattr(cli, "run_import", fake_run_import)
+    monkeypatch.setattr(cli, "read_destination_chart", lambda dest: chart_rows)
+    specs = [
+        SimpleNamespace(source_row_refusal=None, destination_table=t)
+        for t in (CATEGORIES_T, ACCOUNTS_T, INVOICES_T, LINES_T)
+    ]
+    dest = _FakeDest()
+    run_enrolment = EnrolmentMaps(None, None)
+    outcome = cli._trial_land_chart(None, dest, specs, {"tenant_id": TENANT}, None, _params())
+    return calls, dest, outcome, run_enrolment
+
+
+def test_the_trial_lands_only_the_chart_with_its_own_maps_and_always_rolls_back(monkeypatch):
+    rows = [
+        dict(id=FALLBACK, tenant_id=TENANT, code="5999", is_active=True, posting_allowed=True, account_class="EXPENSE")
+    ]
+    calls, dest, outcome, run_enrolment = _trial(monkeypatch, rows)
+    assert calls["specs"] == [CATEGORIES_T, ACCOUNTS_T]
+    assert calls["dry_run"] is False and calls["commit_per_spec"] is False
+    assert calls["enrolment"] is not run_enrolment and calls["enrolment"].summary() == {}
+    assert run_enrolment.summary() == {}  # the run's caches are untouched
+    assert dest.savepoint.rolled_back
+    assert outcome == {"ok": True, "accounts_landed": 1, "categories_landed": 1, "chart_exceptions": 0}
+
+
+def test_a_trial_that_does_not_hold_the_fallback_refuses_and_still_rolls_back(monkeypatch):
+    from erp_v2.importer import cli
+
+    with pytest.raises(cli.CliRefusal, match=r"account_unknown.*dry run, rolled back"):
+        _trial(monkeypatch, [])
+    # (the savepoint of the failed trial is rolled back in the finally; asserted via the stub below)
+    dest = _FakeDest()
+    monkeypatch.setattr(cli, "run_import", lambda *a, **k: __import__("types").SimpleNamespace(reports=[]))
+    monkeypatch.setattr(cli, "read_destination_chart", lambda d: [])
+    with pytest.raises(cli.CliRefusal):
+        cli._trial_land_chart(None, dest, [], {}, None, _params())
+    assert dest.savepoint.rolled_back
 
 
 # ---- the CLI: a mid-run refusal is a named CliRefusal, not a traceback ----
 
 
-@pytest.mark.parametrize("apply", [False, True])
-def test_cli_names_a_post_chart_refusal_instead_of_a_traceback(tmp_path, monkeypatch, capsys, apply):
+def test_cli_names_a_post_chart_refusal_instead_of_a_traceback(tmp_path, monkeypatch, capsys):
     from test_importer_transforms import _cli_world
 
     from erp_v2.importer import cli
@@ -246,10 +339,10 @@ def test_cli_names_a_post_chart_refusal_instead_of_a_traceback(tmp_path, monkeyp
     params.write_text(json.dumps({"import.fallback_expense_account": FALLBACK}))
     receipt = tmp_path / "r.json"
     argv = ["execute", *base, "--receipt", str(receipt), "--import-params-json", str(params)]
-    assert cli.main([*argv, *(["--apply"] if apply else [])]) == 2
+    assert cli.main([*argv, "--apply"]) == 2
     err = capsys.readouterr().err
     assert "fallback_expense_account_invalid:account_unknown" in err and "Traceback" not in err
-    assert ("specs already committed: none" if apply else "dry run, rolled back; nothing written") in err
+    assert "already committed: none" in err and "start a new run from F0" in err
     with dst.connect() as c:
         assert c.execute(sa.text("SELECT count(*) FROM supplier_invoices")).scalar() == 0
         assert c.execute(sa.text("SELECT count(*) FROM supplier_invoice_lines")).scalar() == 0

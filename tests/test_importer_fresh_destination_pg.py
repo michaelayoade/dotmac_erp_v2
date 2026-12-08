@@ -13,8 +13,6 @@ from uuid import UUID, uuid4
 
 import pytest
 import sqlalchemy as sa
-from dotmac_kernel.models import Tenant
-from sqlalchemy.orm import Session
 from test_posting_bridge_pg import engine as _bridge_engine  # noqa: F401  (hosted-Postgres fixture)
 
 from erp_v2.importer import cli
@@ -33,6 +31,8 @@ MANIFEST = {
 }
 
 LEGACY_DDL = (
+    "CREATE TABLE organization (organization_id uuid, organization_code text, legal_name text, trading_name text, "
+    "is_active boolean, functional_currency_code text)",
     "CREATE TABLE account_category (category_id uuid, organization_id uuid, category_code text, "
     "category_name text, ifrs_category text)",
     "CREATE TABLE account (account_id uuid, organization_id uuid, account_code text, account_name text, "
@@ -78,6 +78,7 @@ def legacy_factory():
         klass="EXPENSES",
         normal_balance="DEBIT",
         account_org: str | None = None,
+        category_org: str | None = None,
     ) -> str:
         name = f"legacy_f2_{uuid4().hex[:16]}"
         with admin.connect() as c:
@@ -89,8 +90,12 @@ def legacy_factory():
             for stmt in LEGACY_DDL:
                 c.exec_driver_sql(stmt)
             c.execute(
+                sa.text("INSERT INTO organization VALUES (:o, :code, 'Acme', NULL, true, 'NGN')"),
+                dict(o=tenant, code=f"org{tenant.replace('-', '')[:16]}"),
+            )
+            c.execute(
                 sa.text("INSERT INTO account_category VALUES (:c, :o, 'EXP', 'Expenses', :k)"),
-                dict(c=category, o=tenant, k=klass),
+                dict(c=category, o=category_org or tenant, k=klass),
             )
             c.execute(
                 sa.text(
@@ -135,11 +140,9 @@ def legacy_factory():
 
 
 def _tenant(engine) -> str:
-    tenant_id = uuid4()
-    with Session(engine) as db:
-        db.add(Tenant(id=tenant_id, slug=f"t{tenant_id.hex[:24]}", name="F2"))
-        db.commit()
-    return str(tenant_id)
+    """A fresh tenant id. The destination has NO tenant row: ``--mint`` creates it (pre-mint) inside the run."""
+
+    return str(uuid4())
 
 
 def _count(engine, table: str, tenant: str) -> int:
@@ -152,7 +155,7 @@ def _count(engine, table: str, tenant: str) -> int:
         )
 
 
-def _run(engine, monkeypatch, tmp_path, legacy_dsn: str, tenant: str, fallback: str):
+def _run(engine, monkeypatch, tmp_path, legacy_dsn: str, tenant: str, fallback: str, *, apply: bool = False):
     real_build_specs = build_specs
     # Only the chart and the payables pairings: the real specs, the real ordering, the real destination tables.
     monkeypatch.setattr(
@@ -166,12 +169,25 @@ def _run(engine, monkeypatch, tmp_path, legacy_dsn: str, tenant: str, fallback: 
     manifest.write_text(json.dumps({**MANIFEST, "tenant_extent": [tenant]}))
     params = tmp_path / "p.json"
     params.write_text(json.dumps({"import.fallback_expense_account": fallback}))
+    # The post-mints read legacy payroll/tax/bank tables this fixture does not carry; they are not under test.
+    monkeypatch.setattr(cli, "EXECUTE_POST_MINTS", ())
     monkeypatch.setenv("ERP_IMPORT_APPROVED", "1")
+    monkeypatch.setenv("ERP_IMPORT_APPLY_OK", "1")
     monkeypatch.setenv("LEGACY_DATABASE_URL", legacy_dsn)
     monkeypatch.setenv("MIGRATION_DATABASE_URL", engine.url.render_as_string(hide_password=False))
     receipt = tmp_path / "r.json"
     code = cli.main(
-        ["execute", "--manifest", str(manifest), "--receipt", str(receipt), "--import-params-json", str(params)]
+        [
+            "execute",
+            "--manifest",
+            str(manifest),
+            "--receipt",
+            str(receipt),
+            "--import-params-json",
+            str(params),
+            "--mint",
+            *(["--apply"] if apply else []),
+        ]
     )
     return code, receipt
 
@@ -192,7 +208,11 @@ def test_fresh_destination_accepts_a_fallback_from_the_legacy_chart_and_rechecks
     data = json.loads(receipt.read_text())
     transforms = data["transforms"]
     assert transforms["ran"] is True
-    assert transforms["fallback_validation"] == {"pre_write": "legacy_projection", "post_chart": "destination"}
+    assert transforms["fallback_validation"] == {
+        "pre_write": "legacy_projection",
+        "post_chart": "trial_landing",
+        "trial": {"ok": True, "accounts_landed": 1, "categories_landed": 1, "chart_exceptions": 0},
+    }
     assert transforms["parity"]["landed_on_fallback"] == 1
     side = tmp_path / transforms["itemised_file"]
     (bridge,) = [b for b in json.loads(side.read_text())["bridge_lines"] if b["rule"] == T_EXP_FALLBACK]
@@ -210,6 +230,7 @@ def test_fresh_destination_accepts_a_fallback_from_the_legacy_chart_and_rechecks
         (dict(code="1455"), "expense_account_is_tax_role"),
         (dict(klass="ASSETS"), "account_not_expense_class"),
         (dict(account_org="OTHER"), "account_other_tenant"),
+        (dict(category_org="OTHER"), "account_unknown"),
         (dict(unknown=True), "account_unknown"),
     ],
 )
@@ -222,8 +243,9 @@ def test_a_bad_legacy_fallback_is_a_named_refusal_before_any_write(
         declared = str(uuid4())  # the declared fallback is not in the legacy chart at all
     else:
         declared = fallback
-    if options.get("account_org") == "OTHER":
-        options["account_org"] = str(uuid4())
+    for key in ("account_org", "category_org"):
+        if options.get(key) == "OTHER":
+            options[key] = str(uuid4())
     dsn = legacy_factory(tenant, fallback=fallback, **options)
     code, receipt = _run(engine, monkeypatch, tmp_path, dsn, tenant, declared)
     assert code == 2
@@ -237,7 +259,7 @@ def test_a_fallback_the_chart_import_cannot_land_is_a_named_refusal_not_a_traceb
     engine, legacy_factory, monkeypatch, tmp_path, capsys
 ):
     """The legacy row passes the projection but the accounts spec row-exceptions it (invalid normal balance), so the
-    landed chart does not hold it: the post-chart judgement refuses, by name, and the dry run rolls back."""
+    chart does not hold it: the dry run's trial landing refuses, by name, and everything rolls back."""
 
     tenant, fallback = _tenant(engine), str(uuid4())
     dsn = legacy_factory(tenant, fallback=fallback, normal_balance="SIDEWAYS")
@@ -248,3 +270,44 @@ def test_a_fallback_the_chart_import_cannot_land_is_a_named_refusal_not_a_traceb
     assert "dry run, rolled back" in err
     assert not receipt.exists()
     _assert_nothing_written(engine, tenant)
+
+
+def _scalar(engine, sql: str, **params):
+    with engine.connect() as c:
+        return c.scalar(sa.text(sql), params)
+
+
+def test_fresh_apply_lands_the_chart_then_the_fallback_line(engine, legacy_factory, monkeypatch, tmp_path):
+    tenant, fallback = _tenant(engine), str(uuid4())
+    legacy = legacy_factory(tenant, fallback=fallback)
+    code, receipt = _run(engine, monkeypatch, tmp_path, legacy, tenant, fallback, apply=True)
+    assert code in (0, 3), code
+    validation = json.loads(receipt.read_text())["transforms"]["fallback_validation"]
+    assert validation == {"pre_write": "legacy_projection", "post_chart": "destination", "trial": None}
+    assert _scalar(engine, "SELECT count(*) FROM mod_accounting.accounts WHERE id = :a", a=UUID(fallback).hex) == 1
+    ref = _scalar(
+        engine,
+        "SELECT posting_account_ref FROM mod_payables.supplier_invoice_lines WHERE tenant_id = :t",
+        t=UUID(tenant).hex,
+    )
+    assert UUID(ref) == UUID(fallback)
+
+
+def test_apply_refusal_after_the_chart_failed_to_land_names_the_partial_destination(
+    engine, legacy_factory, monkeypatch, tmp_path, capsys
+):
+    """An apply has no trial: the SIDEWAYS account row is rejected by the destination CHECK, the post-chart judgement
+    refuses before any payables write, and the message names what is already committed."""
+
+    tenant, fallback = _tenant(engine), str(uuid4())
+    dsn = legacy_factory(tenant, fallback=fallback, normal_balance="SIDEWAYS")
+    code, receipt = _run(engine, monkeypatch, tmp_path, dsn, tenant, fallback, apply=True)
+    assert code == 2
+    err = capsys.readouterr().err
+    assert "fallback_expense_account_invalid:account_unknown" in err and "Traceback" not in err
+    for named in ("already committed", CATEGORIES_T, "kernel_tenants", "start a new run from F0"):
+        assert named in err, named
+    assert not receipt.exists()
+    assert _count(engine, INVOICES_T, tenant) == _count(engine, LINES_T, tenant) == 0
+    assert _count(engine, ACCOUNTS_T, tenant) == 0
+    assert _count(engine, CATEGORIES_T, tenant) >= 1  # the destination is partly populated: documented
