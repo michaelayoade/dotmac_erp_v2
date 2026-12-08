@@ -39,7 +39,7 @@ def legacy(engine):
             "tax_type varchar(10), tax_collected_account_id uuid);"
             "CREATE TABLE gl.journal_entry (journal_entry_id uuid PRIMARY KEY, organization_id uuid, "
             "currency_code varchar(3), is_reversal boolean, reversed_journal_id uuid);"
-            "CREATE TABLE gl.posted_ledger_line (line_id uuid PRIMARY KEY, organization_id uuid, "
+            "CREATE TABLE gl.posted_ledger_line (ledger_line_id uuid PRIMARY KEY, organization_id uuid, "
             "journal_entry_id uuid, "
             "account_id uuid, posting_date date, debit_amount numeric, credit_amount numeric, source_module varchar, "
             "source_document_type varchar, source_document_id uuid);"
@@ -136,6 +136,8 @@ def test_the_legacy_reader_and_derivation_end_to_end(engine, legacy):
     assert item["reclass"] == ["10.000000"] and item["journal_1455_credit"] == "20.000000"
     assert report["tie"]["gl_net_credit"] == "74.000000" and report["tie"]["other_net"] == "57.000000"
     assert data.fingerprint["ar_invoice"]["count"] == 2 and data.credit_note_ids == frozenset()
+    gl_fp = data.fingerprint["gl_posted_ledger_line"]
+    assert set(gl_fp) == {"count", "max_id"} and gl_fp["count"] >= 1 and gl_fp["max_id"]
     assert report["items_loadable"] == 1
     with engine.connect() as conn:
         rerun = vx.read_legacy(conn, org, date(2026, 2, 1), [str(invoice)])

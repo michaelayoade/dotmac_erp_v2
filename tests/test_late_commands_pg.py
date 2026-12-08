@@ -628,7 +628,7 @@ def legacy_schema(engine):
             "tax_type varchar(10), tax_collected_account_id uuid);"
             "CREATE TABLE gl.journal_entry (journal_entry_id uuid PRIMARY KEY, organization_id uuid, currency_code varchar(3), "
             "status varchar(10), posting_date date, reversal_journal_id uuid);"
-            "CREATE TABLE gl.posted_ledger_line (line_id uuid PRIMARY KEY, organization_id uuid, journal_entry_id uuid, "
+            "CREATE TABLE gl.posted_ledger_line (ledger_line_id uuid PRIMARY KEY, organization_id uuid, journal_entry_id uuid, "
             "account_id uuid, posting_date date, debit_amount numeric, credit_amount numeric, source_module varchar, "
             "source_document_type varchar, source_document_id uuid);"
             "CREATE TABLE ar.invoice (invoice_id uuid PRIMARY KEY, organization_id uuid, invoice_number varchar, "
