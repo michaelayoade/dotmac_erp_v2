@@ -50,6 +50,8 @@ LEGACY_DDL = (
     "CREATE TABLE tax_code (tax_code_id uuid, organization_id uuid, tax_type text, tax_paid_account_id uuid)",
     "CREATE TABLE posted_ledger_line (journal_entry_id uuid, account_id uuid, debit_amount numeric, "
     "credit_amount numeric)",
+    "CREATE TABLE journal_entry_line (line_id uuid, journal_entry_id uuid, account_id uuid, debit_amount numeric, "
+    "credit_amount numeric)",
     "CREATE TABLE journal_entry (journal_entry_id uuid, source_module text, source_document_type text, "
     "source_document_id uuid, status text)",
 )
@@ -79,7 +81,11 @@ def legacy_factory():
         normal_balance="DEBIT",
         account_org: str | None = None,
         category_org: str | None = None,
+        extra_accounts: tuple[tuple[str, str, str, bool, str | None], ...] = (),
     ) -> str:
+        """``extra_accounts``: (account_id, code, account_type, is_posting_allowed, ledger_table or None). A ledger
+        table of ``posted_ledger_line`` / ``journal_entry_line`` gives that account one legacy line."""
+
         name = f"legacy_f2_{uuid4().hex[:16]}"
         with admin.connect() as c:
             c.exec_driver_sql(f'CREATE DATABASE "{name}"')
@@ -112,6 +118,22 @@ def legacy_factory():
                     nb=normal_balance,
                 ),
             )
+            for acc_id, acc_code, acc_type, acc_allowed, ledger in extra_accounts:
+                c.execute(
+                    sa.text(
+                        "INSERT INTO account VALUES (:a, :o, :code, 'Extra', :t, :c, true, :ip, 'DEBIT', NULL, NULL)"
+                    ),
+                    dict(a=acc_id, o=tenant, code=acc_code, t=acc_type, c=category, ip=acc_allowed),
+                )
+                if ledger == "posted_ledger_line":
+                    c.execute(
+                        sa.text("INSERT INTO posted_ledger_line VALUES (:j, :a, 1, 0)"), dict(j=str(uuid4()), a=acc_id)
+                    )
+                elif ledger == "journal_entry_line":
+                    c.execute(
+                        sa.text("INSERT INTO journal_entry_line VALUES (:l, :j, :a, 1, 0)"),
+                        dict(l=str(uuid4()), j=str(uuid4()), a=acc_id),
+                    )
             c.execute(sa.text("INSERT INTO supplier VALUES (:s, 'Acme Ltd', NULL)"), dict(s=supplier))
             c.execute(
                 sa.text(
@@ -315,3 +337,93 @@ def test_apply_refusal_after_the_chart_failed_to_land_names_the_partial_destinat
     assert _count(engine, INVOICES_T, tenant) == _count(engine, LINES_T, tenant) == 0
     assert _count(engine, ACCOUNTS_T, tenant) == 0
     assert _count(engine, CATEGORIES_T, tenant) >= 1  # the destination is partly populated: documented
+
+
+# ---- T-ACCOUNT-NONPOSTING (register v2638): CONTROL/STATISTICAL accounts that allow posting in v1 ----
+
+
+def _nonposting_chart() -> tuple[tuple[str, str, str, bool, str | None], ...]:
+    """One CONTROL+allowed and one STATISTICAL+allowed (no lines), plus untouched neighbours."""
+
+    return (
+        (str(uuid4()), "1999", "CONTROL", True, None),
+        (str(uuid4()), "9998", "STATISTICAL", True, None),
+        (str(uuid4()), "1998", "CONTROL", False, None),  # already off: not itemised
+        (str(uuid4()), "6098", "POSTING", True, None),  # untouched
+    )
+
+
+def _posting_allowed(engine, account_id: str):
+    return _scalar(engine, "SELECT posting_allowed FROM mod_accounting.accounts WHERE id = :a", a=UUID(account_id).hex)
+
+
+def test_dry_run_trial_has_no_chart_exceptions_and_itemises_the_normalised_accounts(
+    engine, legacy_factory, monkeypatch, tmp_path
+):
+    tenant, fallback = _tenant(engine), str(uuid4())
+    chart = _nonposting_chart()
+    legacy = legacy_factory(tenant, fallback=fallback, extra_accounts=chart)
+    code, receipt = _run(engine, monkeypatch, tmp_path, legacy, tenant, fallback)
+    assert code in (0, 3), code
+    data = json.loads(receipt.read_text())
+    trial = data["transforms"]["fallback_validation"]["trial"]
+    assert trial == {"ok": True, "accounts_landed": 5, "categories_landed": 1, "chart_exceptions": 0}
+    section = data["account_posting_normalised"]
+    assert section["rule"] == "T-ACCOUNT-NONPOSTING"
+    assert section["count"] == 2 and section["by_kind"] == {"CONTROL": 1, "STATISTICAL": 1}
+    assert section["account_codes"] == ["1999", "9998"] and section["withheld_with_ledger_lines"] == []
+    assert len(section["sha256"]) == 64
+    assert data["exceptions"] == []
+    _assert_nothing_written(engine, tenant)
+    # exceptions_sha256 does not cover the section: a chart with no such accounts has the same hash
+    tenant2, fallback2 = _tenant(engine), str(uuid4())
+    plain = legacy_factory(tenant2, fallback=fallback2)
+    (tmp_path / "plain").mkdir()
+    code2, receipt2 = _run(engine, monkeypatch, tmp_path / "plain", plain, tenant2, fallback2)
+    assert code2 in (0, 3), code2
+    assert json.loads(receipt2.read_text())["exceptions_sha256"] == data["exceptions_sha256"]
+
+
+def test_apply_lands_control_and_statistical_accounts_with_posting_disabled(
+    engine, legacy_factory, monkeypatch, tmp_path
+):
+    tenant, fallback = _tenant(engine), str(uuid4())
+    chart = _nonposting_chart()
+    legacy = legacy_factory(tenant, fallback=fallback, extra_accounts=chart)
+    code, receipt = _run(engine, monkeypatch, tmp_path, legacy, tenant, fallback, apply=True)
+    assert code in (0, 3), code
+    data = json.loads(receipt.read_text())
+    assert not data["exceptions"], [(e["source_table"], e["reason"]) for e in data["exceptions"]]
+    assert data["ledger_checks"]["ledger_reports_complete"] is True  # the accounts report is complete
+    control, statistical, control_off, posting = (a[0] for a in chart)
+    assert _posting_allowed(engine, control) is False and _posting_allowed(engine, statistical) is False
+    assert _posting_allowed(engine, control_off) is False and _posting_allowed(engine, posting) is True
+    assert _scalar(engine, "SELECT kind FROM mod_accounting.accounts WHERE id = :a", a=UUID(control).hex) == "CONTROL"
+    assert (
+        _scalar(engine, "SELECT kind FROM mod_accounting.accounts WHERE id = :a", a=UUID(statistical).hex)
+        == "STATISTICAL"
+    )
+    assert data["account_posting_normalised"]["count"] == 2
+    assert data["account_posting_normalised"]["account_codes"] == ["1999", "9998"]
+
+
+@pytest.mark.parametrize("ledger_table", ["posted_ledger_line", "journal_entry_line"])
+def test_guard_an_account_with_a_legacy_line_is_a_named_exception_never_reclassed(
+    engine, legacy_factory, monkeypatch, tmp_path, ledger_table
+):
+    tenant, fallback = _tenant(engine), str(uuid4())
+    clean, with_line = str(uuid4()), str(uuid4())
+    chart = ((clean, "1999", "CONTROL", True, None), (with_line, "1997", "CONTROL", True, ledger_table))
+    legacy = legacy_factory(tenant, fallback=fallback, extra_accounts=chart)
+    code, receipt = _run(engine, monkeypatch, tmp_path, legacy, tenant, fallback, apply=True)
+    assert code in (0, 3), code
+    data = json.loads(receipt.read_text())
+    reasons = [(e["source_table"], e["source_key"], e["reason"]) for e in data["exceptions"]]
+    assert len(reasons) == 1 and reasons[0][1] == with_line, reasons
+    assert "no account_posting_allowed lookup entry" in reasons[0][2]
+    assert data["ledger_checks"]["ledger_reports_complete"] is False and data["ledger_complete"] is False
+    assert _scalar(engine, "SELECT count(*) FROM mod_accounting.accounts WHERE id = :a", a=UUID(with_line).hex) == 0
+    assert _posting_allowed(engine, clean) is False
+    section = data["account_posting_normalised"]
+    assert section["count"] == 1 and section["account_codes"] == ["1999"]
+    assert section["withheld_with_ledger_lines"] == ["1997"]

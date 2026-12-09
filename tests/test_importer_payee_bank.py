@@ -127,7 +127,12 @@ def test_complete_rows_migrate_as_approved_and_incomplete_rows_stay_proposed():
     src, dst = _source(), _dest()
     result = run_mint_step("payee_bank_instructions", src, dst, CTX)
     assert result.refused is None and result.created == 2 and result.existing == 0
-    assert result.details == {"approved": 1, "proposed_incomplete": 1, "supplier_unresolved": 1}
+    assert result.details == {
+        "approved": 1,
+        "proposed_incomplete": 1,
+        "supplier_number_unavailable": 0,
+        "supplier_unresolved": 1,
+    }
     rows = _rows(dst)
     assert set(rows) == {("employee", EMP1), ("supplier", SUP1)}
     employee, supplier = rows[("employee", EMP1)], rows[("supplier", SUP1)]
@@ -227,3 +232,30 @@ def test_rerun_after_revoke_reject_or_supersede_never_remints():
         assert again.refused is None and (again.created, again.existing) == (0, 2)
         assert {r["status"] for r in _rows(dst).values()} == {status}
     assert len(_audit_events(dst)) == 1
+
+
+def test_encrypted_only_supplier_numbers_are_counted_never_valued():
+    """RCA-F2.0-S0D 2.2: a supplier whose bank_details hold only account_number_encrypted mints nothing, but the
+    receipt shows how many (a count; no ids, no values)."""
+
+    src, dst = _source(), _dest()
+    encrypted = json.dumps(
+        {"bank_code": "058", "account_number_encrypted": "gAAAA-not-a-real-token", "account_number_last4": "9999"}
+    )
+    both = json.dumps({"account_number": "1111111111", "account_number_encrypted": "gAAAA-x"})
+    _insert(
+        src,
+        "public.supplier",
+        ("supplier_id", "organization_id", "legal_name", "trading_name", "bank_details"),
+        [
+            ("20000000-0000-4000-8000-000000000005", TENANT, "Enc One", None, encrypted),
+            ("20000000-0000-4000-8000-000000000006", TENANT, "Enc Two", None, encrypted),
+            ("20000000-0000-4000-8000-000000000007", TENANT, "Plain Too", None, both),
+            ("20000000-0000-4000-8000-000000000008", OTHER_TENANT, "Elsewhere", None, encrypted),
+        ],
+    )
+    result = run_mint_step("payee_bank_instructions", src, dst, CTX)
+    assert result.details["supplier_number_unavailable"] == 2  # both-present and other-tenant rows do not count
+    assert result.created == 3  # the plain number of "Plain Too" still mints; the encrypted-only ones do not
+    rendered = json.dumps(result.details) + repr(result.blockers)
+    assert "gAAAA" not in rendered and "9999" not in rendered

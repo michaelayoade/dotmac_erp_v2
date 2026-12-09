@@ -887,6 +887,7 @@ def mint_payee_bank_instructions(source: sa.Connection, dest: sa.Connection, ctx
     }
     candidates: list[dict[str, Any]] = []
     not_imported = 0
+    number_unavailable = 0  # supplier bank_details with only an encrypted number: counted, never decrypted
 
     def _add(kind: str, ref: str, label: str, fields: dict[str, Any], source_ref: str) -> None:
         number = str(fields.get("account_number") or "").strip()
@@ -977,6 +978,8 @@ def mint_payee_bank_instructions(source: sa.Connection, dest: sa.Connection, ctx
         details = _supplier_bank_details(row["bank_details"])
         if not details:
             continue
+        if details.get("account_number_encrypted") and not str(details.get("account_number") or "").strip():
+            number_unavailable += 1
         label = str(row["legal_name"] or "").strip() or str(row["trading_name"] or "").strip()
         _add("supplier", _canon_ref(row["supplier_id"]), label, details, "supplier.bank_details")
     if not_imported:
@@ -992,6 +995,9 @@ def mint_payee_bank_instructions(source: sa.Connection, dest: sa.Connection, ctx
     result.details = {
         "approved": len(approved),
         "proposed_incomplete": len(candidates) - len(approved),
+        # Supplier bank_details holding only account_number_encrypted (no plain account_number): nothing is
+        # minted for them; the count makes the gap visible in the receipt (never values, never ids).
+        "supplier_number_unavailable": number_unavailable,
         # Migrated suppliers with no payables invoice: they cannot receive a new proposal (resolver)
         # until the supplier appears in the payables supplier set.
         "supplier_unresolved": sum(
