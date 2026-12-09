@@ -60,6 +60,90 @@ class CensusError(RuntimeError):
     """The census cannot be formed or does not prove its partition."""
 
 
+class CurrencyRelabelError(CensusError):
+    """A listed currency relabel failed a check (`ar_currency_relabel_invalid:<payment key>:<check>`)."""
+
+
+RELABEL_INVALID = "ar_currency_relabel_invalid"
+
+
+@dataclass(frozen=True)
+class CurrencyRelabel:
+    """One legacy payment treated as the functional currency (the owner's ruling, an explicit run setting)."""
+
+    payment_key: str
+    original_currency: str
+    amount_minor: int
+    functional_currency: str
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "payment_key": self.payment_key,
+            "original_currency": self.original_currency,
+            "amount_minor": self.amount_minor,
+            "functional_currency": self.functional_currency,
+        }
+
+
+def parse_relabel_keys(raw: str | Sequence[str] | None) -> tuple[str, ...]:
+    """A comma-separated setting (or a sequence) as the sorted, de-duplicated tuple of legacy payment keys."""
+
+    items = raw.split(",") if isinstance(raw, str) else list(raw or ())
+    return tuple(sorted({str(i).strip() for i in items if str(i).strip()}))
+
+
+def apply_currency_relabels(
+    invoices: Sequence[Mapping[str, object]],
+    payments: Sequence[Mapping[str, object]],
+    allocations: Sequence[Mapping[str, object]],
+    keys: Sequence[str],
+    functional_currency: str,
+    precision: int = 2,
+) -> tuple[list[Mapping[str, object]], tuple[CurrencyRelabel, ...]]:
+    """Treat each listed legacy payment as `functional_currency`, ONLY when every check holds on the rows read:
+
+    the payment exists; its `exchange_rate` is NULL or exactly 1; `functional_currency_amount` equals `amount`;
+    every allocation targets an invoice whose currency is the functional currency. Any failure, or a listed key
+    that is not found, raises `CurrencyRelabelError` (never skipped). Unlisted rows are untouched.
+    Returns the payments (relabelled copies for the listed keys) and the applied relabels."""
+
+    wanted = parse_relabel_keys(keys)
+    if not wanted:
+        return list(payments), ()
+    by_key = {str(p["payment_id"]): p for p in payments}
+    invoice_currency = {str(i["invoice_id"]): str(i["currency_code"]) for i in invoices}
+
+    def refuse(key: str, check: str) -> CurrencyRelabelError:
+        return CurrencyRelabelError(f"{RELABEL_INVALID}:{key}:{check}")
+
+    applied: list[CurrencyRelabel] = []
+    for key in wanted:
+        pay = by_key.get(key)
+        if pay is None:
+            raise refuse(key, "not_found")
+        rate = pay.get("exchange_rate")
+        try:
+            rate_ok = rate is None or Decimal(str(rate)) == Decimal(1)
+            fx_amount = pay.get("functional_currency_amount")
+            amount_ok = fx_amount is not None and Decimal(str(fx_amount)) == Decimal(str(pay["amount"]))
+        except ArithmeticError:
+            raise refuse(key, "not_numeric") from None
+        if not rate_ok:
+            raise refuse(key, "exchange_rate_not_unity")
+        if not amount_ok:
+            raise refuse(key, "functional_amount_differs")
+        targets = [str(a["invoice_id"]) for a in allocations if str(a["payment_id"]) == key]
+        if any(invoice_currency.get(t) != functional_currency for t in targets):
+            raise refuse(key, "allocation_not_functional")
+        minor = _minor(pay["amount"], precision)
+        if minor is None:
+            raise refuse(key, "amount_not_exact")
+        applied.append(CurrencyRelabel(key, str(pay["currency_code"]), minor, functional_currency))
+    relabelled = {r.payment_key for r in applied}
+    out = [{**p, "currency_code": functional_currency} if str(p["payment_id"]) in relabelled else p for p in payments]
+    return out, tuple(applied)
+
+
 @dataclass(frozen=True)
 class CensusRow:
     kind: str  # invoice | payment
@@ -104,6 +188,7 @@ class ArCensus:
     credit_note_only_partitions: tuple[
         PartitionKey, ...
     ] = ()  # only unapplied credit notes: nothing to carry, no account minted
+    currency_relabels: tuple[CurrencyRelabel, ...] = ()  # the run setting's applied relabels (sha-bound)
 
     def totals(self) -> dict[str, dict[str, dict[str, int]]]:
         """origin -> bucket -> {count, gross_minor, residual_minor} (inexact amounts counted as 0, listed apart)."""
@@ -145,7 +230,11 @@ class ArCensus:
     def receipt(self, account_ids: Mapping[PartitionKey, object] | None = None) -> dict[str, object]:
         """Counts and amounts only (no names): the 0600 census receipt body."""
 
+        relabels = (
+            {"currency_relabels": [r.as_dict() for r in self.currency_relabels]} if self.currency_relabels else {}
+        )
         return {
+            **relabels,
             "kind": "ar-census",
             "snapshot_sha256": self.snapshot_sha256,
             "cutoff": self.cutoff,
@@ -316,8 +405,13 @@ def build_census(
     customer_snapshot: Callable[[str], PartyDocumentSnapshotV1 | None],
     seller: PartyDocumentSnapshotV1,
     precision: int = 2,
+    functional_currency_payment_keys: Sequence[str] = (),
+    functional_currency: str = "NGN",
 ) -> ArCensus:
     """Bucket every legacy invoice and payment exactly once and prove it.
+
+    `functional_currency_payment_keys` (default empty: unchanged) lists legacy payments to be treated as
+    `functional_currency` under `apply_currency_relabels`' checks; the applied relabels are in the census sha.
 
     Row contract (the loader's): invoices carry `posted` (bool, "posted by the cutoff"), `status`,
     `invoice_date`; payments carry `posted`; allocations are already cut off. Missing provenance columns refuse
@@ -325,6 +419,9 @@ def build_census(
     """
 
     cutoff = _as_dt(cutoff)
+    payments, relabels = apply_currency_relabels(
+        invoices, payments, allocations, functional_currency_payment_keys, functional_currency, precision
+    )
     invoices, payments, allocations = normalise_rows(invoices, payments, allocations)
     if not _SHA.fullmatch(snapshot_sha256):
         raise CensusError("snapshot_sha256 must be 64 lowercase hex chars")
@@ -528,9 +625,11 @@ def build_census(
 
     rows = tuple(sorted(out.values(), key=lambda r: (r.kind, r.key)))
     carry_t, excluded_t = tuple(sorted(carry)), tuple(sorted(excluded, key=lambda e: e.partition))
+    relabel_body = {"currency_relabels": [r.as_dict() for r in relabels]} if relabels else {}
     digest = hashlib.sha256(
         _canonical(
             {
+                **relabel_body,  # absent when empty: the sha of a run without the setting is unchanged
                 "domain": "erp.ar-census.v1",
                 "snapshot_sha256": snapshot_sha256,
                 "cutoff": cutoff.isoformat(),
@@ -566,6 +665,7 @@ def build_census(
         digest,
         tuple(sorted(variances, key=lambda v: (v.partition, v.source_key))),
         tuple(sorted(credit_note_only)),
+        relabels,
     )
     prove_partition(census, invoice_ids=seen_invoices, payment_ids=seen_payments, invoices=invoices, payments=payments)
     return census
@@ -620,7 +720,7 @@ LEFT JOIN gl.journal_entry j ON j.journal_entry_id = i.journal_entry_id
 """
 PAYMENT_SQL = """
 SELECT p.payment_id, p.customer_id AS customer_key, p.gross_amount AS amount, p.payment_date, p.reference,
-       p.currency_code, p.status, p.dotmac_sub_id, p.splynx_id,
+       p.currency_code, p.exchange_rate, p.functional_currency_amount, p.status, p.dotmac_sub_id, p.splynx_id,
        (j.journal_entry_id IS NOT NULL AND NOT EXISTS (
             SELECT 1 FROM gl.journal_entry r WHERE r.journal_entry_id = j.reversal_journal_id
               AND r.status IN ('POSTED', 'REVERSED') AND r.posting_date <= :cutoff)) AS posted,
@@ -675,10 +775,14 @@ __all__ = [
     "CensusError",
     "CensusRow",
     "CensusVariance",
+    "CurrencyRelabel",
+    "CurrencyRelabelError",
     "ExcludedPartition",
+    "apply_currency_relabels",
     "build_census",
     "load_legacy_rows",
     "normalise_rows",
+    "parse_relabel_keys",
     "partition_rows",
     "prove_partition",
 ]

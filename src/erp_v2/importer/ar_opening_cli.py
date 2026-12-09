@@ -44,14 +44,13 @@ import sqlalchemy as sa
 from sqlalchemy.orm import Session
 
 from erp_v2.importer import ar_opening_role as role_guard
-from erp_v2.importer.ar_census import CensusError
+from erp_v2.importer.ar_census import CensusError, CurrencyRelabelError, parse_relabel_keys
 from erp_v2.importer.ar_opening_models import TABLE, WRITER_ROLE
 
 FUNCTIONAL_CURRENCY = "NGN"  # P-4/P-7: non-functional AR is refused until ruled on
 ADDRESS_NOT_RECORDED = "Not recorded in legacy ERP"
-CUSTOMER_SQL = (
-    "SELECT customer_id AS customer_key, legal_name, trading_name, dotmac_sub_id FROM customer"  # legacy ERP public
-)
+# v1's table is `ar.customer` (model schema "ar"); the legacy reader's search_path does not include it.
+CUSTOMER_SQL = "SELECT customer_id AS customer_key, legal_name, trading_name, dotmac_sub_id FROM ar.customer"
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -539,6 +538,7 @@ def _load_inputs(args, source_url: str, ar_account_ids=None):
     _require(_sha(Path(args.snapshot_file)) == manifest.snapshot_sha256, "snapshot_digest_mismatch")
     _require(len(manifest.tenant_extent) == 1, "single_tenant_extent_required")
     cutoff = datetime.fromisoformat(args.cutoff)
+    relabel_keys = parse_relabel_keys(getattr(args, "functional_currency_payment_keys", ""))
     engine = _safe_engine(source_url)
     try:
         with engine.connect() as source, source.begin():
@@ -554,7 +554,13 @@ def _load_inputs(args, source_url: str, ar_account_ids=None):
             if ar_account_ids:
                 from erp_v2.importer.ar_attribution import load_gl_rows
 
-                gl_rows = load_gl_rows(source, ar_account_ids, cutoff)
+                gl_rows = load_gl_rows(
+                    source,
+                    ar_account_ids,
+                    cutoff,
+                    relabel_payment_keys=relabel_keys,
+                    functional_currency=args.functional_currency,
+                )
     finally:
         engine.dispose()
     from dotmac_billing.contracts import PartyDocumentSnapshotV1, PostalAddressSnapshotV1
@@ -565,15 +571,27 @@ def _load_inputs(args, source_url: str, ar_account_ids=None):
     )
     _require(bool(seller.legal_name) and bool(seller.address.line_one), "seller_identity_required")
     snapshot = customer_snapshot_from(customers)
-    census = build_census(
-        snapshot_sha256=manifest.snapshot_sha256,
-        cutoff=cutoff,
-        invoices=rows["invoices"],
-        payments=rows["payments"],
-        allocations=rows["allocations"],
-        customer_snapshot=snapshot,
-        seller=seller,
-    )
+    try:
+        census = build_census(
+            snapshot_sha256=manifest.snapshot_sha256,
+            cutoff=cutoff,
+            invoices=rows["invoices"],
+            payments=rows["payments"],
+            allocations=rows["allocations"],
+            customer_snapshot=snapshot,
+            seller=seller,
+            functional_currency_payment_keys=relabel_keys,
+            functional_currency=args.functional_currency,
+        )
+    except CurrencyRelabelError as exc:  # keep the specific code (legacy payment key + failed check), never generic
+        raise OperatorRefusal(str(exc)) from exc
+    if relabel_keys:  # the same relabel for the assembly's payments (the census above already verified it)
+        from erp_v2.importer.ar_census import apply_currency_relabels
+
+        relabelled, _ = apply_currency_relabels(
+            rows["invoices"], rows["payments"], rows["allocations"], relabel_keys, args.functional_currency
+        )
+        rows = {**rows, "payments": relabelled}
     return manifest, rows, customers, census, snapshot, seller, gl_rows
 
 
@@ -672,6 +690,9 @@ def _run(args) -> dict:
         "source_authority_ref": args.source_authority_ref,
         "migration_authority_ref": args.migration_authority_ref,
         "occurred_at": args.occurred_at,
+        "functional_currency_payment_keys": ",".join(
+            parse_relabel_keys(getattr(args, "functional_currency_payment_keys", ""))
+        ),
     }
     engine = _safe_engine(destination_url)
     try:
@@ -769,6 +790,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--coupled-watermark", default="")
     parser.add_argument("--applied-by", default="ar_opening_cli")
     parser.add_argument("--functional-currency", default="NGN", help="currency of journals no document owns")
+    parser.add_argument(
+        "--functional-currency-payment-keys",
+        default="",
+        help="comma-separated legacy payment keys treated as the functional currency (owner ruling; default none: "
+        "any non-functional AR still refuses). Each must pass the relabel checks or the run refuses",
+    )
     return parser
 
 
@@ -796,8 +823,8 @@ def main(argv=None) -> int:
             payload, code = {"refusal": exc.reason}, 2
             if exc.receipt:
                 payload["partial_receipt"] = exc.receipt  # what was admitted before the abort
-        except Exception:
-            payload, code = {"refusal": "ar_opening_command_refused"}, 2
+        except Exception as exc:  # the class name only: no message text, no values
+            payload, code = {"refusal": "ar_opening_command_refused", "error_type": type(exc).__name__}, 2
         json.dump(payload, stream, indent=2, sort_keys=True, default=str)
         stream.write("\n")
         stream.flush()
