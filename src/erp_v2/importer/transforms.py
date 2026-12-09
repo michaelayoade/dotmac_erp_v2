@@ -116,6 +116,30 @@ DEST_ACCOUNT_SQL: Final = (
     "FROM mod_accounting.accounts a JOIN mod_accounting.account_categories c "
     "ON c.tenant_id = a.tenant_id AND c.id = a.category_id"
 )
+# The LEGACY chart in the shape of DEST_ACCOUNT_SQL. The importer lands every legacy account with its own id and
+# organization as tenant (waves36 accounts / account_categories pairings), so on a fresh destination this is the chart
+# the lines will land on. Column names are the pairings' legacy names (renames: posting_allowed <- is_posting_allowed,
+# account_class <- ifrs_category; the category is joined on its PK and organization, as the destination joins on
+# (tenant_id, id)).
+LEGACY_CHART_SQL: Final = (
+    "SELECT a.account_id AS id, a.organization_id AS tenant_id, a.account_code AS code, a.is_active, "
+    "a.is_posting_allowed AS posting_allowed, c.ifrs_category AS legacy_class "
+    "FROM account a JOIN account_category c "
+    "ON c.category_id = a.category_id AND c.organization_id = a.organization_id"
+)
+# Legacy GL category -> module IFRS class: THE closed table of the account_categories pairing
+# (enrolment ``account_class_by_legacy`` returns a copy of this; a test pins both).
+ACCOUNT_CLASS_BY_LEGACY: Final[Mapping[str, str]] = {
+    "ASSETS": "ASSET",
+    "ASSET": "ASSET",
+    "LIABILITIES": "LIABILITY",
+    "LIABILITY": "LIABILITY",
+    "EQUITY": "EQUITY",
+    "REVENUE": "REVENUE",
+    "EXPENSES": "EXPENSE",
+    "EXPENSE": "EXPENSE",
+    "OTHER_COMPREHENSIVE_INCOME": "OTHER_COMPREHENSIVE_INCOME",
+}
 ACCOUNT_SQL: Final = "SELECT account_id, account_code, is_active, is_posting_allowed FROM account"
 
 
@@ -959,6 +983,23 @@ def destination_chart(rows: Iterable[Mapping[str, object]]) -> dict[str, DestAcc
     }
 
 
+def projected_chart(rows: Iterable[Mapping[str, object]]) -> list[dict[str, object]]:
+    """``LEGACY_CHART_SQL`` rows -> ``DEST_ACCOUNT_SQL``-shaped rows (the chart the import will land). The class goes
+    through the same closed table as the categories pairing; an unmapped class stays None, so it is never EXPENSE."""
+
+    return [
+        {
+            "id": r["id"],
+            "tenant_id": r["tenant_id"],
+            "code": r.get("code"),
+            "is_active": r.get("is_active"),
+            "posting_allowed": r.get("posting_allowed"),
+            "account_class": ACCOUNT_CLASS_BY_LEGACY.get(str(r.get("legacy_class"))),
+        }
+        for r in rows
+    ]
+
+
 def build_transforms(
     rows: Sequence[Mapping[str, object]],
     ledger_rows: Iterable[Mapping[str, object]],
@@ -1059,14 +1100,26 @@ def _header_changed(outcome: InvoiceOutcome, facts: InvoiceFacts) -> bool:
     )
 
 
+def read_destination_chart(destination: sa.Connection) -> list[dict[str, Any]]:
+    """The destination chart rows (``DEST_ACCOUNT_SQL``), read-only."""
+
+    return [dict(r) for r in destination.execute(sa.text(DEST_ACCOUNT_SQL)).mappings()]
+
+
 def read_and_build(
     source: sa.Connection,
     params: TransformParams,
     destination: sa.Connection,
     binding: Mapping[str, str] | None = None,
+    *,
+    project_legacy_chart: bool = False,
 ) -> TransformBuild:
     """Read the legacy snapshot (read-only, legacy names via the search_path) and the destination chart (read-only),
-    and build the transforms."""
+    and build the transforms.
+
+    ``project_legacy_chart``: the destination chart does not exist yet because this very run lands it (chart specs in
+    the batch). The fallback is then judged, with the SAME rules, on the projection of the legacy chart, overlaid by
+    whatever the destination already holds (destination wins). The caller re-judges it on the landed chart."""
 
     # Refuse on a missing declared input before reading anything.
     if params.fallback_expense_account is None:
@@ -1077,6 +1130,13 @@ def read_and_build(
     def rows(sql: str) -> list[dict[str, Any]]:
         return [dict(r) for r in source.execute(sa.text(sql)).mappings()]
 
+    destination_rows = read_destination_chart(destination)
+    if project_legacy_chart:
+        try:
+            legacy_rows = rows(LEGACY_CHART_SQL)
+        except sa.exc.SQLAlchemyError as exc:
+            raise TransformParamsError("fallback_expense_account_legacy_chart_unreadable") from exc
+        destination_rows = [*projected_chart(legacy_rows), *destination_rows]
     return build_transforms(
         rows(INVOICE_LINE_SQL),
         rows(LEDGER_DEBIT_SQL),
@@ -1086,12 +1146,14 @@ def read_and_build(
         rows(LINE_ITEM_SQL),
         rows(ACCOUNT_SQL),
         params,
-        [dict(r) for r in destination.execute(sa.text(DEST_ACCOUNT_SQL)).mappings()],
+        destination_rows,
         binding,
     )
 
 
 __all__ = [
+    "ACCOUNT_CLASS_BY_LEGACY",
+    "LEGACY_CHART_SQL",
     "PARAM_FALLBACK_EXPENSE",
     "PARAM_UNPOSTED_WHT",
     "REFUSAL_KEY",
@@ -1113,6 +1175,8 @@ __all__ = [
     "canonical_digest",
     "destination_chart",
     "legacy_account_facts",
+    "projected_chart",
     "read_and_build",
+    "read_destination_chart",
     "transform_invoice",
 ]

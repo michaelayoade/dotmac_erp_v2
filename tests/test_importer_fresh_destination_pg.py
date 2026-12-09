@@ -1,0 +1,317 @@
+"""F2 on a FRESH destination, on real PostgreSQL (hosted CI only: ERP_TEST_POSTGRES_URL via the shared fixture).
+
+The destination is a freshly migrated schema with no chart. The legacy snapshot is a separate database holding the
+chart (with the fallback expense account), one supplier invoice and one line with no expense account. ``execute``
+runs the real specs for the chart and the payables, in the real order, through the real CLI. The fallback is judged on
+the legacy chart projection before any write and again on the landed destination chart; every bad fallback is a named
+refusal before any write.
+"""
+
+import json
+import os
+from uuid import UUID, uuid4
+
+import pytest
+import sqlalchemy as sa
+from test_posting_bridge_pg import engine as _bridge_engine  # noqa: F401  (hosted-Postgres fixture)
+
+from erp_v2.importer import cli
+from erp_v2.importer.transforms import T_EXP_FALLBACK
+from erp_v2.importer.waves36 import build_specs
+
+ACCOUNTS_T, CATEGORIES_T = "mod_accounting.accounts", "mod_accounting.account_categories"
+INVOICES_T, LINES_T = "mod_payables.supplier_invoices", "mod_payables.supplier_invoice_lines"
+RUN_DESTINATIONS = frozenset({ACCOUNTS_T, CATEGORIES_T, INVOICES_T, LINES_T})
+
+MANIFEST = {
+    "snapshot_sha256": "a" * 64,
+    "source_database": "legacy_snapshot_20261208",
+    "destination_database": "erp_v2_candidate",
+    "candidate_revision": "deadbeef",
+}
+
+LEGACY_DDL = (
+    "CREATE TABLE organization (organization_id uuid, organization_code text, legal_name text, trading_name text, "
+    "is_active boolean, functional_currency_code text)",
+    "CREATE TABLE account_category (category_id uuid, organization_id uuid, category_code text, "
+    "category_name text, ifrs_category text)",
+    "CREATE TABLE account (account_id uuid, organization_id uuid, account_code text, account_name text, "
+    "account_type text, category_id uuid, is_active boolean, is_posting_allowed boolean, normal_balance text, "
+    "subledger_type text, deferral_pair_account_id uuid)",
+    "CREATE TABLE supplier (supplier_id uuid, legal_name text, trading_name text)",
+    "CREATE TABLE supplier_invoice (invoice_id uuid, organization_id uuid, supplier_id uuid, invoice_number text, "
+    "supplier_invoice_number text, invoice_date date, received_date date, due_date date, currency_code text, "
+    "exchange_rate numeric, ap_control_account_id uuid, subtotal numeric, tax_amount numeric, total_amount numeric, "
+    "status text, journal_entry_id uuid, submitted_by_user_id uuid, approved_by_user_id uuid)",
+    "CREATE TABLE supplier_invoice_line (line_id uuid, invoice_id uuid, organization_id uuid, line_number integer, "
+    "description text, quantity numeric, unit_price numeric, line_amount numeric, tax_amount numeric, "
+    "expense_account_id uuid, tax_code_id uuid, item_id uuid, cost_center_id uuid, project_id uuid, "
+    "segment_id uuid, created_at timestamptz)",
+    "CREATE TABLE tax_code (tax_code_id uuid, organization_id uuid, tax_type text, tax_paid_account_id uuid)",
+    "CREATE TABLE posted_ledger_line (journal_entry_id uuid, account_id uuid, debit_amount numeric, "
+    "credit_amount numeric)",
+    "CREATE TABLE journal_entry (journal_entry_id uuid, source_module text, source_document_type text, "
+    "source_document_id uuid, status text)",
+)
+
+
+@pytest.fixture(scope="module")
+def engine(_bridge_engine):  # noqa: F811
+    return _bridge_engine
+
+
+@pytest.fixture
+def legacy_factory():
+    """Creates throwaway legacy databases (separate from the destination); drops them afterwards."""
+
+    admin_url = sa.make_url(os.environ["ERP_TEST_POSTGRES_URL"])
+    admin = sa.create_engine(admin_url, isolation_level="AUTOCOMMIT")
+    created: list[str] = []
+
+    def make(
+        tenant: str,
+        *,
+        fallback: str,
+        code="6099",
+        active=True,
+        postable=True,
+        klass="EXPENSES",
+        normal_balance="DEBIT",
+        account_org: str | None = None,
+        category_org: str | None = None,
+    ) -> str:
+        name = f"legacy_f2_{uuid4().hex[:16]}"
+        with admin.connect() as c:
+            c.exec_driver_sql(f'CREATE DATABASE "{name}"')
+        created.append(name)
+        legacy = sa.create_engine(admin_url.set(database=name))
+        category, supplier, invoice, line = (str(uuid4()) for _ in range(4))
+        with legacy.begin() as c:
+            for stmt in LEGACY_DDL:
+                c.exec_driver_sql(stmt)
+            c.execute(
+                sa.text("INSERT INTO organization VALUES (:o, :code, 'Acme', NULL, true, 'NGN')"),
+                dict(o=tenant, code=f"org{tenant.replace('-', '')[:16]}"),
+            )
+            c.execute(
+                sa.text("INSERT INTO account_category VALUES (:c, :o, 'EXP', 'Expenses', :k)"),
+                dict(c=category, o=category_org or tenant, k=klass),
+            )
+            c.execute(
+                sa.text(
+                    "INSERT INTO account VALUES (:a, :o, :code, 'Other Expenses', 'POSTING', :c, :ia, :ip, :nb, "
+                    "NULL, NULL)"
+                ),
+                dict(
+                    a=fallback,
+                    o=account_org or tenant,
+                    code=code,
+                    c=category,
+                    ia=active,
+                    ip=postable,
+                    nb=normal_balance,
+                ),
+            )
+            c.execute(sa.text("INSERT INTO supplier VALUES (:s, 'Acme Ltd', NULL)"), dict(s=supplier))
+            c.execute(
+                sa.text(
+                    "INSERT INTO supplier_invoice VALUES (:i, :o, :s, 'INV-1', 'SUP-1', '2026-01-10', '2026-01-11', "
+                    "'2026-02-10', 'NGN', 1, :ap, 30, 0, 30, 'DRAFT', NULL, NULL, NULL)"
+                ),
+                dict(i=invoice, o=tenant, s=supplier, ap=str(uuid4())),
+            )
+            c.execute(
+                sa.text(
+                    "INSERT INTO supplier_invoice_line VALUES (:l, :i, :o, 1, 'Goods', 1, 30, 30, 0, NULL, NULL, "
+                    "NULL, NULL, NULL, NULL, now())"
+                ),
+                dict(l=line, i=invoice, o=tenant),
+            )
+        legacy.dispose()
+        return admin_url.set(database=name).render_as_string(hide_password=False)
+
+    try:
+        yield make
+    finally:
+        with admin.connect() as c:
+            for name in created:
+                c.exec_driver_sql(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+        admin.dispose()
+
+
+def _tenant(engine) -> str:
+    """A fresh tenant id. The destination has NO tenant row: ``--mint`` creates it (pre-mint) inside the run."""
+
+    return str(uuid4())
+
+
+def _count(engine, table: str, tenant: str) -> int:
+    with engine.connect() as c:
+        return int(
+            c.scalar(
+                sa.text(f"SELECT count(*) FROM {table} WHERE tenant_id = :t"),  # noqa: S608
+                {"t": UUID(tenant).hex},
+            )
+        )
+
+
+def _run(engine, monkeypatch, tmp_path, legacy_dsn: str, tenant: str, fallback: str, *, apply: bool = False):
+    real_build_specs = build_specs
+    # Only the chart and the payables pairings: the real specs, the real ordering, the real destination tables.
+    monkeypatch.setattr(
+        cli,
+        "build_specs",
+        lambda present, cols, dest: real_build_specs(
+            tuple(p for p in present if p.destination in RUN_DESTINATIONS), cols, dest
+        ),
+    )
+    manifest = tmp_path / "m.json"
+    manifest.write_text(json.dumps({**MANIFEST, "tenant_extent": [tenant]}))
+    params = tmp_path / "p.json"
+    params.write_text(json.dumps({"import.fallback_expense_account": fallback}))
+    # The post-mints read legacy payroll/tax/bank tables this fixture does not carry; they are not under test.
+    monkeypatch.setattr(cli, "EXECUTE_POST_MINTS", ())
+    monkeypatch.setenv("ERP_IMPORT_APPROVED", "1")
+    monkeypatch.setenv("ERP_IMPORT_APPLY_OK", "1")
+    monkeypatch.setenv("LEGACY_DATABASE_URL", legacy_dsn)
+    monkeypatch.setenv("MIGRATION_DATABASE_URL", engine.url.render_as_string(hide_password=False))
+    receipt = tmp_path / "r.json"
+    code = cli.main(
+        [
+            "execute",
+            "--manifest",
+            str(manifest),
+            "--receipt",
+            str(receipt),
+            "--import-params-json",
+            str(params),
+            "--mint",
+            *(["--apply"] if apply else []),
+        ]
+    )
+    return code, receipt
+
+
+def _assert_nothing_written(engine, tenant: str) -> None:
+    for table in (ACCOUNTS_T, CATEGORIES_T, INVOICES_T, LINES_T):
+        assert _count(engine, table, tenant) == 0, table
+
+
+def test_fresh_destination_accepts_a_fallback_from_the_legacy_chart_and_rechecks_it_on_the_landed_chart(
+    engine, legacy_factory, monkeypatch, tmp_path
+):
+    tenant, fallback = _tenant(engine), str(uuid4())
+    _assert_nothing_written(engine, tenant)  # fresh: the destination chart is empty
+    legacy = legacy_factory(tenant, fallback=fallback)
+    code, receipt = _run(engine, monkeypatch, tmp_path, legacy, tenant, fallback)
+    assert code in (0, 3), code  # never a refusal (2) and never a traceback
+    data = json.loads(receipt.read_text())
+    transforms = data["transforms"]
+    assert transforms["ran"] is True
+    assert transforms["fallback_validation"] == {
+        "pre_write": "legacy_projection",
+        "post_chart": "trial_landing",
+        "trial": {"ok": True, "accounts_landed": 1, "categories_landed": 1, "chart_exceptions": 0},
+    }
+    assert transforms["parity"]["landed_on_fallback"] == 1
+    side = tmp_path / transforms["itemised_file"]
+    (bridge,) = [b for b in json.loads(side.read_text())["bridge_lines"] if b["rule"] == T_EXP_FALLBACK]
+    assert bridge["v2_account"] == fallback  # the NULL-expense line lands on the fallback
+    assert data["exceptions"] == []  # chart, invoice and line all landed (dry run: rolled back)
+    _assert_nothing_written(engine, tenant)
+
+
+@pytest.mark.parametrize(
+    ("legacy", "problem"),
+    [
+        (dict(active=False), "account_inactive_or_not_postable"),
+        (dict(postable=False), "account_inactive_or_not_postable"),
+        (dict(code="2000"), "expense_account_is_control"),
+        (dict(code="1455"), "expense_account_is_tax_role"),
+        (dict(klass="ASSETS"), "account_not_expense_class"),
+        (dict(account_org="OTHER"), "account_other_tenant"),
+        (dict(category_org="OTHER"), "account_unknown"),
+        (dict(unknown=True), "account_unknown"),
+    ],
+)
+def test_a_bad_legacy_fallback_is_a_named_refusal_before_any_write(
+    engine, legacy_factory, monkeypatch, tmp_path, capsys, legacy, problem
+):
+    tenant, fallback = _tenant(engine), str(uuid4())
+    options = dict(legacy)
+    if options.pop("unknown", False):
+        declared = str(uuid4())  # the declared fallback is not in the legacy chart at all
+    else:
+        declared = fallback
+    other_org = str(uuid4())
+    if options.get("account_org") == "OTHER":
+        options["account_org"] = options["category_org"] = other_org  # the whole legacy chart is another organization's
+    if options.get("category_org") == "OTHER":
+        options["category_org"] = other_org  # the account's category belongs to another organization
+    dsn = legacy_factory(tenant, fallback=fallback, **options)
+    code, receipt = _run(engine, monkeypatch, tmp_path, dsn, tenant, declared)
+    assert code == 2
+    err = capsys.readouterr().err
+    assert f"fallback_expense_account_invalid:{problem}" in err and "nothing written" in err
+    assert not receipt.exists()
+    _assert_nothing_written(engine, tenant)
+
+
+def test_a_fallback_the_chart_import_cannot_land_is_a_named_refusal_not_a_traceback(
+    engine, legacy_factory, monkeypatch, tmp_path, capsys
+):
+    """The legacy row passes the projection but the accounts spec row-exceptions it (invalid normal balance), so the
+    chart does not hold it: the dry run's trial landing refuses, by name, and everything rolls back."""
+
+    tenant, fallback = _tenant(engine), str(uuid4())
+    dsn = legacy_factory(tenant, fallback=fallback, normal_balance="SIDEWAYS")
+    code, receipt = _run(engine, monkeypatch, tmp_path, dsn, tenant, fallback)
+    assert code == 2
+    err = capsys.readouterr().err
+    assert "fallback_expense_account_invalid:account_unknown" in err and "Traceback" not in err
+    assert "dry run, rolled back" in err
+    assert not receipt.exists()
+    _assert_nothing_written(engine, tenant)
+
+
+def _scalar(engine, sql: str, **params):
+    with engine.connect() as c:
+        return c.scalar(sa.text(sql), params)
+
+
+def test_fresh_apply_lands_the_chart_then_the_fallback_line(engine, legacy_factory, monkeypatch, tmp_path):
+    tenant, fallback = _tenant(engine), str(uuid4())
+    legacy = legacy_factory(tenant, fallback=fallback)
+    code, receipt = _run(engine, monkeypatch, tmp_path, legacy, tenant, fallback, apply=True)
+    assert code in (0, 3), code
+    data = json.loads(receipt.read_text())
+    assert not data["exceptions"], [(e["source_table"], e["reason"]) for e in data["exceptions"]]
+    validation = data["transforms"]["fallback_validation"]
+    assert validation == {"pre_write": "legacy_projection", "post_chart": "destination", "trial": None}
+    assert _scalar(engine, "SELECT count(*) FROM mod_accounting.accounts WHERE id = :a", a=UUID(fallback).hex) == 1
+    ref = _scalar(
+        engine,
+        "SELECT posting_account_ref FROM mod_payables.supplier_invoice_lines WHERE tenant_id = :t",
+        t=UUID(tenant).hex,
+    )
+    assert UUID(ref) == UUID(fallback)
+
+
+def test_apply_refusal_after_the_chart_failed_to_land_names_the_partial_destination(
+    engine, legacy_factory, monkeypatch, tmp_path, capsys
+):
+    """An apply has no trial: the SIDEWAYS account row is rejected by the destination CHECK, the post-chart judgement
+    refuses before any payables write, and the message names what is already committed."""
+
+    tenant, fallback = _tenant(engine), str(uuid4())
+    dsn = legacy_factory(tenant, fallback=fallback, normal_balance="SIDEWAYS")
+    code, receipt = _run(engine, monkeypatch, tmp_path, dsn, tenant, fallback, apply=True)
+    assert code == 2
+    err = capsys.readouterr().err
+    assert "fallback_expense_account_invalid:account_unknown" in err and "Traceback" not in err
+    for named in ("already committed", CATEGORIES_T, "kernel_tenants", "start a new run from F0"):
+        assert named in err, named
+    assert not receipt.exists()
+    assert _count(engine, INVOICES_T, tenant) == _count(engine, LINES_T, tenant) == 0
+    assert _count(engine, ACCOUNTS_T, tenant) == 0
+    assert _count(engine, CATEGORIES_T, tenant) >= 1  # the destination is partly populated: documented
