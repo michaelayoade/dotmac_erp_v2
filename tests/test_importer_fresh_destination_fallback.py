@@ -35,7 +35,16 @@ INVOICE, LINE = uid(9001), uid(9101)
 
 
 def _legacy(
-    tmp_path, *, code="5999", active=1, postable=1, klass="EXPENSES", org=TENANT, account=FALLBACK, category_org=None
+    tmp_path,
+    *,
+    code="5999",
+    active=1,
+    postable=1,
+    klass="EXPENSES",
+    org=TENANT,
+    account=FALLBACK,
+    category_org=None,
+    kind="POSTING",
 ):
     """A sqlite legacy snapshot with one unposted invoice whose only line has NO expense account."""
 
@@ -48,7 +57,7 @@ def _legacy(
             "expense_account_id TEXT, tax_code_id TEXT, item_id TEXT)",
             "CREATE TABLE tax_code (tax_code_id TEXT, organization_id TEXT, tax_type TEXT, tax_paid_account_id TEXT)",
             "CREATE TABLE account (account_id TEXT, organization_id TEXT, account_code TEXT, category_id TEXT, "
-            "deferral_pair_account_id TEXT, is_active INTEGER, is_posting_allowed INTEGER)",
+            "deferral_pair_account_id TEXT, is_active INTEGER, is_posting_allowed INTEGER, account_type TEXT)",
             "CREATE TABLE account_category (category_id TEXT, organization_id TEXT, category_code TEXT, "
             "category_name TEXT, ifrs_category TEXT)",
             "CREATE TABLE posted_ledger_line (journal_entry_id TEXT, account_id TEXT, debit_amount TEXT, "
@@ -70,8 +79,8 @@ def _legacy(
             dict(c=CATEGORY, o=category_org or org, k=klass),
         )
         c.execute(
-            sa.text("INSERT INTO account VALUES (:a, :o, :code, :c, NULL, :ia, :ip)"),
-            dict(a=account, o=org, code=code, c=CATEGORY, ia=active, ip=postable),
+            sa.text("INSERT INTO account VALUES (:a, :o, :code, :c, NULL, :ia, :ip, :k)"),
+            dict(a=account, o=org, code=code, c=CATEGORY, ia=active, ip=postable, k=kind),
         )
     return engine
 
@@ -129,6 +138,9 @@ def test_without_the_projection_the_destination_only_rule_still_refuses(tmp_path
     [
         (dict(active=0), "account_inactive_or_not_postable"),
         (dict(postable=0), "account_inactive_or_not_postable"),
+        # T-ACCOUNT-NONPOSTING: a CONTROL/STATISTICAL account lands with posting off, so it cannot be the fallback
+        (dict(kind="CONTROL"), "account_inactive_or_not_postable"),
+        (dict(kind="STATISTICAL"), "account_inactive_or_not_postable"),
         (dict(code="2000"), "expense_account_is_control"),
         (dict(code="2040"), "expense_account_is_control"),
         (dict(code="1410"), "expense_account_is_control"),
@@ -176,7 +188,7 @@ def test_the_legacy_chart_sql_uses_the_pairings_legacy_column_names():
     accounts = next(p for p in WAVE3_PAIRINGS if p.destination == ACCOUNTS_T)
     categories = next(p for p in WAVE3_PAIRINGS if p.destination == CATEGORIES_T)
     assert accounts.lookups["posting_allowed"] == ("account_posting_allowed", "id", "posting_allowed")
-    assert "a.is_posting_allowed" in LEGACY_CHART_SQL
+    assert "a.is_posting_allowed" in LEGACY_CHART_SQL and "a.account_type" in LEGACY_CHART_SQL
     assert categories.renames["account_class"] == "ifrs_category" and "c.ifrs_category" in LEGACY_CHART_SQL
 
 

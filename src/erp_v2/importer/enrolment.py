@@ -29,7 +29,6 @@ agnostic; the tenant extent still bounds which source rows import.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import posixpath
 import re
@@ -62,6 +61,7 @@ from erp_v2.importer.transforms import (
     read_and_build,
     read_destination_chart,
 )
+from erp_v2.migration_ledger.common import canonical_sha
 
 
 class MapConflict(ValueError):
@@ -247,8 +247,7 @@ def account_posting_receipt(reading: AccountPostingReading) -> dict[str, Any]:
         "account_codes": sorted(code for code, _kind in reading.normalised),
         "withheld_with_ledger_lines": sorted(code for code, _kind in reading.withheld),
     }
-    canonical = json.dumps(body, sort_keys=True, separators=(",", ":"))
-    return {**body, "sha256": hashlib.sha256(canonical.encode()).hexdigest()}
+    return {**body, "sha256": canonical_sha(body)}
 
 
 def _pay_component_kind_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
