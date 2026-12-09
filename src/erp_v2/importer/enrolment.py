@@ -29,11 +29,13 @@ agnostic; the tenant extent still bounds which source rows import.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import posixpath
 import re
 import uuid
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any, Final
 
@@ -184,6 +186,69 @@ def _account_class_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict
     # the production snapshot at Gate 4). The table lives in transforms.py
     # so the legacy-chart projection of the fallback check uses the same one.
     return dict(ACCOUNT_CLASS_BY_LEGACY)
+
+
+@dataclass(frozen=True)
+class AccountPostingReading:
+    """What the legacy chart says about posting (T-ACCOUNT-NONPOSTING). Source-only, read once per call."""
+
+    values: dict[Any, dict[str, Any]]  # account id -> {"posting_allowed": bool}; guarded/NULL accounts have no entry
+    normalised: tuple[tuple[str, str], ...]  # (account_code, legacy kind): allowed in v1, land with posting off
+    withheld: tuple[tuple[str, str], ...]  # same change but with legacy ledger lines: no entry, a named exception
+
+
+def read_account_posting(source: sa.Connection) -> AccountPostingReading:
+    """``posting_allowed`` = legacy ``is_posting_allowed`` AND ``account_type`` = POSTING (the module CHECK
+    ``kind = 'POSTING' OR posting_allowed = false``). An account whose value would CHANGE (allowed, not POSTING) and
+    that any legacy journal or posted ledger line references gets NO entry: it becomes a named row exception and is
+    never silently re-classed with ledger evidence on it. A NULL ``is_posting_allowed`` also gets no entry."""
+
+    referenced: set[Any] = set()
+    for table in ("posted_ledger_line", "journal_entry_line"):
+        for (account_id,) in source.execute(sa.text(f"SELECT DISTINCT account_id FROM {table}")):  # noqa: S608
+            referenced.add(_norm(account_id))
+    values: dict[Any, dict[str, Any]] = {}
+    normalised: list[tuple[str, str]] = []
+    withheld: list[tuple[str, str]] = []
+    rows = source.execute(
+        sa.text("SELECT account_id, account_code, account_type, is_posting_allowed FROM account")
+    ).mappings()
+    for row in rows:
+        key = _norm(row["account_id"])
+        if key is None or row["is_posting_allowed"] is None:
+            continue
+        kind = str(row["account_type"])
+        legacy_allowed = bool(row["is_posting_allowed"])
+        changed = legacy_allowed and kind != "POSTING"
+        if changed and key in referenced:
+            withheld.append((str(row["account_code"]), kind))
+            continue
+        _put(values, "account_posting_allowed", key, {"posting_allowed": legacy_allowed and kind == "POSTING"})
+        if changed:
+            normalised.append((str(row["account_code"]), kind))
+    return AccountPostingReading(values, tuple(sorted(normalised)), tuple(sorted(withheld)))
+
+
+def _account_posting_allowed(source: sa.Connection, dest: sa.Connection) -> dict[Any, dict[str, Any]]:
+    return read_account_posting(source).values
+
+
+def account_posting_receipt(reading: AccountPostingReading) -> dict[str, Any]:
+    """Receipt section ``account_posting_normalised``: counts and chart codes only (no names, no amounts). Evidence
+    for the opening plan; NOT part of exceptions_sha256 (these rows land)."""
+
+    by_kind: dict[str, int] = {}
+    for _code, kind in reading.normalised:
+        by_kind[kind] = by_kind.get(kind, 0) + 1
+    body: dict[str, Any] = {
+        "rule": "T-ACCOUNT-NONPOSTING",
+        "count": len(reading.normalised),
+        "by_kind": dict(sorted(by_kind.items())),
+        "account_codes": sorted(code for code, _kind in reading.normalised),
+        "withheld_with_ledger_lines": sorted(code for code, _kind in reading.withheld),
+    }
+    canonical = json.dumps(body, sort_keys=True, separators=(",", ":"))
+    return {**body, "sha256": hashlib.sha256(canonical.encode()).hexdigest()}
 
 
 def _pay_component_kind_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
@@ -1035,6 +1100,7 @@ MAP_BUILDERS: Final[Mapping[str, Any]] = {
     "asset_kind": _asset_kind,
     "bid_scores": _bid_scores,
     "account_class_by_legacy": _account_class_by_legacy,
+    "account_posting_allowed": _account_posting_allowed,
     "attendance_status_by_legacy": _attendance_status_by_legacy,
     "form_version_status_by_legacy": _form_version_status_by_legacy,
     "legacy_lowercase_status": _legacy_lowercase_status,
@@ -1272,9 +1338,12 @@ __all__ = [
     "CHART_TABLES",
     "MAP_BUILDERS",
     "MAP_DESTINATION_DEPENDENCIES",
+    "AccountPostingReading",
     "EnrolmentMaps",
     "MapConflict",
+    "account_posting_receipt",
     "destination_dependencies",
+    "read_account_posting",
     "required_maps",
     "unbuilt_maps",
 ]

@@ -175,7 +175,8 @@ def test_the_class_table_is_the_one_of_the_categories_pairing():
 def test_the_legacy_chart_sql_uses_the_pairings_legacy_column_names():
     accounts = next(p for p in WAVE3_PAIRINGS if p.destination == ACCOUNTS_T)
     categories = next(p for p in WAVE3_PAIRINGS if p.destination == CATEGORIES_T)
-    assert accounts.renames["posting_allowed"] == "is_posting_allowed" and "a.is_posting_allowed" in LEGACY_CHART_SQL
+    assert accounts.lookups["posting_allowed"] == ("account_posting_allowed", "id", "posting_allowed")
+    assert "a.is_posting_allowed" in LEGACY_CHART_SQL
     assert categories.renames["account_class"] == "ifrs_category" and "c.ifrs_category" in LEGACY_CHART_SQL
 
 

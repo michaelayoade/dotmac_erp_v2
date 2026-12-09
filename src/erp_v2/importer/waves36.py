@@ -71,9 +71,10 @@ WAVE3_PAIRINGS: Final[tuple[Pairing, ...]] = (
     Pairing(
         "mod_accounting.accounts",
         "public.account",
-        renames={"posting_allowed": "is_posting_allowed"},
-        note="legacy CONTROL/STATISTICAL accounts with posting allowed "
-        "violate the module invariant - named exceptions (16 live)",
+        lookups={"posting_allowed": ("account_posting_allowed", "id", "posting_allowed")},
+        note="legacy CONTROL/STATISTICAL accounts with posting allowed and no ledger lines land with "
+        "posting_allowed=false (T-ACCOUNT-NONPOSTING, itemised in the receipt); with ledger lines they are "
+        "named exceptions",
     ),
     Pairing(
         "mod_accounting.account_categories",

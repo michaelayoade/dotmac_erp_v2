@@ -41,7 +41,14 @@ from erp_v2.importer.destination_guard import (
     take_import_lock,
 )
 from erp_v2.importer.e2 import E2_PAIRINGS, FLEET_PAIRINGS, LEASE_PAIRINGS, PUBLIC_SECTOR_PAIRINGS
-from erp_v2.importer.enrolment import CHART_TABLES, EnrolmentMaps, required_maps, unbuilt_maps
+from erp_v2.importer.enrolment import (
+    CHART_TABLES,
+    EnrolmentMaps,
+    account_posting_receipt,
+    read_account_posting,
+    required_maps,
+    unbuilt_maps,
+)
 from erp_v2.importer.history_cutoff import (
     CLASS_STRADDLE,
     CLASS_SUBKOBO,
@@ -1161,6 +1168,12 @@ def cmd_execute(args: argparse.Namespace) -> int:
             )
             raise CliRefusal(f"{exc.code}: {PARAMS_HINT}; {where}") from exc
         tax_account_classes = enrolment.tax_account_classes()
+        # T-ACCOUNT-NONPOSTING evidence: only when this run lands the accounts spec. Counts and codes only.
+        account_posting_section = (
+            account_posting_receipt(read_account_posting(source_conn))
+            if "mod_accounting.accounts" in executable_destinations
+            else None
+        )
         if mint_context is not None:
             # Non-map-feeding mints run after the specs so every parent
             # row they reference is imported (same caller transaction;
@@ -1312,6 +1325,8 @@ def cmd_execute(args: argparse.Namespace) -> int:
         ],
         "enrolment_maps_built": dict(result.enrolment_maps),
         "tax_account_classes": tax_account_classes,
+        # Not part of exceptions_sha256: these rows land (posting disabled). Evidence for the opening plan.
+        "account_posting_normalised": account_posting_section,
         "transforms": transforms_section,
         "mints": [_mint_dict(m) for m in (*result.mints, *post_mints)],
         "transitions": [
