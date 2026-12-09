@@ -636,7 +636,8 @@ def legacy_schema(engine):
             "tax_amount numeric, total_amount numeric, balance_due numeric, status varchar, "
             "invoice_type varchar DEFAULT 'STANDARD', dotmac_sub_id text, splynx_id text, journal_entry_id uuid);"
             "CREATE TABLE ar.customer_payment (payment_id uuid PRIMARY KEY, organization_id uuid, customer_id text, "
-            "gross_amount numeric, payment_date date, reference varchar, currency_code varchar(3), status varchar, "
+            "gross_amount numeric, payment_date date, reference varchar, currency_code varchar(3), "
+            "exchange_rate numeric, functional_currency_amount numeric, status varchar, "
             "dotmac_sub_id text, splynx_id text, journal_entry_id uuid);"
             "CREATE TABLE ar.invoice_line (line_id uuid PRIMARY KEY, invoice_id uuid, line_number int, tax_code_id uuid, "
             "tax_amount numeric);"
@@ -644,7 +645,7 @@ def legacy_schema(engine):
             "base_amount numeric, tax_rate numeric, tax_amount numeric, sequence int);"
             "CREATE TABLE ar.payment_allocation (allocation_id uuid PRIMARY KEY, payment_id uuid, invoice_id uuid, "
             "allocated_amount numeric, discount_taken numeric, write_off_amount numeric, allocation_date date);"
-            "CREATE TABLE legacy_c.customer (customer_id text, legal_name text, trading_name text, dotmac_sub_id text)"
+            "CREATE TABLE ar.customer (customer_id text, legal_name text, trading_name text, dotmac_sub_id text)"
         )
     yield
     with engine.begin() as conn:
@@ -653,7 +654,7 @@ def legacy_schema(engine):
 
 
 def legacy_engine(engine):
-    return sa.create_engine(engine.url, connect_args={"options": "-c search_path=legacy_c,public"})
+    return sa.create_engine(engine.url)  # the default search_path: legacy tables are schema-qualified
 
 
 def seed_legacy(engine, org, customer, invoice_id, note_id=None):
@@ -675,7 +676,7 @@ def seed_legacy(engine, org, customer, invoice_id, note_id=None):
         )
         x(
             sa.text(
-                "INSERT INTO ar.customer_payment VALUES (:p, :o, :c, 7.50, DATE '2025-12-05', 'R1', 'NGN', 'PAID', NULL, NULL, :j)"
+                "INSERT INTO ar.customer_payment VALUES (:p, :o, :c, 7.50, DATE '2025-12-05', 'R1', 'NGN', NULL, 7.50, 'PAID', NULL, NULL, :j)"
             ),
             {"p": payment, "o": org, "c": customer, "j": journal},
         )
@@ -701,7 +702,7 @@ def seed_legacy(engine, org, customer, invoice_id, note_id=None):
             sa.text("INSERT INTO ar.invoice_line_tax VALUES (gen_random_uuid(), :l, :t, 100.00, 0.075, 7.50, 1)"),
             {"l": line, "t": tax_id},
         )
-        x(sa.text("INSERT INTO legacy_c.customer VALUES (:c, 'Legacy Customer Ltd', NULL, NULL)"), {"c": customer})
+        x(sa.text("INSERT INTO ar.customer VALUES (:c, 'Legacy Customer Ltd', NULL, NULL)"), {"c": customer})
         if note_id:
             x(
                 sa.text(

@@ -200,31 +200,33 @@ def build_attribution(
     for journal, amount in per_journal.items():
         owners = {str(k) for _c, k in journal_owners.get(journal, ())}
         totals[owners.pop() if len(owners) == 1 else functional_currency] += amount
-    block = {
+    block: dict[str, object] = {
         "parties": entries,
         "held": held_all,
         "unattributed": [i for items in unattributed.values() for i in items],
         "shared_ar_journal": shared,
         "legacy_1400_minor_by_currency": dict(sorted(totals.items())),
     }
+    if census.currency_relabels:  # bound into gl_attribution_sha256, hence the plan sha (absent when no setting)
+        block["currency_relabels"] = [r.as_dict() for r in census.currency_relabels]
     return {"gl_attribution": block, "gl_attribution_sha256": attribution_sha256(block)}
 
 
 # --- read-only loader (the caller sets the READ ONLY transaction posture) ----------------------------------------
 
 OWNER_SQL = """
-SELECT o.journal_id, o.customer_key, o.currency_code FROM (
+SELECT o.journal_id, o.customer_key, o.currency_code, o.payment_key FROM (
   SELECT i.journal_entry_id AS jid, i.journal_entry_id::text AS journal_id, i.customer_id::text AS customer_key,
-         i.currency_code FROM ar.invoice i WHERE i.journal_entry_id IS NOT NULL
+         i.currency_code, NULL::text AS payment_key FROM ar.invoice i WHERE i.journal_entry_id IS NOT NULL
   UNION ALL
-  SELECT j.reversal_journal_id, j.reversal_journal_id::text, i.customer_id::text, i.currency_code
+  SELECT j.reversal_journal_id, j.reversal_journal_id::text, i.customer_id::text, i.currency_code, NULL::text
     FROM ar.invoice i JOIN gl.journal_entry j ON j.journal_entry_id = i.journal_entry_id
    WHERE j.reversal_journal_id IS NOT NULL
   UNION ALL
-  SELECT p.journal_entry_id, p.journal_entry_id::text, p.customer_id::text, p.currency_code
+  SELECT p.journal_entry_id, p.journal_entry_id::text, p.customer_id::text, p.currency_code, p.payment_id::text
     FROM ar.customer_payment p WHERE p.journal_entry_id IS NOT NULL
   UNION ALL
-  SELECT j.reversal_journal_id, j.reversal_journal_id::text, p.customer_id::text, p.currency_code
+  SELECT j.reversal_journal_id, j.reversal_journal_id::text, p.customer_id::text, p.currency_code, p.payment_id::text
     FROM ar.customer_payment p JOIN gl.journal_entry j ON j.journal_entry_id = p.journal_entry_id
    WHERE j.reversal_journal_id IS NOT NULL
 ) o JOIN gl.journal_entry g ON g.journal_entry_id = o.jid
@@ -240,13 +242,23 @@ SELECT count(*) FROM gl.posted_ledger_line l WHERE l.account_id::text = ANY(:acc
 """
 
 
-def load_gl_rows(source, ar_account_ids: Iterable[str], cutoff):
+def load_gl_rows(
+    source,
+    ar_account_ids: Iterable[str],
+    cutoff,
+    relabel_payment_keys: Iterable[str] = (),
+    functional_currency: str = "NGN",
+):
     """(gl lines, journal owners) from the legacy snapshot AT THE CENSUS CUTOFF D (same posting-date and status
     semantics as the census loader). 1400 activity after D is refused (`ar_gl_after_cutoff`): the census does not
-    cover it, so it would be mis-itemised as a custgap while the ledger tie still passed."""
+    cover it, so it would be mis-itemised as a custgap while the ledger tie still passed.
+
+    `relabel_payment_keys`: the journal-owner currency of those payments' journals (and their reversals) is the
+    functional currency, matching the census relabel (which has already verified them against the same rows)."""
 
     import sqlalchemy as sa
 
+    relabel = {str(k) for k in relabel_payment_keys}
     accounts = sorted({str(a) for a in ar_account_ids})
     if not accounts:
         raise CensusError("ar_control_account_missing")
@@ -256,5 +268,6 @@ def load_gl_rows(source, ar_account_ids: Iterable[str], cutoff):
     lines = [(r["journal_id"], r["net"]) for r in source.execute(sa.text(GL_SQL), params).mappings()]
     owners: dict[str, set[PartyKey]] = defaultdict(set)
     for r in source.execute(sa.text(OWNER_SQL), {"cutoff": params["cutoff"]}).mappings():
-        owners[r["journal_id"]].add((str(r["customer_key"]), str(r["currency_code"])))
+        currency = functional_currency if r["payment_key"] in relabel else str(r["currency_code"])
+        owners[r["journal_id"]].add((str(r["customer_key"]), currency))
     return lines, owners
