@@ -636,7 +636,8 @@ def legacy_schema(engine):
             "tax_amount numeric, total_amount numeric, balance_due numeric, status varchar, "
             "invoice_type varchar DEFAULT 'STANDARD', dotmac_sub_id text, splynx_id text, journal_entry_id uuid);"
             "CREATE TABLE ar.customer_payment (payment_id uuid PRIMARY KEY, organization_id uuid, customer_id text, "
-            "gross_amount numeric, payment_date date, reference varchar, currency_code varchar(3), status varchar, "
+            "gross_amount numeric, payment_date date, reference varchar, currency_code varchar(3), "
+            "exchange_rate numeric, functional_currency_amount numeric, status varchar, "
             "dotmac_sub_id text, splynx_id text, journal_entry_id uuid);"
             "CREATE TABLE ar.invoice_line (line_id uuid PRIMARY KEY, invoice_id uuid, line_number int, tax_code_id uuid, "
             "tax_amount numeric);"
@@ -675,7 +676,7 @@ def seed_legacy(engine, org, customer, invoice_id, note_id=None):
         )
         x(
             sa.text(
-                "INSERT INTO ar.customer_payment VALUES (:p, :o, :c, 7.50, DATE '2025-12-05', 'R1', 'NGN', 'PAID', NULL, NULL, :j)"
+                "INSERT INTO ar.customer_payment VALUES (:p, :o, :c, 7.50, DATE '2025-12-05', 'R1', 'NGN', NULL, 7.50, 'PAID', NULL, NULL, :j)"
             ),
             {"p": payment, "o": org, "c": customer, "j": journal},
         )
