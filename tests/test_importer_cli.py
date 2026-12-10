@@ -88,6 +88,7 @@ def test_billing_plan_receipt(tmp_path, monkeypatch) -> None:
                     "currency_code": "NGN",
                     "subtotal": "930.23",
                     "tax_amount": "69.77",
+                    "tax_treatments": [["standard_rated", "0.075"]],  # a taxed invoice names its treatment and rate
                     "total_amount": "1000.00",
                     "status": "posted",
                     "dotmac_sub_id": None,
