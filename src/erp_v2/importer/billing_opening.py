@@ -268,7 +268,8 @@ def original_tax_evidence(
 
     ``header_standard_rate`` (a setting, default off): an invoice with header tax and NO line tax code of any kind
     (``tax_line_code_present`` False) whose header tax equals subtotal x that rate ROUNDED HALF-UP to the minor unit
-    gets one ``standard_rated`` snapshot at that rate (amounts still the header's) and is reported as ``header_rate_fallback``.
+    gets one ``standard_rated`` snapshot at that rate (amounts still the header's) and is reported as
+    ``header_rate_fallback``.
     A present-but-ambiguous code, or any other rate, stays unresolved."""
 
     grand = Decimal(str(invoice["total_amount"]))
