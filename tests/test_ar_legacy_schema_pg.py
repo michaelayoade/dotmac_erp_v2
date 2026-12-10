@@ -190,7 +190,7 @@ def _cli_census(engine, tmp_path, monkeypatch, *extra):
     monkeypatch.setenv("LEGACY_DATABASE_URL", engine.url.render_as_string(hide_password=False))
     monkeypatch.setenv("ERP_SELLER_LEGAL_NAME", "Seller Ltd")
     monkeypatch.setenv("ERP_SELLER_ADDRESS_LINE", "1 Example Rd")
-    (tmp_path / "map.json").write_text(json.dumps({"VAT-7.5": "standard_rated"}))  # the map is required on every command
+    (tmp_path / "map.json").write_text(json.dumps({"VAT-7.5": "standard_rated"}))
     argv = _argv(tmp_path, "census", "--treatment-map", str(tmp_path / "map.json"), *extra)
     code = cli.main(argv)
     return code, json.loads(open(argv[argv.index("--receipt") + 1]).read())
