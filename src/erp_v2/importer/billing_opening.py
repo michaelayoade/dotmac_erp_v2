@@ -156,6 +156,8 @@ class OpeningTranslationContext:
     payment_instructions: PaymentInstructionsSnapshotV1
     document_profile_code: str = "legacy-erp-invoice"
     document_profile_version: str = "1"
+    # Setting, default OFF (None): see `original_tax_evidence`. A run setting, so it is bound by the census and plan.
+    header_standard_rate: Decimal | None = None
     locale: str = "en-NG"
     timezone: str = "Africa/Lagos"
     source_authority: str = "legacy-erp-readonly-export"
@@ -185,6 +187,8 @@ class OpeningTranslation:
     payment_residual_minor: dict[str, int] = field(default_factory=dict)
     # Legacy allocation rows of exactly 0.00 (they move no money; billing refuses a zero discharge): ignored, listed.
     zero_allocations: tuple[tuple[str, str], ...] = ()  # (payment key, invoice key)
+    # Items whose snapshot came from the header-rate fallback (no line tax code at all), in key order.
+    header_rate_fallback: tuple[str, ...] = ()
 
     @property
     def open_ar_minor(self) -> int:
@@ -240,8 +244,11 @@ def _as_utc(value: datetime) -> datetime:
 
 
 def original_tax_evidence(
-    invoice: Mapping[str, object], currency: str, precision: int
-) -> tuple[Decimal, Decimal, Decimal, tuple[AppliedTaxSnapshotV1, ...]] | str:
+    invoice: Mapping[str, object],
+    currency: str,
+    precision: int,
+    header_standard_rate: Decimal | None = None,
+) -> tuple[Decimal, Decimal, Decimal, tuple[AppliedTaxSnapshotV1, ...], bool] | str:
     """The original document's (subtotal, tax, total, tax snapshots) from the invoice HEADER, or the exclusion reason.
 
     Mirrors billing's preview (a16 opening_receivable_validation): a negative amount, or subtotal + tax != total in
@@ -249,7 +256,12 @@ def original_tax_evidence(
     header ``tax_amount``, taxable basis = header ``subtotal``. A zero-tax document carries no snapshot (billing
     requires the snapshot tax to sum to the document tax). Only the treatment and the rate come from the invoice's
     recorded line tax codes (``tax_treatments``, see ``tax_treatment``): exactly one (treatment, rate) pair, a known
-    treatment and a fractional rate, else ``tax_treatment_unresolved``. Never a guess, never a computed rate."""
+    treatment and a fractional rate, else ``tax_treatment_unresolved``. Never a guess, never a computed rate.
+
+    ``header_standard_rate`` (a setting, default off): an invoice with header tax and NO line tax code of any kind
+    (``tax_line_code_present`` False) whose header tax equals subtotal x that rate EXACTLY in minor units gets one
+    ``standard_rated`` snapshot at that rate (amounts still the header's) and is reported as ``header_rate_fallback``.
+    A present-but-ambiguous code, or any other rate, stays unresolved."""
 
     grand = Decimal(str(invoice["total_amount"]))
     subtotal = Decimal(str(invoice.get("subtotal", grand)))
@@ -261,8 +273,16 @@ def original_tax_evidence(
     if min(sub_m, tax_m, grand_m) < 0 or sub_m + tax_m != grand_m:
         return TOTAL_MISMATCH_REASON
     if tax_m == 0:
-        return subtotal, tax, grand, ()
+        return subtotal, tax, grand, (), False
     pairs = {(str(t), str(r)) for t, r in (invoice.get("tax_treatments") or ())}
+    fallback = False
+    if (
+        not pairs
+        and header_standard_rate is not None
+        and invoice.get("tax_line_code_present") is False  # the loader saw NO line tax code of any kind
+        and Decimal(sub_m) * header_standard_rate == Decimal(tax_m)  # exactly, in minor units: no rounding, no band
+    ):
+        pairs, fallback = {("standard_rated", format(header_standard_rate.normalize(), "f"))}, True
     if len(pairs) != 1:
         return TAX_UNRESOLVED_REASON
     ((treatment, rate_text),) = pairs
@@ -281,7 +301,7 @@ def original_tax_evidence(
         taxable_basis=_money(subtotal, currency, precision),
         tax_amount=_money(tax, currency, precision),
     )
-    return subtotal, tax, grand, (snapshot,)
+    return subtotal, tax, grand, (snapshot,), fallback
 
 
 def translate_partition(
@@ -418,10 +438,13 @@ def translate_partition(
 
     # The original document must be one billing's preview accepts (header totals, tax evidence), else the partition
     # is excluded with the named reason: one v1 fault no longer fails the whole run.
+    fallback_keys: list[str] = []
     for key in item_ids:
-        outcome = original_tax_evidence(invoice_by_id[key], partition.currency, precision)
+        outcome = original_tax_evidence(invoice_by_id[key], partition.currency, precision, context.header_standard_rate)
         if isinstance(outcome, str):
             blockers.append(OpeningBlocker(key, outcome))
+        elif outcome[4]:
+            fallback_keys.append(key)
 
     if blockers:
         # Whole-partition exclusion: no items, lots, dispositions or variances are produced.
@@ -429,6 +452,7 @@ def translate_partition(
         result.census = {"invoices": len(invoices), "payments": len(payments), "carryable": False}
         return result
     result.unapplied_credit_notes = sorted(credit_notes, key=lambda h: (h.kind, h.source_key))
+    result.header_rate_fallback = tuple(sorted(fallback_keys))
 
     items: list[OpeningReceivableItemV1] = []
     dispositions: list[OpeningDispositionV1] = []
@@ -467,10 +491,10 @@ def translate_partition(
         customer = customer_snapshot_cache[str(invoice["customer_key"])]
         if customer is None:  # cannot happen: a missing snapshot blocked the partition above
             raise OpeningTranslationError(f"invoice {key}: customer snapshot vanished")
-        evidence = original_tax_evidence(invoice, partition.currency, precision)
+        evidence = original_tax_evidence(invoice, partition.currency, precision, context.header_standard_rate)
         if isinstance(evidence, str):  # cannot happen: the same check blocked the partition above
             raise OpeningTranslationError(f"invoice {key}: original document evidence vanished")
-        subtotal, tax_total, _grand, tax_snapshots = evidence
+        subtotal, tax_total, _grand, tax_snapshots, _fallback = evidence
         original = OpeningOriginalDocumentV1(
             document_number=str(invoice["invoice_number"]),
             issued_at=_as_utc(invoice["invoice_date"]),  # type: ignore[arg-type]

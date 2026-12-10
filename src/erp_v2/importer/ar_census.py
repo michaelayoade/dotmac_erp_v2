@@ -41,7 +41,7 @@ from erp_v2.importer.billing_opening import (
     origin_of,
     translate_partition,
 )
-from erp_v2.importer.tax_treatment import LINE_TAX_CODES_SQL, attach_tax_treatments
+from erp_v2.importer.tax_treatment import LINE_CODE_PRESENT_SQL, LINE_TAX_CODES_SQL, attach_tax_treatments
 
 CARRY_ITEM = "CARRY_ITEM"
 CARRY_LOT = "CARRY_LOT"
@@ -193,6 +193,9 @@ class ArCensus:
     # Legacy allocation rows of exactly 0.00, ignored by the translation: (payment key, invoice key, customer, currency)
     ignored_zero_allocations: tuple[tuple[str, str, str, str], ...] = ()  # sha-bound
     tax_treatment_map_sha256: str | None = None  # sha of the --treatment-map file the tax evidence used (sha-bound)
+    header_standard_rate: Decimal | None = None  # the --header-standard-rate setting (None = off; sha-bound)
+    # Items whose tax snapshot came from the header-rate fallback: (invoice key, customer, currency); sha-bound
+    header_rate_fallback: tuple[tuple[str, str, str], ...] = ()
 
     def totals(self) -> dict[str, dict[str, dict[str, int]]]:
         """origin -> bucket -> {count, gross_minor, residual_minor} (inexact amounts counted as 0, listed apart)."""
@@ -303,6 +306,19 @@ class ArCensus:
             ],
             # Non-blocking list for the manual exceptions review (no v1 data repair): one entry per excluded partition
             "manual_exceptions": self.manual_exceptions(),
+            **(
+                {
+                    "header_standard_rate": format(self.header_standard_rate.normalize(), "f"),
+                    "header_rate_fallback": {
+                        "count": len(self.header_rate_fallback),
+                        "invoices": [
+                            {"invoice_key": k, "partition": [c, cur]} for k, c, cur in self.header_rate_fallback
+                        ],
+                    },
+                }
+                if self.header_standard_rate is not None
+                else {}
+            ),
             "ignored_zero_allocations": [
                 {"payment_key": p, "invoice_key": i, "partition": [c, cur]}
                 for p, i, c, cur in self.ignored_zero_allocations
@@ -405,11 +421,13 @@ def _stub_context(
     precision: int,
     customer_snapshot: Callable[[str], PartyDocumentSnapshotV1 | None],
     seller: PartyDocumentSnapshotV1,
+    header_standard_rate: Decimal | None = None,
 ) -> OpeningTranslationContext:
     # Classification only: the placeholder account id never reaches a manifest (the plan rebuilds with real ids).
     from uuid import NAMESPACE_URL, uuid5
 
     return OpeningTranslationContext(
+        header_standard_rate=header_standard_rate,
         partition=OpeningPartitionV1(
             source_account_key=key[0],
             account_id=uuid5(NAMESPACE_URL, f"ar-census-placeholder:{key[0]}:{key[1]}"),
@@ -435,6 +453,7 @@ def build_census(
     functional_currency_payment_keys: Sequence[str] = (),
     functional_currency: str = "NGN",
     tax_treatment_map_sha256: str | None = None,
+    header_standard_rate: Decimal | None = None,
 ) -> ArCensus:
     """Bucket every legacy invoice and payment exactly once and prove it.
 
@@ -555,6 +574,7 @@ def build_census(
     partitions = sorted(set(in_play_invoices) | set(in_play_payments))
     payment_party = {str(p["payment_id"]): (str(p["customer_key"]), str(p["currency_code"])) for p in payments}
     zero_allocs: set[tuple[str, str, str, str]] = set()
+    rate_fallback: list[tuple[str, str, str]] = []
     carry: list[PartitionKey] = []
     credit_note_only: list[PartitionKey] = []
     variances: list[CensusVariance] = []
@@ -562,7 +582,7 @@ def build_census(
     for part in partitions:
         invs, pays, part_allocs = partition_rows(part, invoices, payments, allocations, cutoff)
         translation = translate_partition(
-            context=_stub_context(part, precision, customer_snapshot, seller),
+            context=_stub_context(part, precision, customer_snapshot, seller, header_standard_rate),
             invoices=invs,
             allocations=part_allocs,
             payments=pays,
@@ -570,6 +590,7 @@ def build_census(
         for pid, iid in translation.zero_allocations:
             owner = payment_party.get(pid, part)
             zero_allocs.add((pid, iid, owner[0], owner[1]))
+        rate_fallback.extend((k, part[0], part[1]) for k in translation.header_rate_fallback)
         closed_inv = set(translation.closed_invoices)
         ignored = set(translation.ignored_payments)
         credit_by_key = {h.source_key: h.reason for h in translation.unapplied_credit_notes}
@@ -660,7 +681,16 @@ def build_census(
     carry_t, excluded_t = tuple(sorted(carry)), tuple(sorted(excluded, key=lambda e: e.partition))
     relabel_body = {"currency_relabels": [r.as_dict() for r in relabels]} if relabels else {}
     zero_t = tuple(sorted(zero_allocs))
+    fallback_t = tuple(sorted(rate_fallback))
     evidence_body = {
+        **(
+            {
+                "header_standard_rate": format(header_standard_rate.normalize(), "f"),
+                "header_rate_fallback": [list(f) for f in fallback_t],
+            }
+            if header_standard_rate is not None
+            else {}
+        ),
         **({"ignored_zero_allocations": [list(z) for z in zero_t]} if zero_t else {}),
         **({"tax_treatment_map_sha256": tax_treatment_map_sha256} if tax_treatment_map_sha256 else {}),
     }
@@ -707,6 +737,8 @@ def build_census(
         relabels,
         zero_t,
         tax_treatment_map_sha256,
+        header_standard_rate,
+        fallback_t,
     )
     prove_partition(census, invoice_ids=seen_invoices, payment_ids=seen_payments, invoices=invoices, payments=payments)
     return census
@@ -806,7 +838,8 @@ def load_legacy_rows(
     # A taxed invoice with no `tax_treatments` is `tax_treatment_unresolved` (fail closed).
     if treatment_map is not None:
         line_taxes = [dict(r) for r in source.execute(sa.text(LINE_TAX_CODES_SQL)).mappings()]
-        attach_tax_treatments(invoices, line_taxes, treatment_map)
+        coded = [r["invoice_id"] for r in source.execute(sa.text(LINE_CODE_PRESENT_SQL)).mappings()]
+        attach_tax_treatments(invoices, line_taxes, treatment_map, coded)
     return {"invoices": invoices, "payments": payments, "allocations": allocations}
 
 

@@ -54,7 +54,7 @@ def pay(pid, amount, customer="cust-1"):
     return payment(pid, amount, customer=customer, posted=True)
 
 
-def build(invoices, payments=(), allocations=(), map_sha=None):
+def build(invoices, payments=(), allocations=(), map_sha=None, rate=None):
     customers = sorted({str(i["customer_key"]) for i in invoices})
     census = build_census(
         snapshot_sha256="b" * 64,
@@ -65,6 +65,7 @@ def build(invoices, payments=(), allocations=(), map_sha=None):
         customer_snapshot=lambda _k: SNAPSHOT,
         seller=SNAPSHOT,
         tax_treatment_map_sha256=map_sha,
+        header_standard_rate=rate,
     )
     ni, np_, na = normalise_rows(invoices, list(payments), list(allocations))
     asm = ArAssembly(
@@ -145,7 +146,8 @@ def test_amounts_come_from_the_header_not_from_the_lines() -> None:
     assert inv["tax_treatments"] == [["standard_rated", "0.075"]]
     out = original_tax_evidence(inv, "NGN", 2)
     assert not isinstance(out, str)
-    _sub, tax, total, (snap,) = out
+    _sub, tax, total, (snap,), fallback = out
+    assert fallback is False
     assert (tax, total, snap.tax_amount.amount, snap.taxable_basis.amount) == (
         Decimal("1312.50"),
         Decimal("18812.50"),
@@ -273,6 +275,83 @@ def test_attach_normalises_rates_and_applies_the_map_to_mapped_and_unmapped_code
     path.write_bytes(b"[1]")
     with pytest.raises(ValueError, match="treatment_map_not_an_object"):
         load_treatment_map(path)
+
+
+RATE = Decimal("0.075")
+
+
+def uncoded(iid, customer="cust-1", subtotal="1000.00", tax="75.00", total="1075.00", **kw):
+    """A taxed invoice the loader found NO line tax code of any kind on."""
+    return taxed(iid, customer, subtotal, tax, total, treatments=[], tax_line_code_present=False, **kw)
+
+
+def test_header_rate_fallback_is_off_by_default() -> None:
+    census, _ = build([uncoded("u-1", "cust-u"), taxed("ok-1", "cust-ok")])
+    assert census.excluded[0].blockers == (("u-1", TAX_UNRESOLVED_REASON),)
+    assert "header_rate_fallback" not in census.receipt() and census.header_rate_fallback == ()
+
+
+def test_header_rate_fallback_emits_one_standard_rated_snapshot_with_header_amounts_and_is_listed() -> None:
+    census, asm = build(
+        [
+            uncoded("u-1"),
+            uncoded("u-2", "cust-2", subtotal="17500.00", tax="1312.50", total="18812.50"),
+            taxed("t-1", "cust-3"),
+        ],
+        rate=RATE,
+    )
+    assert census.excluded == () and preview(asm) == ([], [])
+    receivables = {r.source_invoice_key: r for r in asm.manifest().receivables}
+    (snap,) = receivables["u-2"].original.tax_snapshots
+    assert (snap.treatment_code, snap.rate) == ("standard_rated", Decimal("0.075"))
+    assert (snap.taxable_basis.amount, snap.tax_amount.amount) == (Decimal("17500.00"), Decimal("1312.50"))
+    receipt = census.receipt()
+    assert receipt["header_standard_rate"] == "0.075"
+    assert receipt["header_rate_fallback"] == {
+        "count": 2,
+        "invoices": [
+            {"invoice_key": "u-1", "partition": ["cust-1", "NGN"]},
+            {"invoice_key": "u-2", "partition": ["cust-2", "NGN"]},
+        ],
+    }  # the recorded-code invoice t-1 is not a fallback
+
+
+@pytest.mark.parametrize(
+    "inv",
+    [
+        uncoded("u-1", tax="75.01", total="1075.01"),  # one kobo off the exact rate
+        uncoded("u-1", tax="50.00", total="1050.00"),  # another rate
+        taxed("u-1", treatments=[], tax_line_code_present=True),  # a line carries a code but no usable pair
+        taxed("u-1", treatments=[]),  # the loader did not report line codes at all
+        taxed("u-1", treatments=[["standard_rated", "0.075"], ["exempt", "0"]], tax_line_code_present=False),
+    ],
+)
+def test_header_rate_fallback_never_applies_to_another_rate_or_to_any_present_code(inv) -> None:
+    census, _ = build([{**inv, "customer_key": "cust-u"}, taxed("ok-1", "cust-ok")], rate=RATE)
+    assert census.carry_partitions == (("cust-ok", "NGN"),)
+    assert census.excluded[0].blockers == (("u-1", TAX_UNRESOLVED_REASON),)
+    assert census.header_rate_fallback == ()
+
+
+def test_the_fallback_setting_and_its_invoices_are_in_the_census_sha() -> None:
+    rows = [uncoded("u-1")]
+    off, _ = build(rows)
+    on, _ = build(rows, rate=RATE)
+    other, _ = build(rows, rate=Decimal("0.05"))
+    assert len({off.sha256, on.sha256, other.sha256}) == 3
+    again, _ = build(rows, rate=Decimal("0.0750"))
+    assert again.sha256 == on.sha256  # one rate, however it is typed
+
+
+def test_the_option_validates_and_goes_into_the_plan_params() -> None:
+    from erp_v2.importer.ar_opening_cli import OperatorRefusal, build_parser, parse_header_standard_rate
+
+    assert parse_header_standard_rate(None) is None and parse_header_standard_rate("") is None
+    assert parse_header_standard_rate("0.075") == RATE
+    for bad in ("0", "-0.1", "1.5", "NaN", "abc", "7.5"):
+        with pytest.raises(OperatorRefusal, match="header_standard_rate_invalid"):
+            parse_header_standard_rate(bad)
+    assert build_parser().get_default("header_standard_rate") is None  # default OFF
 
 
 def test_vocabulary_and_snapshot_constants_equal_the_late_path_and_settings() -> None:

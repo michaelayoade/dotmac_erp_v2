@@ -32,7 +32,7 @@ DDL = (
     "CREATE SCHEMA gl",
     "CREATE SCHEMA tax",
     "CREATE TABLE tax.tax_code (tax_code_id uuid PRIMARY KEY, tax_code text, tax_type text)",
-    "CREATE TABLE ar.invoice_line (line_id uuid PRIMARY KEY, invoice_id uuid, line_number int)",
+    "CREATE TABLE ar.invoice_line (line_id uuid PRIMARY KEY, invoice_id uuid, line_number int, tax_code_id uuid)",
     "CREATE TABLE ar.invoice_line_tax (line_id uuid, tax_code_id uuid, sequence int, base_amount numeric, "
     "tax_rate numeric, tax_amount numeric)",
     "CREATE TABLE ar.customer (customer_id uuid PRIMARY KEY, legal_name text, trading_name text, dotmac_sub_id text)",
@@ -248,3 +248,22 @@ def test_the_loader_reads_the_treatment_and_rate_of_taxed_vat_lines_only_and_onl
     assert "tax_treatments" not in without["invoices"][0]  # the late path's reader is unchanged
     assert mapped["invoices"][0]["tax_treatments"] == [["standard_rated", "0.075"]]  # one rate, zero-tax and WHT out
     assert unmapped["invoices"][0]["tax_treatments"] == [["VAT7.5", "0.075"]]  # unknown to dotmac_tax: refused later
+    assert (
+        mapped["invoices"][0]["tax_line_code_present"] is True and "tax_line_code_present" not in without["invoices"][0]
+    )
+
+
+def test_the_loader_reports_whether_any_line_carries_a_tax_code(engine):
+    code, line = UUID(int=0x73), UUID(int=0x91)
+    with engine.begin() as c:
+        c.execute(sa.text("INSERT INTO tax.tax_code VALUES (:c, 'VAT7.5', 'VAT')"), {"c": code})
+        c.execute(sa.text("INSERT INTO ar.invoice_line VALUES (:l, :i, 1, NULL)"), {"l": line, "i": INV})
+    with engine.connect() as source, source.begin():
+        source.execute(sa.text("SET TRANSACTION READ ONLY"))
+        assert load_legacy_rows(source, CUTOFF, {})["invoices"][0]["tax_line_code_present"] is False  # no code at all
+    with engine.begin() as c:
+        c.execute(sa.text("UPDATE ar.invoice_line SET tax_code_id = :c"), {"c": code})  # a line code, no line-tax row
+    with engine.connect() as source, source.begin():
+        source.execute(sa.text("SET TRANSACTION READ ONLY"))
+        row = load_legacy_rows(source, CUTOFF, {})["invoices"][0]
+    assert row["tax_line_code_present"] is True and row["tax_treatments"] == []  # present code, no rate: unresolved

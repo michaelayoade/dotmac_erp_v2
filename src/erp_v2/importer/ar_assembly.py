@@ -104,6 +104,7 @@ class ArAssembly:
                     seller=self.seller,
                     customer_snapshot=self.customer_snapshot,
                     payment_instructions=PaymentInstructionsSnapshotV1(method_code="bank_transfer"),
+                    header_standard_rate=self.census.header_standard_rate,  # the run setting the census bound
                 ),
                 invoices=invs,
                 allocations=allocs,

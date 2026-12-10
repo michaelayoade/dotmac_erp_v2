@@ -32,6 +32,12 @@ LINE_TAX_CODES_SQL: Final = (
 )
 
 
+# Invoices having ANY line with a tax code set (ar.invoice_line.tax_code_id), with or without a line-tax row.
+LINE_CODE_PRESENT_SQL: Final = (
+    "SELECT DISTINCT invoice_id::text AS invoice_id FROM ar.invoice_line WHERE tax_code_id IS NOT NULL"
+)
+
+
 def treatment_for(code: str, mapping: Mapping[str, str]) -> str:
     """The treatment of a legacy tax code: the map's, else the code itself (shared with the late path)."""
     return mapping.get(code, code)
@@ -61,11 +67,18 @@ def attach_tax_treatments(
     invoices: Sequence[dict[str, Any]],
     line_taxes: Sequence[Mapping[str, Any]],
     mapping: Mapping[str, str],
+    coded_invoices: Sequence[str] | None = None,
 ) -> None:
     """Set ``tax_treatments`` on every invoice row: the distinct ``[treatment, rate]`` pairs of its taxed lines (sorted,
-    rate as text). An invoice with no taxed line gets an empty list."""
+    rate as text). An invoice with no taxed line gets an empty list. ``tax_line_code_present`` is True when the invoice
+    has any line with a tax code set or any taxed line-tax row; it is only set when ``coded_invoices`` was read (an
+    absent flag never permits the header-rate fallback)."""
     found: dict[str, set[tuple[str, str]]] = defaultdict(set)
     for row in line_taxes:
         found[str(row["invoice_id"])].add((treatment_for(str(row["tax_code"]), mapping), _rate_text(row["tax_rate"])))
+    coded = {str(i) for i in coded_invoices} if coded_invoices is not None else None
     for invoice in invoices:
+        if coded is not None:
+            key = str(invoice["invoice_id"])
+            invoice["tax_line_code_present"] = key in coded or key in found
         invoice["tax_treatments"] = [list(pair) for pair in sorted(found.get(str(invoice["invoice_id"]), ()))]

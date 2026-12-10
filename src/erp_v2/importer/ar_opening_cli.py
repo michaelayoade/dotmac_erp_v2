@@ -37,6 +37,7 @@ import json
 import os
 import re
 from datetime import datetime
+from decimal import Decimal
 from pathlib import Path
 from uuid import NAMESPACE_URL, UUID, uuid5
 
@@ -64,6 +65,20 @@ class OperatorRefusal(ValueError):
 def _require(ok: bool, reason: str) -> None:
     if not ok:
         raise OperatorRefusal(reason)
+
+
+def parse_header_standard_rate(raw: str | None) -> Decimal | None:
+    """The `--header-standard-rate` setting: None (off) or a fraction in (0, 1], e.g. 0.075. Anything else refuses."""
+
+    if raw is None or str(raw).strip() == "":
+        return None
+    try:
+        rate = Decimal(str(raw).strip())
+    except ArithmeticError:
+        rate = Decimal("NaN")
+    if not rate.is_finite() or not 0 < rate <= 1:
+        raise OperatorRefusal("header_standard_rate_invalid")
+    return rate
 
 
 def customer_snapshot_from(rows):
@@ -539,6 +554,7 @@ def _load_inputs(args, source_url: str, ar_account_ids=None):
     _require(len(manifest.tenant_extent) == 1, "single_tenant_extent_required")
     cutoff = datetime.fromisoformat(args.cutoff)
     relabel_keys = parse_relabel_keys(getattr(args, "functional_currency_payment_keys", ""))
+    header_rate = parse_header_standard_rate(getattr(args, "header_standard_rate", None))
     treatment_map, map_sha = {}, None
     map_path = getattr(args, "treatment_map", None)
     if map_path is not None:  # the F7 `--treatment-map` file (legacy tax code -> dotmac_tax code), bound by sha
@@ -592,6 +608,7 @@ def _load_inputs(args, source_url: str, ar_account_ids=None):
             functional_currency_payment_keys=relabel_keys,
             functional_currency=args.functional_currency,
             tax_treatment_map_sha256=map_sha,
+            header_standard_rate=header_rate,
         )
     except CurrencyRelabelError as exc:  # keep the specific code (legacy payment key + failed check), never generic
         raise OperatorRefusal(str(exc)) from exc
@@ -704,6 +721,9 @@ def _run(args) -> dict:
             parse_relabel_keys(getattr(args, "functional_currency_payment_keys", ""))
         ),
         "tax_treatment_map_sha256": census.tax_treatment_map_sha256 or "",
+        "header_standard_rate": ""
+        if census.header_standard_rate is None
+        else format(census.header_standard_rate.normalize(), "f"),
     }
     engine = _safe_engine(destination_url)
     try:
@@ -806,6 +826,14 @@ def build_parser() -> argparse.ArgumentParser:
         default="",
         help="comma-separated legacy payment keys treated as the functional currency (owner ruling; default none: "
         "any non-functional AR still refuses). Each must pass the relabel checks or the run refuses",
+    )
+    parser.add_argument(
+        "--header-standard-rate",
+        default=None,
+        help="setting, default OFF. A fraction such as 0.075: an invoice with header tax and NO line tax code of any "
+        "kind, whose header tax_amount equals subtotal x this rate exactly in minor units, gets one standard_rated "
+        "snapshot at that rate (amounts from the header) and is listed as header_rate_fallback. Everything else "
+        "stays tax_treatment_unresolved",
     )
     parser.add_argument(
         "--treatment-map",
