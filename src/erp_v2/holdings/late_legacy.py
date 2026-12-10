@@ -23,6 +23,7 @@ from typing import Any
 from uuid import UUID
 
 from erp_v2.holdings.errors import refuse
+from erp_v2.importer.tax_treatment import treatment_for
 from erp_v2.migration_ledger.common import canonical_sha
 
 CENT = Decimal("0.01")
@@ -84,7 +85,7 @@ def _treatment(tax: Mapping[str, Any], tax_id: str, mapping: Mapping[str, str]) 
     info = tax.get(tax_id)
     if info is None:
         refuse("late_tax_code_unknown", "an invoice line tax is not a configured VAT/GST code")
-    return mapping.get(info.code, info.code)
+    return treatment_for(info.code, mapping)
 
 
 def build_docs(

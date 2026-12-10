@@ -41,6 +41,7 @@ from erp_v2.importer.billing_opening import (
     origin_of,
     translate_partition,
 )
+from erp_v2.importer.tax_treatment import LINE_TAX_CODES_SQL, attach_tax_treatments
 
 CARRY_ITEM = "CARRY_ITEM"
 CARRY_LOT = "CARRY_LOT"
@@ -189,6 +190,9 @@ class ArCensus:
         PartitionKey, ...
     ] = ()  # only unapplied credit notes: nothing to carry, no account minted
     currency_relabels: tuple[CurrencyRelabel, ...] = ()  # the run setting's applied relabels (sha-bound)
+    # Legacy allocation rows of exactly 0.00, ignored by the translation: (payment key, invoice key, customer, currency)
+    ignored_zero_allocations: tuple[tuple[str, str, str, str], ...] = ()  # sha-bound
+    tax_treatment_map_sha256: str | None = None  # sha of the --treatment-map file the tax evidence used (sha-bound)
 
     def totals(self) -> dict[str, dict[str, dict[str, int]]]:
         """origin -> bucket -> {count, gross_minor, residual_minor} (inexact amounts counted as 0, listed apart)."""
@@ -233,8 +237,10 @@ class ArCensus:
         relabels = (
             {"currency_relabels": [r.as_dict() for r in self.currency_relabels]} if self.currency_relabels else {}
         )
+        map_sha = {"tax_treatment_map_sha256": self.tax_treatment_map_sha256} if self.tax_treatment_map_sha256 else {}
         return {
             **relabels,
+            **map_sha,
             "kind": "ar-census",
             "snapshot_sha256": self.snapshot_sha256,
             "cutoff": self.cutoff,
@@ -295,7 +301,28 @@ class ArCensus:
                 }
                 for e in self.excluded
             ],
+            # Non-blocking list for the manual exceptions review (no v1 data repair): one entry per excluded partition
+            "manual_exceptions": self.manual_exceptions(),
+            "ignored_zero_allocations": [
+                {"payment_key": p, "invoice_key": i, "partition": [c, cur]}
+                for p, i, c, cur in self.ignored_zero_allocations
+            ],
         }
+
+    def manual_exceptions(self) -> list[dict[str, object]]:
+        """Each excluded partition with its named reason codes, the legacy keys it holds and its open residual."""
+
+        return [
+            {
+                "partition": list(e.partition),
+                "reasons": sorted({reason for _key, reason in e.blockers}),
+                "blockers": [list(b) for b in e.blockers],
+                "legacy_invoice_keys": list(e.invoice_keys),
+                "legacy_payment_keys": list(e.payment_keys),
+                "open_residual_minor": e.open_residual_minor,
+            }
+            for e in self.excluded
+        ]
 
 
 def _canonical(payload: object) -> bytes:
@@ -407,6 +434,7 @@ def build_census(
     precision: int = 2,
     functional_currency_payment_keys: Sequence[str] = (),
     functional_currency: str = "NGN",
+    tax_treatment_map_sha256: str | None = None,
 ) -> ArCensus:
     """Bucket every legacy invoice and payment exactly once and prove it.
 
@@ -525,6 +553,8 @@ def build_census(
             in_play_payments[party].append(pay)
 
     partitions = sorted(set(in_play_invoices) | set(in_play_payments))
+    payment_party = {str(p["payment_id"]): (str(p["customer_key"]), str(p["currency_code"])) for p in payments}
+    zero_allocs: set[tuple[str, str, str, str]] = set()
     carry: list[PartitionKey] = []
     credit_note_only: list[PartitionKey] = []
     variances: list[CensusVariance] = []
@@ -537,6 +567,9 @@ def build_census(
             allocations=part_allocs,
             payments=pays,
         )
+        for pid, iid in translation.zero_allocations:
+            owner = payment_party.get(pid, part)
+            zero_allocs.add((pid, iid, owner[0], owner[1]))
         closed_inv = set(translation.closed_invoices)
         ignored = set(translation.ignored_payments)
         credit_by_key = {h.source_key: h.reason for h in translation.unapplied_credit_notes}
@@ -626,10 +659,16 @@ def build_census(
     rows = tuple(sorted(out.values(), key=lambda r: (r.kind, r.key)))
     carry_t, excluded_t = tuple(sorted(carry)), tuple(sorted(excluded, key=lambda e: e.partition))
     relabel_body = {"currency_relabels": [r.as_dict() for r in relabels]} if relabels else {}
+    zero_t = tuple(sorted(zero_allocs))
+    evidence_body = {
+        **({"ignored_zero_allocations": [list(z) for z in zero_t]} if zero_t else {}),
+        **({"tax_treatment_map_sha256": tax_treatment_map_sha256} if tax_treatment_map_sha256 else {}),
+    }
     digest = hashlib.sha256(
         _canonical(
             {
                 **relabel_body,  # absent when empty: the sha of a run without the setting is unchanged
+                **evidence_body,
                 "domain": "erp.ar-census.v1",
                 "snapshot_sha256": snapshot_sha256,
                 "cutoff": cutoff.isoformat(),
@@ -666,6 +705,8 @@ def build_census(
         tuple(sorted(variances, key=lambda v: (v.partition, v.source_key))),
         tuple(sorted(credit_note_only)),
         relabels,
+        zero_t,
+        tax_treatment_map_sha256,
     )
     prove_partition(census, invoice_ids=seen_invoices, payment_ids=seen_payments, invoices=invoices, payments=payments)
     return census
@@ -740,7 +781,9 @@ WHERE a.allocation_date <= :cutoff
 """
 
 
-def load_legacy_rows(source, cutoff: datetime) -> dict[str, list[dict[str, object]]]:
+def load_legacy_rows(
+    source, cutoff: datetime, treatment_map: Mapping[str, str] | None = None
+) -> dict[str, list[dict[str, object]]]:
     """Read the three legacy tables on a READ ONLY connection (the caller sets the transaction posture).
 
     Allocations whose payment is not posted by the cutoff are dropped here so a discharge only counts when its
@@ -758,6 +801,12 @@ def load_legacy_rows(source, cutoff: datetime) -> dict[str, list[dict[str, objec
         for r in source.execute(sa.text(ALLOCATION_SQL), params).mappings()
         if str(r["payment_id"]) in posted_payments
     ]
+    # The identity (treatment, rate) of each invoice's taxed lines; amounts stay the header's (see tax_treatment).
+    # Read only when a map (possibly empty) is given: the late path's reader calls this without one and is unchanged.
+    # A taxed invoice with no `tax_treatments` is `tax_treatment_unresolved` (fail closed).
+    if treatment_map is not None:
+        line_taxes = [dict(r) for r in source.execute(sa.text(LINE_TAX_CODES_SQL)).mappings()]
+        attach_tax_treatments(invoices, line_taxes, treatment_map)
     return {"invoices": invoices, "payments": payments, "allocations": allocations}
 
 

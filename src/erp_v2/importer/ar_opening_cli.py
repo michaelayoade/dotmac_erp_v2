@@ -539,6 +539,15 @@ def _load_inputs(args, source_url: str, ar_account_ids=None):
     _require(len(manifest.tenant_extent) == 1, "single_tenant_extent_required")
     cutoff = datetime.fromisoformat(args.cutoff)
     relabel_keys = parse_relabel_keys(getattr(args, "functional_currency_payment_keys", ""))
+    treatment_map, map_sha = {}, None
+    map_path = getattr(args, "treatment_map", None)
+    if map_path is not None:  # the F7 `--treatment-map` file (legacy tax code -> dotmac_tax code), bound by sha
+        from erp_v2.importer.tax_treatment import load_treatment_map
+
+        try:
+            treatment_map, map_sha = load_treatment_map(Path(map_path))
+        except (OSError, ValueError) as exc:
+            raise OperatorRefusal("treatment_map_unreadable") from exc
     engine = _safe_engine(source_url)
     try:
         with engine.connect() as source, source.begin():
@@ -548,7 +557,7 @@ def _load_inputs(args, source_url: str, ar_account_ids=None):
                 source.scalar(sa.text("SELECT current_database()")) == manifest.source_database,
                 "source_database_mismatch",
             )
-            rows = load_legacy_rows(source, cutoff)
+            rows = load_legacy_rows(source, cutoff, treatment_map)
             customers = [dict(r) for r in source.execute(sa.text(CUSTOMER_SQL)).mappings()]
             gl_rows = None
             if ar_account_ids:
@@ -582,6 +591,7 @@ def _load_inputs(args, source_url: str, ar_account_ids=None):
             seller=seller,
             functional_currency_payment_keys=relabel_keys,
             functional_currency=args.functional_currency,
+            tax_treatment_map_sha256=map_sha,
         )
     except CurrencyRelabelError as exc:  # keep the specific code (legacy payment key + failed check), never generic
         raise OperatorRefusal(str(exc)) from exc
@@ -693,6 +703,7 @@ def _run(args) -> dict:
         "functional_currency_payment_keys": ",".join(
             parse_relabel_keys(getattr(args, "functional_currency_payment_keys", ""))
         ),
+        "tax_treatment_map_sha256": census.tax_treatment_map_sha256 or "",
     }
     engine = _safe_engine(destination_url)
     try:
@@ -795,6 +806,14 @@ def build_parser() -> argparse.ArgumentParser:
         default="",
         help="comma-separated legacy payment keys treated as the functional currency (owner ruling; default none: "
         "any non-functional AR still refuses). Each must pass the relabel checks or the run refuses",
+    )
+    parser.add_argument(
+        "--treatment-map",
+        type=Path,
+        default=None,
+        help="JSON {legacy tax_code: dotmac_tax code} (the F7 vat-extract map). Names the treatment of each taxed "
+        "invoice; its sha is bound into the census and plan. Without it every taxed invoice is "
+        "tax_treatment_unresolved (its customer is excluded)",
     )
     return parser
 
