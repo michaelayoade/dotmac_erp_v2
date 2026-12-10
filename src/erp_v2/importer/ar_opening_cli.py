@@ -47,6 +47,7 @@ from sqlalchemy.orm import Session
 from erp_v2.importer import ar_opening_role as role_guard
 from erp_v2.importer.ar_census import CensusError, CurrencyRelabelError, parse_relabel_keys
 from erp_v2.importer.ar_opening_models import TABLE, WRITER_ROLE
+from erp_v2.importer.billing_opening import HEADER_RATE_ROUNDING
 
 FUNCTIONAL_CURRENCY = "NGN"  # P-4/P-7: non-functional AR is refused until ruled on
 ADDRESS_NOT_RECORDED = "Not recorded in legacy ERP"
@@ -79,6 +80,26 @@ def parse_header_standard_rate(raw: str | None) -> Decimal | None:
     if not rate.is_finite() or not 0 < rate <= 1:
         raise OperatorRefusal("header_standard_rate_invalid")
     return rate
+
+
+def treatment_map_input(args) -> tuple[dict[str, str], str]:
+    """The required `--treatment-map` file (legacy tax code -> dotmac_tax code, the F7 map), bound by its sha.
+
+    Absent refuses `treatment_map_required` (without it every taxed invoice would be silently unresolved and its
+    customer sent to manual review); unreadable refuses `treatment_map_unreadable`; not a JSON object of string ->
+    string, or a value outside the four dotmac_tax codes, refuses `treatment_map_invalid`."""
+
+    from erp_v2.importer.tax_treatment import load_treatment_map
+
+    path = getattr(args, "treatment_map", None)
+    if path is None:
+        raise OperatorRefusal("treatment_map_required")
+    try:
+        return load_treatment_map(Path(path))
+    except OSError as exc:
+        raise OperatorRefusal("treatment_map_unreadable") from exc
+    except ValueError as exc:
+        raise OperatorRefusal("treatment_map_invalid") from exc
 
 
 def customer_snapshot_from(rows):
@@ -555,15 +576,7 @@ def _load_inputs(args, source_url: str, ar_account_ids=None):
     cutoff = datetime.fromisoformat(args.cutoff)
     relabel_keys = parse_relabel_keys(getattr(args, "functional_currency_payment_keys", ""))
     header_rate = parse_header_standard_rate(getattr(args, "header_standard_rate", None))
-    treatment_map, map_sha = {}, None
-    map_path = getattr(args, "treatment_map", None)
-    if map_path is not None:  # the F7 `--treatment-map` file (legacy tax code -> dotmac_tax code), bound by sha
-        from erp_v2.importer.tax_treatment import load_treatment_map
-
-        try:
-            treatment_map, map_sha = load_treatment_map(Path(map_path))
-        except (OSError, ValueError) as exc:
-            raise OperatorRefusal("treatment_map_unreadable") from exc
+    treatment_map, map_sha = treatment_map_input(args)
     engine = _safe_engine(source_url)
     try:
         with engine.connect() as source, source.begin():
@@ -672,6 +685,8 @@ def _run(args) -> dict:
     from erp_v2.importer.ar_census import normalise_rows
     from erp_v2.importer.identity_cli import _safe_engine
 
+    treatment_map_input(args)  # refuse a missing or invalid map before any database is touched
+    parse_header_standard_rate(getattr(args, "header_standard_rate", None))
     source_url = os.environ.pop("LEGACY_DATABASE_URL", "")
     destination_url = os.environ.pop("MIGRATION_DATABASE_URL", "")
     _require(bool(source_url), "operator_database_materials_required")
@@ -721,6 +736,7 @@ def _run(args) -> dict:
             parse_relabel_keys(getattr(args, "functional_currency_payment_keys", ""))
         ),
         "tax_treatment_map_sha256": census.tax_treatment_map_sha256 or "",
+        "header_rate_rounding": "" if census.header_standard_rate is None else HEADER_RATE_ROUNDING,
         "header_standard_rate": ""
         if census.header_standard_rate is None
         else format(census.header_standard_rate.normalize(), "f"),
@@ -839,9 +855,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--treatment-map",
         type=Path,
         default=None,
-        help="JSON {legacy tax_code: dotmac_tax code} (the F7 vat-extract map). Names the treatment of each taxed "
-        "invoice; its sha is bound into the census and plan. Without it every taxed invoice is "
-        "tax_treatment_unresolved (its customer is excluded)",
+        help="REQUIRED on census, mint, plan and apply. JSON {legacy tax_code: dotmac_tax code} (the F7 vat-extract "
+        "map; every value one of standard_rated, zero_rated, exempt, out_of_scope). Names the treatment of each "
+        "taxed invoice; its sha is bound into the census and plan",
     )
     return parser
 

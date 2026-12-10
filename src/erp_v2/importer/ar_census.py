@@ -35,6 +35,7 @@ from dotmac_billing.contracts import PartyDocumentSnapshotV1, PaymentInstruction
 from dotmac_billing.opening_contracts import OpeningPartitionV1
 
 from erp_v2.importer.billing_opening import (
+    HEADER_RATE_ROUNDING,
     ORIGINS,
     OpeningTranslationContext,
     OpeningTranslationError,
@@ -309,6 +310,7 @@ class ArCensus:
             **(
                 {
                     "header_standard_rate": format(self.header_standard_rate.normalize(), "f"),
+                    "header_rate_rounding": HEADER_RATE_ROUNDING,
                     "header_rate_fallback": {
                         "count": len(self.header_rate_fallback),
                         "invoices": [
@@ -686,6 +688,7 @@ def build_census(
         **(
             {
                 "header_standard_rate": format(header_standard_rate.normalize(), "f"),
+                "header_rate_rounding": HEADER_RATE_ROUNDING,
                 "header_rate_fallback": [list(f) for f in fallback_t],
             }
             if header_standard_rate is not None

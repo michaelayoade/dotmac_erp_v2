@@ -48,10 +48,17 @@ def load_treatment_map(path: Path) -> tuple[dict[str, str], str]:
     from erp_v2.migration_ledger.common import strict_json
 
     raw = path.read_bytes()
-    parsed = strict_json(raw)
-    if not isinstance(parsed, dict):
-        raise ValueError("treatment_map_not_an_object")
-    return {str(k): str(v) for k, v in parsed.items()}, hashlib.sha256(raw).hexdigest()
+    try:
+        parsed = strict_json(raw)
+    except ValueError as exc:  # malformed JSON, duplicate keys
+        raise ValueError("treatment_map_invalid") from exc
+    # a JSON object of string -> string, every value one of dotmac_tax's four codes (anything else would silently
+    # leave every taxed invoice unresolved)
+    if not isinstance(parsed, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) and v in TREATMENTS for k, v in parsed.items()
+    ):
+        raise ValueError("treatment_map_invalid")
+    return dict(parsed), hashlib.sha256(raw).hexdigest()
 
 
 def _rate_text(rate: object) -> str:

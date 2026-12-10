@@ -55,7 +55,7 @@ import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 
 from dotmac_billing import (
     ImportOpeningAccountV2,
@@ -243,6 +243,14 @@ def _as_utc(value: datetime) -> datetime:
     return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
 
 
+HEADER_RATE_ROUNDING = "half_up_minor"  # the rounding mode of the header-rate test, recorded in the receipt
+
+
+def header_rate_tax_minor(subtotal_minor: int, rate: Decimal) -> int:
+    """subtotal x rate rounded HALF-UP to the minor unit (a VAT-inclusive back-calculation lands within it)."""
+    return int((Decimal(subtotal_minor) * rate).quantize(Decimal(1), rounding=ROUND_HALF_UP))
+
+
 def original_tax_evidence(
     invoice: Mapping[str, object],
     currency: str,
@@ -259,8 +267,8 @@ def original_tax_evidence(
     treatment and a fractional rate, else ``tax_treatment_unresolved``. Never a guess, never a computed rate.
 
     ``header_standard_rate`` (a setting, default off): an invoice with header tax and NO line tax code of any kind
-    (``tax_line_code_present`` False) whose header tax equals subtotal x that rate EXACTLY in minor units gets one
-    ``standard_rated`` snapshot at that rate (amounts still the header's) and is reported as ``header_rate_fallback``.
+    (``tax_line_code_present`` False) whose header tax equals subtotal x that rate ROUNDED HALF-UP to the minor unit
+    gets one ``standard_rated`` snapshot at that rate (amounts still the header's) and is reported as ``header_rate_fallback``.
     A present-but-ambiguous code, or any other rate, stays unresolved."""
 
     grand = Decimal(str(invoice["total_amount"]))
@@ -280,7 +288,7 @@ def original_tax_evidence(
         not pairs
         and header_standard_rate is not None
         and invoice.get("tax_line_code_present") is False  # the loader saw NO line tax code of any kind
-        and Decimal(sub_m) * header_standard_rate == Decimal(tax_m)  # exactly, in minor units: no rounding, no band
+        and header_rate_tax_minor(sub_m, header_standard_rate) == tax_m  # half-up to the kobo: no band, no tolerance
     ):
         pairs, fallback = {("standard_rated", format(header_standard_rate.normalize(), "f"))}, True
     if len(pairs) != 1:
@@ -854,6 +862,7 @@ def preflight_opening_import(
 __all__ = [
     "CURRENCY_REASON",
     "CUSTOMER_SNAPSHOT_REASON",
+    "HEADER_RATE_ROUNDING",
     "INEXACT_REASON",
     "INVOICE_KIND",
     "INVOICE_REQUIRED_FIELDS",

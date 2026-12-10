@@ -273,7 +273,7 @@ def test_attach_normalises_rates_and_applies_the_map_to_mapped_and_unmapped_code
     assert mapping == {"VAT7.5": "standard_rated"} and len(sha) == 64
     assert treatment_for("VAT7.5", mapping) == "standard_rated" and treatment_for("other", mapping) == "other"
     path.write_bytes(b"[1]")
-    with pytest.raises(ValueError, match="treatment_map_not_an_object"):
+    with pytest.raises(ValueError, match="treatment_map_invalid"):
         load_treatment_map(path)
 
 
@@ -306,7 +306,7 @@ def test_header_rate_fallback_emits_one_standard_rated_snapshot_with_header_amou
     assert (snap.treatment_code, snap.rate) == ("standard_rated", Decimal("0.075"))
     assert (snap.taxable_basis.amount, snap.tax_amount.amount) == (Decimal("17500.00"), Decimal("1312.50"))
     receipt = census.receipt()
-    assert receipt["header_standard_rate"] == "0.075"
+    assert receipt["header_standard_rate"] == "0.075" and receipt["header_rate_rounding"] == "half_up_minor"
     assert receipt["header_rate_fallback"] == {
         "count": 2,
         "invoices": [
@@ -319,7 +319,9 @@ def test_header_rate_fallback_emits_one_standard_rated_snapshot_with_header_amou
 @pytest.mark.parametrize(
     "inv",
     [
-        uncoded("u-1", tax="75.01", total="1075.01"),  # one kobo off the exact rate
+        uncoded("u-1", tax="75.01", total="1075.01"),  # one kobo off the rounded rate
+        uncoded("u-1", subtotal="16279.07", tax="1220.94", total="17500.01"),  # one kobo off AFTER rounding
+        uncoded("u-1", subtotal="0.60", tax="0.04", total="0.64"),  # half-up of 0.045 is 0.05, not 0.04
         uncoded("u-1", tax="50.00", total="1050.00"),  # another rate
         taxed("u-1", treatments=[], tax_line_code_present=True),  # a line carries a code but no usable pair
         taxed("u-1", treatments=[]),  # the loader did not report line codes at all
@@ -331,6 +333,20 @@ def test_header_rate_fallback_never_applies_to_another_rate_or_to_any_present_co
     assert census.carry_partitions == (("cust-ok", "NGN"),)
     assert census.excluded[0].blockers == (("u-1", TAX_UNRESOLVED_REASON),)
     assert census.header_rate_fallback == ()
+
+
+def test_the_fallback_test_is_half_up_to_the_kobo() -> None:
+    census, asm = build(
+        [
+            uncoded("inclusive", "c1", subtotal="16279.07", tax="1220.93", total="17500.00"),  # VAT-inclusive back-calc
+            uncoded("exact", "c2"),  # 75.00 exactly
+            uncoded("tie", "c3", subtotal="0.60", tax="0.05", total="0.65"),  # 0.045 -> 0.05 half-up (half-even: 0.04)
+        ],
+        rate=RATE,
+    )
+    assert census.excluded == () and preview(asm) == ([], [])
+    assert [k for k, _c, _cur in census.header_rate_fallback] == ["exact", "inclusive", "tie"]
+    assert census.receipt()["header_rate_fallback"]["count"] == 3
 
 
 def test_the_fallback_setting_and_its_invoices_are_in_the_census_sha() -> None:
@@ -352,6 +368,56 @@ def test_the_option_validates_and_goes_into_the_plan_params() -> None:
         with pytest.raises(OperatorRefusal, match="header_standard_rate_invalid"):
             parse_header_standard_rate(bad)
     assert build_parser().get_default("header_standard_rate") is None  # default OFF
+
+
+@pytest.mark.parametrize("command", ["census", "mint", "plan", "apply"])
+def test_a_missing_treatment_map_refuses_every_command_before_any_database(command, tmp_path) -> None:
+    from erp_v2.importer.ar_opening_cli import OperatorRefusal, _run, build_parser
+
+    argv = [
+        command,
+        "--manifest",
+        "m",
+        "--snapshot-file",
+        "s",
+        "--receipt",
+        "r",
+        "--cutoff",
+        "2025-12-31T00:00:00+00:00",
+    ]
+    args = build_parser().parse_args(
+        [*argv, "--captured-at", "2026-11-20T00:00:00+00:00", "--occurred-at", "2026-11-20T00:00:00+00:00"]
+    )
+    assert args.treatment_map is None
+    with pytest.raises(OperatorRefusal, match="treatment_map_required"):
+        _run(args)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"[1]",
+        b"not json",
+        b'{"VAT7.5": 1}',
+        b'{"VAT7.5": "standard"}',
+        b'{"VAT7.5": "Standard_Rated"}',
+        b'{"a": "exempt", "a": "exempt"}',
+    ],
+)
+def test_an_invalid_treatment_map_refuses(content, tmp_path) -> None:
+    from argparse import Namespace
+
+    from erp_v2.importer.ar_opening_cli import OperatorRefusal, treatment_map_input
+
+    path = tmp_path / "map.json"
+    path.write_bytes(content)
+    with pytest.raises(OperatorRefusal, match="treatment_map_invalid"):
+        treatment_map_input(Namespace(treatment_map=path))
+    with pytest.raises(OperatorRefusal, match="treatment_map_unreadable"):
+        treatment_map_input(Namespace(treatment_map=tmp_path / "absent.json"))
+    path.write_bytes(b'{"VAT-7.5": "standard_rated", "VAT-7.5 (inclusive)": "standard_rated"}')
+    mapping, sha = treatment_map_input(Namespace(treatment_map=path))
+    assert mapping == {"VAT-7.5": "standard_rated", "VAT-7.5 (inclusive)": "standard_rated"} and len(sha) == 64
 
 
 def test_vocabulary_and_snapshot_constants_equal_the_late_path_and_settings() -> None:
