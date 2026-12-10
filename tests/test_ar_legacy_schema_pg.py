@@ -27,8 +27,14 @@ CUTOFF = datetime(2025, 12, 31, 23, 59, 59, tzinfo=UTC)
 DDL = (
     "DROP SCHEMA IF EXISTS ar CASCADE",
     "DROP SCHEMA IF EXISTS gl CASCADE",
+    "DROP SCHEMA IF EXISTS tax CASCADE",
     "CREATE SCHEMA ar",
     "CREATE SCHEMA gl",
+    "CREATE SCHEMA tax",
+    "CREATE TABLE tax.tax_code (tax_code_id uuid PRIMARY KEY, tax_code text, tax_type text)",
+    "CREATE TABLE ar.invoice_line (line_id uuid PRIMARY KEY, invoice_id uuid, line_number int, tax_code_id uuid)",
+    "CREATE TABLE ar.invoice_line_tax (line_id uuid, tax_code_id uuid, sequence int, base_amount numeric, "
+    "tax_rate numeric, tax_amount numeric)",
     "CREATE TABLE ar.customer (customer_id uuid PRIMARY KEY, legal_name text, trading_name text, dotmac_sub_id text)",
     "CREATE TABLE gl.journal_entry (journal_entry_id uuid PRIMARY KEY, status text, posting_date date, "
     "reversal_journal_id uuid)",
@@ -94,6 +100,7 @@ def legacy(engine):
     with engine.begin() as c:
         c.exec_driver_sql("DROP SCHEMA ar CASCADE")
         c.exec_driver_sql("DROP SCHEMA gl CASCADE")
+        c.exec_driver_sql("DROP SCHEMA tax CASCADE")
 
 
 def _read(engine, *keys):
@@ -183,7 +190,8 @@ def _cli_census(engine, tmp_path, monkeypatch, *extra):
     monkeypatch.setenv("LEGACY_DATABASE_URL", engine.url.render_as_string(hide_password=False))
     monkeypatch.setenv("ERP_SELLER_LEGAL_NAME", "Seller Ltd")
     monkeypatch.setenv("ERP_SELLER_ADDRESS_LINE", "1 Example Rd")
-    argv = _argv(tmp_path, "census", *extra)
+    (tmp_path / "map.json").write_text(json.dumps({"VAT-7.5": "standard_rated"}))
+    argv = _argv(tmp_path, "census", "--treatment-map", str(tmp_path / "map.json"), *extra)
     code = cli.main(argv)
     return code, json.loads(open(argv[argv.index("--receipt") + 1]).read())
 
@@ -212,3 +220,51 @@ def test_a_payment_with_a_real_rate_refuses_and_unlisted_stays_unchanged(engine,
     assert code == 2 and receipt["refusal"] == f"ar_currency_relabel_invalid:{PAY}:exchange_rate_not_unity"
     code, receipt = _cli_census(engine, tmp_path, monkeypatch)  # unlisted: census still forms (attribution refuses)
     assert code == 0
+
+
+def test_the_loader_reads_the_treatment_and_rate_of_taxed_vat_lines_only_and_only_when_a_map_is_given(engine):
+    vat, wht = UUID(int=0x71), UUID(int=0x72)
+    l1, l2, l3 = (UUID(int=0x81 + n) for n in range(3))
+    with engine.begin() as c:
+        c.execute(
+            sa.text("INSERT INTO tax.tax_code VALUES (:v, 'VAT7.5', 'VAT'), (:w, 'WHT5', 'WITHHOLDING')"),
+            {"v": vat, "w": wht},
+        )
+        c.execute(
+            sa.text("INSERT INTO ar.invoice_line VALUES (:a, :i, 1), (:b, :i, 2), (:c, :i, 3)"),
+            {"a": l1, "b": l2, "c": l3, "i": INV},
+        )
+        c.execute(
+            sa.text(
+                "INSERT INTO ar.invoice_line_tax VALUES (:a, :v, 1, 100, 0.0750, 7.50), (:b, :v, 1, 100, 0.075, 7.50), "
+                "(:c, :v, 1, 100, 0.075, 0), (:a, :w, 2, 100, 0.05, 5.00)"
+            ),
+            {"a": l1, "b": l2, "c": l3, "v": vat, "w": wht},
+        )
+    with engine.connect() as source, source.begin():
+        source.execute(sa.text("SET TRANSACTION READ ONLY"))
+        without = load_legacy_rows(source, CUTOFF)
+        mapped = load_legacy_rows(source, CUTOFF, {"VAT7.5": "standard_rated"})
+        unmapped = load_legacy_rows(source, CUTOFF, {})
+    assert "tax_treatments" not in without["invoices"][0]  # the late path's reader is unchanged
+    assert mapped["invoices"][0]["tax_treatments"] == [["standard_rated", "0.075"]]  # one rate, zero-tax and WHT out
+    assert unmapped["invoices"][0]["tax_treatments"] == [["VAT7.5", "0.075"]]  # unknown to dotmac_tax: refused later
+    assert (
+        mapped["invoices"][0]["tax_line_code_present"] is True and "tax_line_code_present" not in without["invoices"][0]
+    )
+
+
+def test_the_loader_reports_whether_any_line_carries_a_tax_code(engine):
+    code, line = UUID(int=0x73), UUID(int=0x91)
+    with engine.begin() as c:
+        c.execute(sa.text("INSERT INTO tax.tax_code VALUES (:c, 'VAT7.5', 'VAT')"), {"c": code})
+        c.execute(sa.text("INSERT INTO ar.invoice_line VALUES (:l, :i, 1, NULL)"), {"l": line, "i": INV})
+    with engine.connect() as source, source.begin():
+        source.execute(sa.text("SET TRANSACTION READ ONLY"))
+        assert load_legacy_rows(source, CUTOFF, {})["invoices"][0]["tax_line_code_present"] is False  # no code at all
+    with engine.begin() as c:
+        c.execute(sa.text("UPDATE ar.invoice_line SET tax_code_id = :c"), {"c": code})  # a line code, no line-tax row
+    with engine.connect() as source, source.begin():
+        source.execute(sa.text("SET TRANSACTION READ ONLY"))
+        row = load_legacy_rows(source, CUTOFF, {})["invoices"][0]
+    assert row["tax_line_code_present"] is True and row["tax_treatments"] == []  # present code, no rate: unresolved

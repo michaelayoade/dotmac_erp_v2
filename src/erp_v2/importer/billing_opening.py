@@ -38,6 +38,11 @@ opening_variance_validation.py:149-157). So a row is NEVER credit_notes inside b
 translations;
 the census (`ar_census`) routes unapplied credit notes and excluded partitions to the register.
 
+Original-document evidence (F6.3): every amount (tax, taxable basis) is the invoice HEADER's, never the lines'; only
+the treatment and rate come from the recorded line tax codes (`tax_treatment`). A document billing's preview would
+block (`original_document_total_mismatch`, `tax_treatment_unresolved`) excludes its partition with that reason; legacy
+allocation rows of 0.00 are ignored and listed.
+
 Identity kinds are `invoice` and `payment`: a12's variance ledger only resolves a variance whose source kind is in
 its closed itemised set and equals the population identity, so `ar_invoice` / `ar_customer_payment` (revision 2
 section 3) cannot be used while stored-balance variances are carried.
@@ -50,7 +55,7 @@ import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 
 from dotmac_billing import (
     ImportOpeningAccountV2,
@@ -60,6 +65,7 @@ from dotmac_billing import (
     preview_opening_account_import_v2,
 )
 from dotmac_billing.contracts import (
+    AppliedTaxSnapshotV1,
     DueDateBasisV1,
     PartyDocumentSnapshotV1,
     PaymentInstructionsSnapshotV1,
@@ -89,6 +95,8 @@ from dotmac_billing.opening_variance_contracts import OpeningPartitionMeasuresV1
 from dotmac_kernel.cache import TenantScope
 from dotmac_kernel.money import Currency, Money
 
+from erp_v2.importer.tax_treatment import TREATMENTS
+
 SOURCE_SYSTEM = "legacy-erp"
 MAPPING_VERSION = "erp-billing-opening/2"
 INVOICE_KIND = "invoice"
@@ -109,6 +117,16 @@ CURRENCY_REASON = "currency_mismatch"
 CUSTOMER_SNAPSHOT_REASON = "customer_snapshot_missing"
 PAYMENT_OVERALLOCATED_REASON = "payment_overallocated"
 STORED_VARIANCE_REASON = "stored_balance_difference"
+# Billing's own preview check (opening_receivable_validation: original_document_total_mismatch), mirrored so a v1
+# document fault excludes ITS partition with a name instead of failing the whole run at preview.
+TOTAL_MISMATCH_REASON = "original_document_total_mismatch"
+# Header tax is non-zero but the invoice's taxed lines name no single recorded (treatment, rate): no honest snapshot.
+TAX_UNRESOLVED_REASON = "tax_treatment_unresolved"
+
+# Tax snapshot constants: the F7 late path's (late_commands.JURISDICTION / POLICY_ID / POLICY_VERSION).
+TAX_JURISDICTION = "NG"
+TAX_POLICY_ID = "legacy-erp-as-recorded"
+TAX_POLICY_VERSION = "1"
 
 ORIGINS = ("native", "dotmac_sub", "splynx")
 
@@ -138,6 +156,8 @@ class OpeningTranslationContext:
     payment_instructions: PaymentInstructionsSnapshotV1
     document_profile_code: str = "legacy-erp-invoice"
     document_profile_version: str = "1"
+    # Setting, default OFF (None): see `original_tax_evidence`. A run setting, so it is bound by the census and plan.
+    header_standard_rate: Decimal | None = None
     locale: str = "en-NG"
     timezone: str = "Africa/Lagos"
     source_authority: str = "legacy-erp-readonly-export"
@@ -165,6 +185,10 @@ class OpeningTranslation:
     residual_minor_by_invoice: dict[str, int] = field(default_factory=dict)
     gross_minor_by_key: dict[str, int] = field(default_factory=dict)
     payment_residual_minor: dict[str, int] = field(default_factory=dict)
+    # Legacy allocation rows of exactly 0.00 (they move no money; billing refuses a zero discharge): ignored, listed.
+    zero_allocations: tuple[tuple[str, str], ...] = ()  # (payment key, invoice key)
+    # Items whose snapshot came from the header-rate fallback (no line tax code at all), in key order.
+    header_rate_fallback: tuple[str, ...] = ()
 
     @property
     def open_ar_minor(self) -> int:
@@ -219,6 +243,76 @@ def _as_utc(value: datetime) -> datetime:
     return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
 
 
+HEADER_RATE_ROUNDING = "half_up_minor"  # the rounding mode of the header-rate test, recorded in the receipt
+
+
+def header_rate_tax_minor(subtotal_minor: int, rate: Decimal) -> int:
+    """subtotal x rate rounded HALF-UP to the minor unit (a VAT-inclusive back-calculation lands within it)."""
+    return int((Decimal(subtotal_minor) * rate).quantize(Decimal(1), rounding=ROUND_HALF_UP))
+
+
+def original_tax_evidence(
+    invoice: Mapping[str, object],
+    currency: str,
+    precision: int,
+    header_standard_rate: Decimal | None = None,
+) -> tuple[Decimal, Decimal, Decimal, tuple[AppliedTaxSnapshotV1, ...], bool] | str:
+    """The original document's (subtotal, tax, total, tax snapshots) from the invoice HEADER, or the exclusion reason.
+
+    Mirrors billing's preview (a16 opening_receivable_validation): a negative amount, or subtotal + tax != total in
+    minor units, is ``original_document_total_mismatch``; no tolerance. Every AMOUNT comes from the header: tax =
+    header ``tax_amount``, taxable basis = header ``subtotal``. A zero-tax document carries no snapshot (billing
+    requires the snapshot tax to sum to the document tax). Only the treatment and the rate come from the invoice's
+    recorded line tax codes (``tax_treatments``, see ``tax_treatment``): exactly one (treatment, rate) pair, a known
+    treatment and a fractional rate, else ``tax_treatment_unresolved``. Never a guess, never a computed rate.
+
+    ``header_standard_rate`` (a setting, default off): an invoice with header tax and NO line tax code of any kind
+    (``tax_line_code_present`` False) whose header tax equals subtotal x that rate ROUNDED HALF-UP to the minor unit
+    gets one ``standard_rated`` snapshot at that rate (amounts still the header's) and is reported as
+    ``header_rate_fallback``.
+    A present-but-ambiguous code, or any other rate, stays unresolved."""
+
+    grand = Decimal(str(invoice["total_amount"]))
+    subtotal = Decimal(str(invoice.get("subtotal", grand)))
+    tax = Decimal(str(invoice.get("tax_amount", 0)))
+    minors = [_minor(x, precision) for x in (subtotal, tax, grand)]
+    if any(m is None for m in minors):
+        return INEXACT_REASON
+    sub_m, tax_m, grand_m = minors  # type: ignore[misc]
+    if min(sub_m, tax_m, grand_m) < 0 or sub_m + tax_m != grand_m:
+        return TOTAL_MISMATCH_REASON
+    if tax_m == 0:
+        return subtotal, tax, grand, (), False
+    pairs = {(str(t), str(r)) for t, r in (invoice.get("tax_treatments") or ())}
+    fallback = False
+    if (
+        not pairs
+        and header_standard_rate is not None
+        and invoice.get("tax_line_code_present") is False  # the loader saw NO line tax code of any kind
+        and header_rate_tax_minor(sub_m, header_standard_rate) == tax_m  # half-up to the kobo: no band, no tolerance
+    ):
+        pairs, fallback = {("standard_rated", format(header_standard_rate.normalize(), "f"))}, True
+    if len(pairs) != 1:
+        return TAX_UNRESOLVED_REASON
+    ((treatment, rate_text),) = pairs
+    try:
+        rate = Decimal(rate_text)
+    except ArithmeticError:
+        return TAX_UNRESOLVED_REASON
+    if treatment not in TREATMENTS or not rate.is_finite() or not 0 <= rate <= 1:
+        return TAX_UNRESOLVED_REASON
+    snapshot = AppliedTaxSnapshotV1(
+        treatment_code=treatment,
+        jurisdiction_code=TAX_JURISDICTION,
+        policy_id=TAX_POLICY_ID,
+        policy_version=TAX_POLICY_VERSION,
+        rate=rate,
+        taxable_basis=_money(subtotal, currency, precision),
+        tax_amount=_money(tax, currency, precision),
+    )
+    return subtotal, tax, grand, (snapshot,), fallback
+
+
 def translate_partition(
     *,
     context: OpeningTranslationContext,
@@ -242,9 +336,15 @@ def translate_partition(
 
     partition = context.partition
     precision = partition.precision
+    # Zero allocations move nothing and billing refuses a zero discharge (historical_discharge_zero): ignored here,
+    # reported on the translation (the census lists them), and absent from every derivation below.
+    zero_allocations = sorted(
+        {(str(a["payment_id"]), str(a["invoice_id"])) for a in allocations if Decimal(str(a["amount_allocated"])) == 0}
+    )
+    allocations = [a for a in allocations if Decimal(str(a["amount_allocated"])) != 0]
     _require_fields("invoice", invoices, "invoice_id", INVOICE_REQUIRED_FIELDS)
     _require_fields("payment", payments, "payment_id", PAYMENT_REQUIRED_FIELDS)
-    result = OpeningTranslation(partition=partition)
+    result = OpeningTranslation(partition=partition, zero_allocations=tuple(zero_allocations))
     blockers = result.blockers
     credit_notes = result.unapplied_credit_notes
 
@@ -345,12 +445,23 @@ def translate_partition(
         if customer_snapshot_cache[customer_key] is None:
             blockers.append(OpeningBlocker(key, CUSTOMER_SNAPSHOT_REASON))
 
+    # The original document must be one billing's preview accepts (header totals, tax evidence), else the partition
+    # is excluded with the named reason: one v1 fault no longer fails the whole run.
+    fallback_keys: list[str] = []
+    for key in item_ids:
+        outcome = original_tax_evidence(invoice_by_id[key], partition.currency, precision, context.header_standard_rate)
+        if isinstance(outcome, str):
+            blockers.append(OpeningBlocker(key, outcome))
+        elif outcome[4]:
+            fallback_keys.append(key)
+
     if blockers:
         # Whole-partition exclusion: no items, lots, dispositions or variances are produced.
         result.unapplied_credit_notes = []
         result.census = {"invoices": len(invoices), "payments": len(payments), "carryable": False}
         return result
     result.unapplied_credit_notes = sorted(credit_notes, key=lambda h: (h.kind, h.source_key))
+    result.header_rate_fallback = tuple(sorted(fallback_keys))
 
     items: list[OpeningReceivableItemV1] = []
     dispositions: list[OpeningDispositionV1] = []
@@ -389,8 +500,10 @@ def translate_partition(
         customer = customer_snapshot_cache[str(invoice["customer_key"])]
         if customer is None:  # cannot happen: a missing snapshot blocked the partition above
             raise OpeningTranslationError(f"invoice {key}: customer snapshot vanished")
-        subtotal = Decimal(str(invoice.get("subtotal", grand)))
-        tax_total = Decimal(str(invoice.get("tax_amount", 0)))
+        evidence = original_tax_evidence(invoice, partition.currency, precision, context.header_standard_rate)
+        if isinstance(evidence, str):  # cannot happen: the same check blocked the partition above
+            raise OpeningTranslationError(f"invoice {key}: original document evidence vanished")
+        subtotal, tax_total, _grand, tax_snapshots, _fallback = evidence
         original = OpeningOriginalDocumentV1(
             document_number=str(invoice["invoice_number"]),
             issued_at=_as_utc(invoice["invoice_date"]),  # type: ignore[arg-type]
@@ -402,7 +515,7 @@ def translate_partition(
             seller=context.seller,
             customer=customer,
             party_tax_identities=(),
-            tax_snapshots=(),
+            tax_snapshots=tax_snapshots,
             fx_snapshot=None,
             tax_evidence_ref=f"legacy:{key}",
             fx_evidence_ref=f"legacy:{key}",
@@ -750,6 +863,7 @@ def preflight_opening_import(
 __all__ = [
     "CURRENCY_REASON",
     "CUSTOMER_SNAPSHOT_REASON",
+    "HEADER_RATE_ROUNDING",
     "INEXACT_REASON",
     "INVOICE_KIND",
     "INVOICE_REQUIRED_FIELDS",
@@ -763,6 +877,11 @@ __all__ = [
     "SOURCE_SYSTEM",
     "STORED_VARIANCE_REASON",
     "SUB_ORIGIN_FIELD",
+    "TAX_JURISDICTION",
+    "TAX_POLICY_ID",
+    "TAX_POLICY_VERSION",
+    "TAX_UNRESOLVED_REASON",
+    "TOTAL_MISMATCH_REASON",
     "UNAPPLIED_CREDIT_REASON",
     "OpeningBlocker",
     "OpeningPreflight",
@@ -774,6 +893,7 @@ __all__ = [
     "build_import_command",
     "build_manifest",
     "origin_of",
+    "original_tax_evidence",
     "preflight_opening_import",
     "translate_partition",
 ]
