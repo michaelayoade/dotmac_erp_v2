@@ -399,6 +399,10 @@ def _apply_opening(
         ),
         "plan_sha_not_self_consistent",
     )
+    # `opening_apply_scope` is dotmac-billing >= 0.1.0a17 (a16 lacks it). Refuse here, BEFORE the window is provisioned
+    # (a write), rather than fail at the loop with an AttributeError or run unscoped (about 3 h slower over 2,565
+    # partitions, outside the 10 h budget).
+    _require(hasattr(opening_queries, "opening_apply_scope"), "billing_opening_apply_scope_unavailable")
     scope = assembly.scope
     manifest = assembly.manifest()
     window_id = uuid5(NAMESPACE_URL, f"erp-ar-opening-window:{approved_plan_sha256}")
@@ -467,10 +471,9 @@ def _apply_opening(
     receipt["window_id"] = str(window_id)
 
     # 2. import every partition as the restricted principal (idempotent: a re-run replays the stored receipt)
-    # PM14 ERP-1 (lands WITH the dotmac-billing a17 repin; a16 has no `opening_apply_scope`): ONE scope around the whole
-    # partition loop so the window manifest decodes once per run, not once per partition. The seal below stays OUTSIDE
-    # the scope (billing's gate measures the loop under the scope and the seal separately); the scope's exit drops the
-    # decode cache on success and on any raise.
+    # ONE scope around the whole partition loop so the window manifest decodes once per run, not once per partition.
+    # The seal below stays OUTSIDE the scope (billing's gate times the loop under the scope and the seal separately);
+    # the scope's exit drops the decode cache on success and on any raise.
     with opening_queries.opening_apply_scope():
         for partition in assembly.partitions():
             try:

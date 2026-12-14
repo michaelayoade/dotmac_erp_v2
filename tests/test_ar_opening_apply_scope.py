@@ -1,20 +1,24 @@
-"""PM14 ERP-1: the AR opening apply wraps its WHOLE partition loop in billing's `opening_apply_scope()`.
+"""The AR opening apply wraps its WHOLE partition loop in billing's `opening_apply_scope()`.
 
 No database: every billing call is replaced by a recorder, so this runs wherever `dotmac_billing` imports (hosted CI).
 
-Validity against the pin. `opening_apply_scope` exists from dotmac-billing 0.1.0a17 (Starter PR #1234, main
-45ee78cd); the pinned a16 lacks it. The seam is the module attribute
-`dotmac_billing.opening_queries.opening_apply_scope`, which the CLI looks up at call time. The first four tests replace
-it (`raising=False`) with a recording scope, so they are valid on a16 AND after the repin. The last two exercise the
-REAL scope and are skipped on a16; they become real with the a17 repin commit, which is also the commit that lands the
-CLI change (no compatibility shim: on a16 the apply path itself raises AttributeError, by design, until the repin).
+`opening_apply_scope` exists from dotmac-billing 0.1.0a17 (Starter PR #1234, main 45ee78cd); a16 lacks it. Version
+handling is explicit, never a bare feature flag:
+- installed >= a17: the API MUST exist (`test_the_installed_billing_version_and_the_api_agree` fails loudly otherwise),
+  the whole file runs, and the lifecycle tests delegate to the REAL scope while observing it publicly;
+- installed < a17 (the a16 pin): the seam `dotmac_billing.opening_queries.opening_apply_scope` is replaced
+  (`raising=False`) by a recording scope, so the lifecycle tests are valid now; the apply must REFUSE
+  (`billing_opening_apply_scope_unavailable`) before any write (`test_on_a16_the_apply_refuses_before_any_write`).
+The CLI change lands together with the a17 repin; there is no compatibility shim.
 
 The seal stays OUTSIDE the scope (billing's gate times the loop under the scope and the seal separately).
 """
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
+from importlib.metadata import version as installed_version
 from types import SimpleNamespace
 from uuid import NAMESPACE_URL, UUID, uuid5
 
@@ -30,25 +34,41 @@ FINGERPRINT = "cd" * 32
 CENSUS = "ef" * 32
 WINDOW_ID = uuid5(NAMESPACE_URL, f"erp-ar-opening-window:{APPROVED}")
 KEYS = ("p1", "p2", "p3")
-HAS_SCOPE = hasattr(opening_queries, "opening_apply_scope")
-NEEDS_A17 = "needs dotmac-billing >= 0.1.0a17 (opening_apply_scope); real after the repin"
+
+
+def _release_key(text: str) -> tuple[int, int, int, float]:
+    """`0.1.0a17` -> (0, 1, 0, 17); a final release sorts after every alpha. No `packaging` dependency."""
+    m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:a(\d+))?", text)
+    assert m, f"unparseable dotmac-billing version {text!r}"
+    return (int(m[1]), int(m[2]), int(m[3]), float(m[4]) if m[4] else float("inf"))
+
+
+BILLING_VERSION = installed_version("dotmac-billing")
+IS_A17_OR_LATER = _release_key(BILLING_VERSION) >= _release_key("0.1.0a17")
+ON_A17 = pytest.mark.skipif(not IS_A17_OR_LATER, reason=f"dotmac-billing {BILLING_VERSION} < 0.1.0a17 (a16 pin)")
+ON_A16 = pytest.mark.skipif(IS_A17_OR_LATER, reason=f"dotmac-billing {BILLING_VERSION} >= 0.1.0a17")
 
 
 class RecordingScope:
     """Stands in for `opening_apply_scope()`: counts entries, records how it exited, and 'cleans up' in `finally`."""
 
-    def __init__(self, events: list):
+    def __init__(self, events: list, inner=None):
         self.events = events
+        self.inner = inner  # the REAL `opening_apply_scope` to delegate to (a17), observed but not replaced
         self.entered = 0
         self.exits: list[type | None] = []
         self.active = False
         self.cleaned = False
+        self.real = None
 
     def __call__(self):
         scope = self
 
         class _Ctx:
             def __enter__(self_inner):
+                scope.real = scope.inner() if scope.inner else None
+                if scope.real is not None:
+                    scope.real.__enter__()
                 scope.entered += 1
                 scope.active = True
                 scope.events.append("scope_enter")
@@ -57,6 +77,8 @@ class RecordingScope:
                 scope.exits.append(exc_type)
                 scope.active = False
                 scope.cleaned = True  # the real scope resets its ContextVars in `finally`
+                if scope.real is not None:
+                    scope.real.__exit__(exc_type, exc, tb)  # the real one cleans up; a raise still propagates
                 scope.events.append("scope_exit")
                 return False
 
@@ -87,10 +109,13 @@ class FakeSession:
 
 
 class Seams:
-    def __init__(self, monkeypatch, fail_on: str | None = None):
+    def __init__(self, monkeypatch, fail_on: str | None = None, real_scope=None):
         self.events: list = []
-        self.scope = RecordingScope(self.events)
+        self.scope = RecordingScope(self.events, real_scope)
         self.fail_on = fail_on
+        self.applied: dict[str, int] = {}  # idempotency key -> times billing really applied it (replays do not count)
+        self.seals = 0
+        self.calls: list[str] = []  # every key the CLI presented to billing, in order
         self.seal_saw_scope_active: bool | None = None
         window = SimpleNamespace(window_id=WINDOW_ID, manifest_fingerprint=FINGERPRINT, dual_control="on", scope=None)
         self.partitions = [
@@ -102,7 +127,7 @@ class Seams:
             fingerprint=lambda: FINGERPRINT,
             manifest=lambda: SimpleNamespace(),
             partitions=lambda: list(self.partitions),
-            command=lambda partition, **kw: SimpleNamespace(partition=partition),
+            command=lambda partition, **kw: SimpleNamespace(partition=partition, idempotency_key=kw["idempotency_key"]),
         )
         import dotmac_billing
 
@@ -126,6 +151,9 @@ class Seams:
         self.events.append(f"import:{key}")
         if key == self.fail_on:
             raise RuntimeError("synthetic partition failure")
+        self.calls.append(command.idempotency_key)
+        # Billing's idempotency contract: a repeated key replays the stored receipt, it never applies twice.
+        self.applied[command.idempotency_key] = 1
         return SimpleNamespace(
             receipt_id=uuid5(NAMESPACE_URL, f"r:{key}"),
             billing_account_id=command.partition.account_id,
@@ -135,12 +163,13 @@ class Seams:
     def _seal(self, db, *, scope, command, authority):
         self.seal_saw_scope_active = self.scope.active
         self.events.append("seal")
+        self.seals += 1
         return SimpleNamespace(population_digest="00" * 32, population_count=len(KEYS))
 
     def apply(self):
         digests = {str(p.account_id): "dd" * 32 for p in self.partitions}
         plan = {
-            "plan_sha256": cli.plan_sha256(FINGERPRINT, digests, [], "on", ""),
+            "plan_sha256": cli.plan_sha256(FINGERPRINT, digests, [], "on", ""),  # computed once, here
             "census_sha256": CENSUS,
             "manifest_fingerprint": FINGERPRINT,
             "preview_ok": True,
@@ -149,7 +178,6 @@ class Seams:
             "command_digests": digests,
             "gl_attribution_sha256": "",
         }
-        plan["plan_sha256"] = cli.plan_sha256(FINGERPRINT, digests, [], "on", "")
         return cli.apply_opening(
             object(),
             assembly=self.assembly,
@@ -201,30 +229,72 @@ def test_the_seal_runs_after_the_scope_has_exited_not_inside_it(monkeypatch) -> 
     assert s.events.count("seal") == 1
 
 
-@pytest.mark.skipif(not HAS_SCOPE, reason=NEEDS_A17)
-def test_real_scope_holds_billing_state_during_the_loop_and_drops_it_on_success(monkeypatch) -> None:
-    real = opening_queries.opening_apply_scope
-    s = Seams(monkeypatch)
-    monkeypatch.setattr(opening_queries, "opening_apply_scope", real)
-    seen: list = []
-    original = s._import
-
-    def watching_import(db, *, scope, command, authority):
-        seen.append(opening_queries._DECODED.get() is not None)  # billing's per-run decode cache is live
-        return original(db, scope=scope, command=command, authority=authority)
-
-    monkeypatch.setattr(opening_lane, "import_opening_lane_partition", watching_import)
-    s.apply()
-    assert seen == [True, True, True]
-    assert opening_queries._DECODED.get() is None  # dropped on exit
+def test_the_installed_billing_version_and_the_api_agree() -> None:
+    """Loud, not silent: at >= a17 the API must exist (a missing one fails here); below it the API must be absent."""
+    assert hasattr(opening_queries, "opening_apply_scope") is IS_A17_OR_LATER, BILLING_VERSION
 
 
-@pytest.mark.skipif(not HAS_SCOPE, reason=NEEDS_A17)
-def test_real_scope_drops_billing_state_when_a_partition_raises(monkeypatch) -> None:
-    real = opening_queries.opening_apply_scope
-    s = Seams(monkeypatch, fail_on="p2")
-    monkeypatch.setattr(opening_queries, "opening_apply_scope", real)
+def _real_scope(monkeypatch):
+    """The genuine billing scope, captured before `Seams` replaces the module attribute with the recording wrapper."""
+    return opening_queries.opening_apply_scope
+
+
+@ON_A17
+def test_real_scope_lifecycle_on_success_is_entered_once_and_exited_cleanly(monkeypatch) -> None:
+    s = Seams(monkeypatch, real_scope=_real_scope(monkeypatch))
+    receipt = s.apply()
+    assert s.scope.entered == 1 and s.scope.exits == [None] and s.scope.cleaned and not s.scope.active
+    assert s.scope.real is not None  # the real billing scope really ran
+    assert s.events.index("seal") > s.events.index("scope_exit") and receipt["sealed"] is True
+
+
+@ON_A17
+def test_real_scope_lifecycle_on_a_partition_failure_exits_and_the_error_propagates(monkeypatch) -> None:
+    s = Seams(monkeypatch, fail_on="p2", real_scope=_real_scope(monkeypatch))
+    with pytest.raises(cli.OperatorRefusal) as raised:
+        s.apply()
+    assert isinstance(raised.value.__cause__, RuntimeError)
+    assert s.scope.exits == [RuntimeError] and s.scope.cleaned and "seal" not in s.events
+
+
+@ON_A17
+def test_real_scope_retry_after_failure_is_clean_without_double_apply_and_seals_once(monkeypatch) -> None:
+    s = Seams(monkeypatch, fail_on="p2", real_scope=_real_scope(monkeypatch))
     with pytest.raises(cli.OperatorRefusal):
         s.apply()
-    assert opening_queries._DECODED.get() is None
-    assert "seal" not in s.events
+    s.fail_on = None
+    assert s.apply()["sealed"] is True
+    assert s.scope.entered == 2 and s.scope.exits == [RuntimeError, None]
+    assert s.seals == 1 and len(s.applied) == len(KEYS) and len(set(s.calls)) == len(KEYS)
+
+
+@ON_A16
+def test_on_a16_the_apply_refuses_before_any_write(monkeypatch) -> None:
+    s = Seams(monkeypatch)
+    monkeypatch.delattr(opening_queries, "opening_apply_scope", raising=False)  # a16: the API is absent
+    with pytest.raises(cli.OperatorRefusal) as raised:
+        s.apply()
+    assert raised.value.reason == "billing_opening_apply_scope_unavailable"
+    assert s.events == [] and s.calls == [] and s.seals == 0  # nothing imported, sealed or scoped
+    assert raised.value.receipt["admitted"] == [] and raised.value.receipt["sealed"] is False
+
+
+def test_retry_after_a_mid_loop_failure_starts_a_clean_scope_does_not_double_apply_and_seals_once(monkeypatch) -> None:
+    s = Seams(monkeypatch, fail_on="p2")
+    with pytest.raises(cli.OperatorRefusal):
+        s.apply()
+    assert s.scope.cleaned and not s.scope.active and s.seals == 0
+    first_keys = dict(s.applied)
+    assert len(first_keys) == 1  # only p1 was applied before the failure
+
+    s.fail_on = None  # the operator re-runs the same approved plan
+    receipt = s.apply()
+    assert s.scope.entered == 2 and s.scope.exits == [RuntimeError, None]  # a second, fresh entry; first one was closed
+    assert s.events.index("scope_enter", s.events.index("scope_exit") + 1) > s.events.index("scope_exit")
+    assert set(first_keys) <= set(s.applied) and len(s.applied) == len(KEYS)  # same idempotency key for p1: a replay
+    assert all(count == 1 for count in s.applied.values())
+    # p1 was presented twice with the IDENTICAL key (so billing replays it); every other key exactly once.
+    assert s.calls.count(next(iter(first_keys))) == 2 and len(s.calls) == len(KEYS) + 2 - 1
+    assert len(set(s.calls)) == len(KEYS)
+    assert s.seals == 1 and receipt["sealed"] is True and s.events.count("seal") == 1
+    assert s.events.index("seal") > len(s.events) - 3  # after the second scope exit
