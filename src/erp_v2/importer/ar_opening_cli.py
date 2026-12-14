@@ -368,7 +368,12 @@ def _apply_opening(
 ) -> dict:
     """Provision -> import every partition -> seal. Raises OperatorRefusal on any refusal (aborts for a re-plan)."""
 
-    from dotmac_billing import get_opening_cash_target, get_opening_window, get_opening_window_admissions
+    from dotmac_billing import (
+        get_opening_cash_target,
+        get_opening_window,
+        get_opening_window_admissions,
+        opening_queries,
+    )
     from dotmac_billing import service as billing
     from dotmac_billing.errors import BillingError
     from dotmac_billing.opening_lane import import_opening_lane_partition, seal_opening_lane
@@ -462,61 +467,67 @@ def _apply_opening(
     receipt["window_id"] = str(window_id)
 
     # 2. import every partition as the restricted principal (idempotent: a re-run replays the stored receipt)
-    for partition in assembly.partitions():
-        try:
-            with Session(engine) as db, db.begin():
-                _set_tenant(db, scope.tenant_id)
-                target = get_opening_cash_target(db, scope=scope, billing_account_id=partition.account_id)
-                command = assembly.command(
-                    partition,
-                    target=target,
-                    migration_authority_ref=authority.migration_authority_ref,
-                    occurred_at=occurred_at,
-                    idempotency_key=f"erp-ar-opening:{approved_plan_sha256[:16]}:{partition.account_id}",
-                )
-                from dotmac_billing import opening_account_command_digest_v2
+    # PM14 ERP-1 (lands WITH the dotmac-billing a17 repin; a16 has no `opening_apply_scope`): ONE scope around the whole
+    # partition loop so the window manifest decodes once per run, not once per partition. The seal below stays OUTSIDE
+    # the scope (billing's gate measures the loop under the scope and the seal separately); the scope's exit drops the
+    # decode cache on success and on any raise.
+    with opening_queries.opening_apply_scope():
+        for partition in assembly.partitions():
+            try:
+                with Session(engine) as db, db.begin():
+                    _set_tenant(db, scope.tenant_id)
+                    target = get_opening_cash_target(db, scope=scope, billing_account_id=partition.account_id)
+                    command = assembly.command(
+                        partition,
+                        target=target,
+                        migration_authority_ref=authority.migration_authority_ref,
+                        occurred_at=occurred_at,
+                        idempotency_key=f"erp-ar-opening:{approved_plan_sha256[:16]}:{partition.account_id}",
+                    )
+                    from dotmac_billing import opening_account_command_digest_v2
 
-                digest = opening_account_command_digest_v2(command)
-                db.execute(sa.text(f"SET LOCAL ROLE {WRITER_ROLE}"))
-                result = import_opening_lane_partition(db, scope=scope, command=command, authority=authority)
-                db.execute(sa.text("RESET ROLE"))
-                db.execute(
-                    sa.text(
-                        f"INSERT INTO public.{TABLE} (id, tenant_id, source_account_key, currency, billing_account_id, "
-                        "billing_receipt_id, posting_group_id, window_id, command_digest, manifest_fingerprint, "
-                        "census_sha256, snapshot_sha256, plan_sha256, applied_by) VALUES "
-                        "(:id, :t, :k, :c, :a, :r, :g, :w, :d, :m, :cs, :ss, :p, :by) "
-                        "ON CONFLICT (tenant_id, billing_account_id) DO NOTHING"
-                    ),
-                    {
-                        "id": uuid5(NAMESPACE_URL, f"erp-ar-opening-admission:{result.receipt_id}"),
-                        "t": scope.tenant_id,
-                        "k": partition.source_account_key,
-                        "c": partition.currency,
-                        "a": result.billing_account_id,
-                        "r": result.receipt_id,
-                        "g": result.posting_group_id,
-                        "w": window_id,
-                        "d": digest,
-                        "m": assembly.fingerprint(),
-                        "cs": assembly.census.sha256,
-                        "ss": assembly.census.snapshot_sha256,
-                        "p": approved_plan_sha256,
-                        "by": applied_by,
-                    },
-                )
-                receipt["admitted"].append(
-                    {
-                        "partition": partition.source_account_key,
-                        "currency": partition.currency,
-                        "receipt_id": str(result.receipt_id),
-                        "posting_group_id": str(result.posting_group_id),
-                        "command_digest": digest,
-                    }
-                )
-        except BillingError as exc:  # operational hold or any refusal: abort for a re-plan, no hold path
-            receipt["aborted"] = {"partition": partition.source_account_key, "code": exc.code}
-            raise OperatorRefusal(f"import_refused:{exc.code}") from exc
+                    digest = opening_account_command_digest_v2(command)
+                    db.execute(sa.text(f"SET LOCAL ROLE {WRITER_ROLE}"))
+                    result = import_opening_lane_partition(db, scope=scope, command=command, authority=authority)
+                    db.execute(sa.text("RESET ROLE"))
+                    db.execute(
+                        sa.text(
+                            f"INSERT INTO public.{TABLE} (id, tenant_id, source_account_key, currency, "
+                            "billing_account_id, billing_receipt_id, posting_group_id, window_id, command_digest, "
+                            "manifest_fingerprint, "
+                            "census_sha256, snapshot_sha256, plan_sha256, applied_by) VALUES "
+                            "(:id, :t, :k, :c, :a, :r, :g, :w, :d, :m, :cs, :ss, :p, :by) "
+                            "ON CONFLICT (tenant_id, billing_account_id) DO NOTHING"
+                        ),
+                        {
+                            "id": uuid5(NAMESPACE_URL, f"erp-ar-opening-admission:{result.receipt_id}"),
+                            "t": scope.tenant_id,
+                            "k": partition.source_account_key,
+                            "c": partition.currency,
+                            "a": result.billing_account_id,
+                            "r": result.receipt_id,
+                            "g": result.posting_group_id,
+                            "w": window_id,
+                            "d": digest,
+                            "m": assembly.fingerprint(),
+                            "cs": assembly.census.sha256,
+                            "ss": assembly.census.snapshot_sha256,
+                            "p": approved_plan_sha256,
+                            "by": applied_by,
+                        },
+                    )
+                    receipt["admitted"].append(
+                        {
+                            "partition": partition.source_account_key,
+                            "currency": partition.currency,
+                            "receipt_id": str(result.receipt_id),
+                            "posting_group_id": str(result.posting_group_id),
+                            "command_digest": digest,
+                        }
+                    )
+            except BillingError as exc:  # operational hold or any refusal: abort for a re-plan, no hold path
+                receipt["aborted"] = {"partition": partition.source_account_key, "code": exc.code}
+                raise OperatorRefusal(f"import_refused:{exc.code}") from exc
 
     # 3. seal with the coupled watermark and the full admissions population
     with Session(engine) as db, db.begin():
