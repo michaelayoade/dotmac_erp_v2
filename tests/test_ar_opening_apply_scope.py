@@ -2,21 +2,14 @@
 
 No database: every billing call is replaced by a recorder, so this runs wherever `dotmac_billing` imports (hosted CI).
 
-`opening_apply_scope` exists from dotmac-billing 0.1.0a17 (Starter PR #1234, main 45ee78cd); a16 lacks it. Version
-handling is explicit, never a bare feature flag:
-- installed >= a17: the API MUST exist (`test_the_installed_billing_version_and_the_api_agree` fails loudly otherwise),
-  the whole file runs, and the lifecycle tests delegate to the REAL scope while observing it publicly;
-- installed < a17 (the a16 pin): the seam `dotmac_billing.opening_queries.opening_apply_scope` is replaced
-  (`raising=False`) by a recording scope, so the lifecycle tests are valid now; the apply must REFUSE
-  (`billing_opening_apply_scope_unavailable`) before any write (`test_on_a16_the_apply_refuses_before_any_write`).
-The CLI change lands together with the a17 repin; there is no compatibility shim.
+Billing a17 must expose the real scope. Removing that API in one test simulates the older wheel
+and proves the CLI still refuses before writing. All lifecycle cases run against the pinned wheel.
 
 The seal stays OUTSIDE the scope (billing's gate times the loop under the scope and the seal separately).
 """
 
 from __future__ import annotations
 
-import re
 from datetime import UTC, datetime
 from importlib.metadata import version as installed_version
 from types import SimpleNamespace
@@ -29,24 +22,9 @@ from erp_v2.importer import ar_opening_cli as cli
 from erp_v2.importer import ar_opening_role as role_guard
 
 TENANT = UUID("00000000-0000-0000-0000-0000000000aa")
-APPROVED = "ab" * 32
 FINGERPRINT = "cd" * 32
 CENSUS = "ef" * 32
-WINDOW_ID = uuid5(NAMESPACE_URL, f"erp-ar-opening-window:{APPROVED}")
 KEYS = ("p1", "p2", "p3")
-
-
-def _release_key(text: str) -> tuple[int, int, int, float]:
-    """`0.1.0a17` -> (0, 1, 0, 17); a final release sorts after every alpha. No `packaging` dependency."""
-    m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:a(\d+))?", text)
-    assert m, f"unparseable dotmac-billing version {text!r}"
-    return (int(m[1]), int(m[2]), int(m[3]), float(m[4]) if m[4] else float("inf"))
-
-
-BILLING_VERSION = installed_version("dotmac-billing")
-IS_A17_OR_LATER = _release_key(BILLING_VERSION) >= _release_key("0.1.0a17")
-ON_A17 = pytest.mark.skipif(not IS_A17_OR_LATER, reason=f"dotmac-billing {BILLING_VERSION} < 0.1.0a17 (a16 pin)")
-ON_A16 = pytest.mark.skipif(IS_A17_OR_LATER, reason=f"dotmac-billing {BILLING_VERSION} >= 0.1.0a17")
 
 
 class RecordingScope:
@@ -117,10 +95,17 @@ class Seams:
         self.seals = 0
         self.calls: list[str] = []  # every key the CLI presented to billing, in order
         self.seal_saw_scope_active: bool | None = None
-        window = SimpleNamespace(window_id=WINDOW_ID, manifest_fingerprint=FINGERPRINT, dual_control="on", scope=None)
         self.partitions = [
             SimpleNamespace(source_account_key=k, currency="NGN", account_id=uuid5(NAMESPACE_URL, k)) for k in KEYS
         ]
+        self.digests = {str(p.account_id): "dd" * 32 for p in self.partitions}
+        self.plan_hash = cli.plan_sha256(FINGERPRINT, self.digests, [], "on", "")
+        self.window = SimpleNamespace(
+            window_id=uuid5(NAMESPACE_URL, f"erp-ar-opening-window:{self.plan_hash}"),
+            manifest_fingerprint=FINGERPRINT,
+            dual_control="on",
+            scope=None,
+        )
         self.assembly = SimpleNamespace(
             scope=SimpleNamespace(tenant_id=TENANT),
             census=SimpleNamespace(sha256=CENSUS, snapshot_sha256="11" * 32),
@@ -137,14 +122,14 @@ class Seams:
         mp.setattr(cli, "manifest_variances", lambda manifest: [])
         mp.setattr(cli, "t1_credit_by_currency", lambda manifest: {})
         mp.setattr(cli, "_cash_lot_split", lambda manifest: {})
-        mp.setattr(dotmac_billing, "get_opening_window", lambda db, scope: window)
+        mp.setattr(dotmac_billing, "get_opening_window", lambda db, scope: self.window)
         mp.setattr(dotmac_billing, "get_opening_cash_target", lambda db, scope, billing_account_id: None)
         mp.setattr(dotmac_billing, "get_opening_window_admissions", lambda db, scope: [])
         mp.setattr(dotmac_billing, "opening_account_command_digest_v2", lambda command: "dd" * 32)
         mp.setattr(opening_window_contracts, "SealOpeningWindowV1", lambda **kw: SimpleNamespace(**kw))
         mp.setattr(opening_lane, "import_opening_lane_partition", self._import)
         mp.setattr(opening_lane, "seal_opening_lane", self._seal)
-        mp.setattr(opening_queries, "opening_apply_scope", self.scope, raising=False)  # the a16/a17 seam
+        mp.setattr(opening_queries, "opening_apply_scope", self.scope)
 
     def _import(self, db, *, scope, command, authority):
         key = command.partition.source_account_key
@@ -167,15 +152,14 @@ class Seams:
         return SimpleNamespace(population_digest="00" * 32, population_count=len(KEYS))
 
     def apply(self):
-        digests = {str(p.account_id): "dd" * 32 for p in self.partitions}
         plan = {
-            "plan_sha256": cli.plan_sha256(FINGERPRINT, digests, [], "on", ""),  # computed once, here
+            "plan_sha256": self.plan_hash,
             "census_sha256": CENSUS,
             "manifest_fingerprint": FINGERPRINT,
             "preview_ok": True,
             "variances": [],
             "dual_control": "on",
-            "command_digests": digests,
+            "command_digests": self.digests,
             "gl_attribution_sha256": "",
         }
         return cli.apply_opening(
@@ -230,8 +214,16 @@ def test_the_seal_runs_after_the_scope_has_exited_not_inside_it(monkeypatch) -> 
 
 
 def test_the_installed_billing_version_and_the_api_agree() -> None:
-    """Loud, not silent: at >= a17 the API must exist (a missing one fails here); below it the API must be absent."""
-    assert hasattr(opening_queries, "opening_apply_scope") is IS_A17_OR_LATER, BILLING_VERSION
+    assert installed_version("dotmac-billing") == "0.1.0a17"
+    assert callable(opening_queries.opening_apply_scope)
+
+
+def test_existing_window_for_a_different_plan_still_refuses_before_import(monkeypatch) -> None:
+    s = Seams(monkeypatch)
+    s.window.window_id = uuid5(NAMESPACE_URL, "erp-ar-opening-window:" + "ab" * 32)
+    with pytest.raises(cli.OperatorRefusal, match="existing_window_differs"):
+        s.apply()
+    assert s.events == [] and s.calls == [] and s.seals == 0
 
 
 def _real_scope(monkeypatch):
@@ -239,7 +231,6 @@ def _real_scope(monkeypatch):
     return opening_queries.opening_apply_scope
 
 
-@ON_A17
 def test_real_scope_lifecycle_on_success_is_entered_once_and_exited_cleanly(monkeypatch) -> None:
     s = Seams(monkeypatch, real_scope=_real_scope(monkeypatch))
     receipt = s.apply()
@@ -248,7 +239,6 @@ def test_real_scope_lifecycle_on_success_is_entered_once_and_exited_cleanly(monk
     assert s.events.index("seal") > s.events.index("scope_exit") and receipt["sealed"] is True
 
 
-@ON_A17
 def test_real_scope_lifecycle_on_a_partition_failure_exits_and_the_error_propagates(monkeypatch) -> None:
     s = Seams(monkeypatch, fail_on="p2", real_scope=_real_scope(monkeypatch))
     with pytest.raises(cli.OperatorRefusal) as raised:
@@ -257,7 +247,6 @@ def test_real_scope_lifecycle_on_a_partition_failure_exits_and_the_error_propaga
     assert s.scope.exits == [RuntimeError] and s.scope.cleaned and "seal" not in s.events
 
 
-@ON_A17
 def test_real_scope_retry_after_failure_is_clean_without_double_apply_and_seals_once(monkeypatch) -> None:
     s = Seams(monkeypatch, fail_on="p2", real_scope=_real_scope(monkeypatch))
     with pytest.raises(cli.OperatorRefusal):
@@ -268,8 +257,7 @@ def test_real_scope_retry_after_failure_is_clean_without_double_apply_and_seals_
     assert s.seals == 1 and len(s.applied) == len(KEYS) and len(set(s.calls)) == len(KEYS)
 
 
-@ON_A16
-def test_on_a16_the_apply_refuses_before_any_write(monkeypatch) -> None:
+def test_missing_scope_refuses_before_any_write(monkeypatch) -> None:
     s = Seams(monkeypatch)
     monkeypatch.delattr(opening_queries, "opening_apply_scope", raising=False)  # a16: the API is absent
     with pytest.raises(cli.OperatorRefusal) as raised:

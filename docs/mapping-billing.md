@@ -191,6 +191,11 @@ migrator. The operator (`erp_owner`)'s `SET ROLE` membership is a Michael root s
 (`GRANT erp_billing_opening_writer TO erp_owner WITH SET TRUE, INHERIT FALSE, ADMIN FALSE`), revoked after the seal with the
 writer's INSERT grants (runbook F9).
 
+For Billing a17, `e2_0039` checks the active writer against that original list before adding SELECT and INSERT on
+`mod_billing.posting_consequences` (21 INSERT tables in total). It leaves a writer without the direct
+`accounting_facts` INSERT privilege untouched. Apply requires the expanded list and refuses effective database TEMP
+or execution of user-defined SECURITY DEFINER functions. No queue privilege is needed.
+
 Review af472276 hardening (architect findings):
 
 - PostgreSQL 16 or newer is required (`WITH SET TRUE, INHERIT FALSE` and `REVOKE ... OPTION FOR` are PG16). Any membership
@@ -236,7 +241,7 @@ Review af472276 hardening (architect findings):
   apply: `GRANT erp_billing_opening_writer TO erp_owner WITH SET TRUE, INHERIT FALSE, ADMIN FALSE;` (window-only SET,
   never INHERIT or ADMIN). This is safe in graph C because `app_admin` does not reach `erp_owner`, so the
   `writer_admin_reachable` guard still passes (the earlier concern came from the reversed test graph). After the seal:
-  `REVOKE erp_billing_opening_writer FROM erp_owner;`, plus the writer's INSERT grants (F9).
+  `REVOKE erp_billing_opening_writer FROM erp_owner;`, plus the writer's INSERT grants including `mod_billing.posting_consequences` (F9).
 - App_admin provision grants (DR3/B2, review F1/F5): **only on the dedicated v2 cluster (graph C, after the move to it,
   "L2"), never on the shared `dotmac-erp` cluster.** The AR-opening apply is not run on the shared cluster at all.
   Provision needs a CLOSED set of grants (`ar_opening_role.PROVISION_GRANTS`, proved minimal by the PG test that provisions,
