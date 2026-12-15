@@ -192,3 +192,26 @@ def test_real_pairing_declares_closed_map_and_no_accepted_mapping() -> None:
     assert quotes.constants["accepted_at"] is None
     assert lines.fk_rewrites == {"quote_id": "quote_line_parent"}
     assert "mod_sales.quotes" in _dest_tables()
+
+
+def test_refusal_key_matches_the_executor() -> None:
+    from erp_v2.importer import executor, transforms
+
+    assert lq.REFUSAL_KEY == executor.TRANSFORM_REFUSAL_KEY == transforms.REFUSAL_KEY
+
+
+def test_receipt_section_reports_counts_digests_and_the_accepted_unconverted_census() -> None:
+    statuses = {f"q{i}": s for i, s in enumerate(STATUSES)} | {"qa2": "ACCEPTED"}
+    q, ln, _, _ = _run(statuses)
+    q.destination_table, ln.destination_table = "mod_sales.quotes", "mod_sales.quote_lines"
+    apply = lq.receipt_section([q, ln], dry_run=False)
+    assert apply["equation_proven"] is True
+    quotes = apply["specs"]["mod_sales.quotes"]
+    assert quotes["read"] == 9 and quotes["written"] == 5 and quotes["named_refusals"] == 4
+    assert quotes["balanced"] and quotes["fully_named"]
+    assert quotes["by_reason"][lq.R_ACCEPTED_UNCONVERTED] == 2
+    assert quotes["accepted_unconverted_census"]["count"] == 2
+    assert len(quotes["accepted_unconverted_census"]["keys_sha256"]) == 64
+    assert "keys_by_reason" not in quotes  # digests only; the keys are in the receipt exceptions
+    assert "accepted_unconverted_census" not in apply["specs"]["mod_sales.quote_lines"]
+    assert lq.receipt_section([q], dry_run=True)["equation_proven"] is False

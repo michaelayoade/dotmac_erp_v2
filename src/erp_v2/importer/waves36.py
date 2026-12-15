@@ -757,7 +757,10 @@ WAVE4_PAIRINGS: Final[tuple[Pairing, ...]] = (
         sub_customer_ref=SubCustomerRef("quote_id", via_table="quote", via_key="quote_id", via_customer="customer_id"),
         note="gross_amount computes as quantity x unit_price (exact "
         "Decimal); rehearsal parity-checks amount+discount against it. quote_id rewrites through "
-        "quote_line_parent: lines of refused quotes are named refusals (legacy_quote_line_of_*), not FK failures",
+        "quote_line_parent: lines of quotes refused by STATUS are named refusals (legacy_quote_line_of_*). Lines of an "
+        "open quote that itself fails (no lead, mixed tax rate, no user label, a check) are not guarded: quote_id is "
+        "an fk_rewrite column, so the preloaded FK guard is off and they end as a destination ForeignKeyViolation, "
+        "itemised and counted but not named",
     ),
     *_generated(
         "mod_sales",

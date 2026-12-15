@@ -76,7 +76,9 @@ def engine(_bridge_engine):  # noqa: F811
     return _bridge_engine
 
 
-def test_open_quotes_land_and_closed_are_named_refusals(engine) -> None:
+def _land(engine, rows: dict[UUID, tuple[str, UUID]]) -> dict:
+    """Land ``rows`` ({quote id: (v1 status, customer id)}) through the real specs; only CUSTOMER has a lead."""
+
     # Unique tenant per run; the tenant is never deleted. Tenant creation seeds append-only migration-holding rows, so
     # the module database is disposable (as in the other importer PG tests) and cleanup is not a tenant DELETE.
     tenant = uuid4()
@@ -133,13 +135,13 @@ def test_open_quotes_land_and_closed_are_named_refusals(engine) -> None:
             "quantity numeric, unit_price numeric, discount_amount numeric, tax_amount numeric, "
             "line_total numeric)"
         )
-        for qid, status in STATUS_BY_QUOTE.items():
+        for qid, (status, customer) in rows.items():
             c.execute(
                 sa.text(
                     "INSERT INTO quote VALUES (:q,:t,:cu,:s,'NGN',100,0,0,100,NULL,NULL,'user-1',NULL,NULL,"
                     "now(),NULL,NULL)"
                 ),
-                dict(q=qid, t=tenant, cu=CUSTOMER, s=status),
+                dict(q=qid, t=tenant, cu=customer, s=status),
             )
             c.execute(
                 sa.text("INSERT INTO quote_line VALUES (:l,:q,1,'x',1,100,0,0,100)"),
@@ -155,7 +157,7 @@ def test_open_quotes_land_and_closed_are_named_refusals(engine) -> None:
                 "quote_line_parent": _quote_line_parent(src, c),
                 "quote_lead": _quote_lead(src, c),
                 "user_label": {"user-1": {"label": "Legacy User"}},
-                "quote_tax_rate": {q.hex: {"tax_rate": 0} for q in STATUS_BY_QUOTE},
+                "quote_tax_rate": {q.hex: {"tax_rate": 0} for q in rows},
             }
             q_report = execute_transform(src, c, by_dest["mod_sales.quotes"], id_maps=maps)
             l_report = execute_transform(
@@ -185,6 +187,25 @@ def test_open_quotes_land_and_closed_are_named_refusals(engine) -> None:
     finally:
         with engine.begin() as c:
             c.exec_driver_sql(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+    return dict(
+        q_report=q_report,
+        l_report=l_report,
+        landed=landed,
+        accepted_written=accepted_written,
+        line_parents=line_parents,
+        has_check=has_check,
+    )
+
+
+def test_open_quotes_land_and_closed_are_named_refusals(engine) -> None:
+    out = _land(engine, {q: (s, CUSTOMER) for q, s in STATUS_BY_QUOTE.items()})
+    q_report, l_report = out["q_report"], out["l_report"]
+    landed, accepted_written, line_parents, has_check = (
+        out["landed"],
+        out["accepted_written"],
+        out["line_parents"],
+        out["has_check"],
+    )
     assert has_check == 1
     assert landed == LANDED  # open quotes landed, lowercase, through ck_sales_quotes_status
     assert accepted_written == 0
@@ -197,3 +218,24 @@ def test_open_quotes_land_and_closed_are_named_refusals(engine) -> None:
     assert {UUID(k) for ks in lq.reconcile(q_report)["keys_by_reason"].values() for k in ks} == refused
     assert not [e for e in q_report.exceptions if not e.reason.startswith("transform_queue:legacy_quote_")]
     assert not [e for e in l_report.exceptions if not e.reason.startswith("transform_queue:legacy_quote_line_of_")]
+
+
+def test_open_quote_without_lead_fails_and_its_line_ends_as_unnamed_fk_exception(engine) -> None:
+    """F1: an open quote that fails on its own row (no lead) is itemised, and so is its line. The line is no longer
+    guarded by the preloaded FK check (quote_id is an fk_rewrite column), so it reaches the database and ends as a
+    destination ForeignKeyViolation, not a named parent-absent reason. The reconciliation still balances but is
+    not fully named."""
+
+    ok, no_lead = UUID(int=201), UUID(int=202)
+    out = _land(engine, {ok: ("SENT", CUSTOMER), no_lead: ("SENT", UUID(int=10))})
+    assert out["landed"] == {ok: "sent"}
+    assert out["line_parents"] == {ok}
+    q_rec, l_rec = lq.reconcile(out["q_report"]), lq.reconcile(out["l_report"])
+    assert [e.reason for e in out["q_report"].exceptions if e.source_key == str(no_lead)] == [
+        "no quote_lead lookup entry field 'lead_id' for id value"
+    ]
+    line_reasons = [e.reason for e in out["l_report"].exceptions]
+    assert len(line_reasons) == 1 and "ForeignKeyViolation" in line_reasons[0]
+    for rec in (q_rec, l_rec):
+        assert rec["read"] == 2 and rec["written"] == 1 and rec["named_refusals"] == 0
+        assert rec["other_exception_rows"] == 1 and rec["balanced"] and not rec["fully_named"]

@@ -7,14 +7,17 @@
   failures.
 - An unknown or NULL status is a named refusal, never a pass-through.
 - Nothing here writes or synthesises an accepted_* / snapshot / handoff field. Re-quoting live accepted quotes is a
-  later business step; the ACCEPTED refusal reason splits unconverted from converted so the existing evidence
-  mechanism doubles as the census of live accepted-but-unconverted quotes.
+  later business step; the ACCEPTED refusal reason splits unconverted from converted, so the exception evidence
+  carries a census of accepted-but-unconverted quotes. Scope caveat: the Sub customer-reference refusal runs before
+  any lookup, so ACCEPTED quotes of Sub-tagged customers are reported under that reason and are NOT in this census
+  (whether they are in scope is Michael's decision; the order is deliberately unchanged).
 """
 
 from __future__ import annotations
 
+import hashlib
 from collections import Counter
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, Final
 
 REFUSAL_KEY: Final = "_refusal"  # == executor.TRANSFORM_REFUSAL_KEY
@@ -67,6 +70,12 @@ def reconcile(report: Any) -> dict[str, Any]:
     ``report`` is a ``TransformReport`` (read, written, exceptions). Rows are counted by distinct source key, so a row
     with several exceptions counts once. ``balanced`` is the equation; ``fully_named`` additionally requires that
     every non-written row carries a named quote refusal (no other destination or lookup failure).
+
+    Caveats. (1) ``balanced`` is meaningful only on an apply: on a dry run the executor defines ``written`` as
+    ``read`` minus the exception keys, so the equation holds by construction. (2) A row carrying both a named quote
+    refusal and another exception is counted once, as named (named refusal wins). That cannot happen for the current
+    specs, because status is the first lookup and the executor stops at the first refusal. (3) A Sub-customer
+    refusal is an "other" exception here, not a named quote refusal (see the module docstring).
     """
 
     named: dict[str, set[str]] = {}
@@ -94,3 +103,33 @@ def reconcile(report: Any) -> dict[str, Any]:
 
 def count_by_reason(reasons: Iterable[str]) -> dict[str, int]:
     return dict(sorted(Counter(reasons).items()))
+
+
+QUOTE_TABLES: Final = ("mod_sales.quotes", "mod_sales.quote_lines")
+
+
+def _digest(keys: Iterable[str]) -> str:
+    return hashlib.sha256("\n".join(sorted(keys)).encode()).hexdigest()
+
+
+def receipt_section(reports: Sequence[Any], *, dry_run: bool) -> dict[str, Any]:
+    """Per-spec quote reconciliation for the execute receipt (counts and key digests; the itemised keys are already
+    in the receipt ``exceptions``). ``equation_proven`` is true only on an apply. The accepted-unconverted census is
+    the key set refused under ``R_ACCEPTED_UNCONVERTED`` (Sub-customer quotes excluded, see the module docstring)."""
+
+    section: dict[str, Any] = {"dry_run": dry_run, "equation_proven": not dry_run, "specs": {}}
+    for report in reports:
+        if report.destination_table not in QUOTE_TABLES:
+            continue
+        rec = reconcile(report)
+        keys = rec.pop("keys_by_reason")
+        entry: dict[str, Any] = {
+            "source_table": report.source_table,
+            **rec,
+            "keys_sha256_by_reason": {r: _digest(k) for r, k in keys.items()},
+        }
+        if report.destination_table == "mod_sales.quotes":
+            unconverted = keys.get(R_ACCEPTED_UNCONVERTED, [])
+            entry["accepted_unconverted_census"] = {"count": len(unconverted), "keys_sha256": _digest(unconverted)}
+        section["specs"][report.destination_table] = entry
+    return section
