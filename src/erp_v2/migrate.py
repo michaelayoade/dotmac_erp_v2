@@ -55,13 +55,13 @@ EXPECTED_HEADS: tuple[str, ...] = (
     "ap_0003_withdrawals",  # approvals 0.1.0a9
     "as_0001_assets",  # assets 0.1.0a1
     "ay_0001_analytics",  # analytics 0.1.0a1
-    "bi_0021_opening_late_items",  # billing 0.1.0a15
+    "bi_0023_opening_parse_once",  # billing 0.1.0a17
     "bk_0001_banking",  # banking 0.1.0a1
     "cg_0002_approval_withdrawals",  # commercial-agreements 0.1.0a4
     "cl_0001_collections",  # collections 0.1.0a1
     "cu_0001_customer_accounts",  # customers 0.1.0a2
     "do_0001_documents",  # documents 0.1.0a1
-    "e2_0038_billing_carried_bases",  # assembly e2 head, R8 carried VAT bases (e2_0034 reserved for WHT)
+    "e2_0039_ar_opening_writer_a17",  # assembly e2 head, opening writer (e2_0034 reserved for WHT)
     "dt_0001_durable_timers",  # durable-timers 0.1.0a1
     "ex_0002_claim_liabilities",  # expenses 0.1.0a2
     "fi_0002_selectable_planes",  # files 0.1.0a7

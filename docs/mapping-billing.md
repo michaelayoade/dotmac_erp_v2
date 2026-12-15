@@ -158,6 +158,103 @@ a12/a13 bind ONE window to ONE complete `OpeningManifestV2`; every command carri
 app_admin, import every partition and seal as the restricted NOLOGIN `erp_billing_opening_writer` created by
 `e2_0029`). The opening posts no GL.
 
+### F6.5 apply: budget gate, outcomes, evidence and the F7 entry check (Billing a18 pin; a17 had no later migration, heads unchanged)
+
+`apply` is hours long and irreversible at the seal, so it carries its own controls (`ar_opening_pause.py`):
+
+- **Outcome and exit code (`receipt.outcome`, apply only).** `sealed` = 0, `holds_resolved` = 0 (`admit-holds`), `sealed_holds_pending` = 8, `hold_unresolvable` = 9, `refused` = 2, `budget_hold` = 4 (printed
+  `paused (UNSEALED)`), `commit_uncertain` = 5 (printed `UNCERTAIN: reconcile`), `seal_unverified` = 5 (the seal
+  COMMITTED but the DB check did not pass; printed `SEALED but UNVERIFIED: run status`; reconcile, never re-plan). The
+  word "done" is retired for apply: exit 0 means sealed and nothing else. A killed run leaves an EMPTY receipt; that is
+  incomplete evidence, never success. The other commands' refusal payloads are unchanged (no `outcome`). `plan` exits 3
+  on blockers; `status` exits 6 (evidence defect) or 7 (`--require-f7`, not ready).
+- **Committed-only evidence.** `admitted[]` holds this run's NEW commits and is appended only AFTER the partition's
+  COMMIT. `in_flight` names the open partition (or `phase: seal`) with `status` `rolled_back` (the database reported the
+  error before the commit finished) or `unknown` (lost connection at COMMIT, exit 5). An unknown outcome is settled from
+  the DATABASE with `status` before any retry. After the `ON CONFLICT DO NOTHING` insert the persisted row is read back
+  and must equal the expected window, plan, account, receipt and digest; a mismatch aborts the partition and never
+  counts as progress. `sealed` is reported only after the seal COMMITS and the DB check below passes.
+- **Resume SKIPS committed partitions; it never replays them.** A command rebuilt for an already-imported partition
+  carries a moved cash target, and real a17 refuses it as a different request on the same idempotency key (hosted CI,
+  run 49440160929). At the start of every run the committed set for (window, plan) is read from the ERP admissions and
+  each row is matched against the LIVE Billing admission (`get_opening_window_admissions`): same receipt, the ERP
+  idempotency key as `request_identity`, the stored ERP command digest as `request_digest`, this scope and window, and
+  no live admission without an ERP row. Any mismatch refuses (`committed_admission_mismatch`); it is never a skip.
+- **Progress sidecar.** `<receipt>.progress` (JSONL, 0600, O_APPEND, **O_EXCL: one per run**, fsync per line, written
+  after the COMMIT) holds `run_started`, `setup_done`, one `partition` line per NEW commit (monotonic start/end, units
+  = lines + receipts) and every budget `decision`. A reused receipt path refuses `progress_sidecar_exists`. EVERY
+  existing `*.progress` in the receipts directory (plus `--prior-progress`) is read as prior evidence. A run refuses
+  `prior_progress_missing` when more than one committed account appears in no log (one is allowed: a kill between
+  COMMIT and the log write). A sidecar moved off the host with no committed gap is the one residual: the database
+  cannot hold a decision without a migration.
+- **Budget gate (in process, no pause-and-exit).** Typed `--budget-seconds`, `--held-count`, `--held-cost-seconds`,
+  `--seal-floor-seconds` (default 780) are bound into the receipt. **Hard floors no flag lowers:** seal floor >= 780 s,
+  held cost >= 34 s, budget <= 36,000 s (a higher budget needs `--override-approval-id`). The decision points are:
+  the START of every run when anything is already committed (a stale earlier `continue` is never trusted), the first
+  time the DB total reaches N = 20, every 100 new commits, and ALWAYS before the seal (a short plan or final segment is
+  checked too). Over budget = `budget_hold`, UNSEALED, durable and sticky: a same-plan restart refuses
+  `budget_hold_recorded` before any write.
+- **How strongly the budget is bound (do not read more into it).** `plan` prints `budget.budget_sha256`, a plain hash
+  of the four typed inputs, and `apply` refuses typed values that do not reproduce `--approved-budget-sha256`. It is
+  NOT part of `plan_sha256` (the window id derives from that sha), and `plan` prints a token for any inputs. The
+  binding is therefore exactly as strong as Michael's go text that names this token and the plan sha; the code only
+  keeps a later run from drifting away from what the go named. A release from a hold, or a budget above the ruling,
+  needs `--override-approval-id`; it is written to the receipt and the ledger and is **one-shot** (reuse refuses
+  `override_approval_id_reused`). The code cannot check the id against the register; the go must name it.
+- **Projection.** `T = measured (every logged NEW commit of every run, once) + setup + estimates for work not yet
+  measured only (unlogged commits, this run's cold start if unpaid, remaining units x s, seal floor, H x h)`. There is
+  no replay term. With fewer than 10 steady samples `s` is the max observed. **Estimates, not measurements:** the held
+  cost (34 s is the CI upper bound; local 17 s; never measured on the host) and the seal floor. **Setup COUNTS toward
+  the 10 h budget** (Michael's ruling F-6, 2026-12-15): it is the only behaviour, not a setting. The setup share is
+  still reported separately in each projection (`setup_seconds`, `total_seconds_excluding_setup`).
+- **Held partitions: sealed OUT, admitted AFTER the seal, inside the 10 h (Michael's ruling L-5, 2026-12-15).**
+  A BillingError at import that is an operational hold (closed mapping `HOLD_CODES`, keyed by billing's real codes, which carry the `billing.` prefix:
+  `billing.opening_target_not_pristine` -> `target_not_pristine`, `billing.opening_target_changed` ->
+  `import_refused`, the two typed reasons billing allows) no longer aborts the run, under `dual_control` "off" only
+  (under "on" nothing can admit a hold later, so a hold there is a refusal that aborts for a re-plan): the partition is recorded as HELD (`receipt.held[]`, a `held` progress line) and the run
+  continues; every other refusal still aborts for a re-plan. The seal takes the clean set plus the sorted hold list
+  with one typed reason each (a17 `seal_opening_window` accepts `held_account_ids` + `operational_holds`; the ERP
+  seal verifier now requires clean set + hold list == the census population, disjoint, every held account typed).
+  The apply then reports `sealed_holds_pending` (exit 8): sealed, but NOT complete. `ar_opening_cli admit-holds`
+  (same flags, plus `--hold-dispositions` JSON {account: {disposition_ref, disposition_digest sha256:...}},
+  `--maker-ref`, `--plan-file`) admits each sealed-hold account through billing's post-seal path
+  (`admit_held_opening_lane_partition`), one per transaction, as the writer, with the same outcome and exit codes
+  (`holds_resolved` 0, `budget_hold` 4, `commit_uncertain`/`seal_unverified` 5, `refused` 2), progress sidecar
+  (`hold_admission` lines, a different kind from `partition`) and budget: the projection reserves `max(H, holds met)
+  x h` before the seal and, after it, prices the pending holds at the held cost (>= 34 s, an ESTIMATE) or the slowest
+  hold admission MEASURED, whichever is larger, on top of the measured partitions, seal and setup.
+  **Cap:** more holds than the approved H abort the run BEFORE the seal (`held_exceeds_approved_h`), so a plan cannot
+  seal out an unbounded set. Run `admit-holds` BEFORE the F9 revoke of the writer's grants: it writes as the writer.
+  **Held accounts WITH ACTIVITY cannot currently be resolved, and F7 will not pass for them.** Billing a17 and a18
+  admit a held account after the seal only if it is still financially pristine (`opening_hold_post_seal_activity`
+  otherwise), and the two holds the importer can raise (`target_not_pristine`, `target_changed`) both mean activity on
+  the account. `admit-holds` is pristine-only by design: it refuses such an account with the NAMED outcome
+  `hold_unresolvable` (exit 9, `unresolvable[]` in the receipt, never silent) and `status --require-f7` keeps reporting
+  `held_unresolved`. Michael has asked billing for a new route for active held accounts; it is not built and nothing
+  else resolves them here.
+  **Two things are not in this change and need a reviewed decision:** (1) the writer's closed grant set does not
+  contain `opening_hold_admissions` (SELECT, INSERT), so `admit-holds` refuses (`writer_privileges_not_exact`) until
+  that widening is granted by a reviewed migration; `ar_opening_role.HOLD_ADMISSION_PRIVILEGES` names it and
+  `preflight(extra_privileges=...)` accepts exactly it, nothing is granted here; (2) under `dual_control` "on" billing
+  needs an Approvals port and the ERP has none (`RefusingHoldApprovals`), so hold admission is refused there
+  (`hold_admission_needs_approvals_adapter`); under "off" (the ERP default) none is needed or allowed.
+- **F7 entry check (DB-only).** `ar_opening_cli status --manifest M --plan PLAN --approved-plan-sha256 S [--progress P]
+  --require-f7`, read-only. Ready only when the window is SEALED and plan partitions = ERP admissions = LIVE Billing
+  admissions one to one (omission, substitution, extra, wrong scope or window each refuse), receipt/request identities
+  and digests agree, `opening_admission_population_digest` recomputed from the live rows equals the verified seal, and
+  EVERY sealed-hold account is resolved by a billing post-seal hold admission (`held_unresolved:<n>` refuses while any
+  is open; an admission for an account not on the hold list refuses). The originals are the plan minus the hold list;
+  post-seal admissions are counted separately and never as originals; each must also carry this plan's hold key
+  (`erp-ar-opening-hold:<plan16>:<account>`) as its import receipt's request identity and a well-formed reviewed
+  disposition digest. An exit code, a receipt or the local log is never F7 evidence.
+- **Recovery.** A window already SEALED in the DB refuses a re-run (`window_already_sealed_run_status`): read it with
+  `status --require-f7`. Otherwise re-run the SAME approved plan into a NEW receipt path, passing the approved plan
+  receipt with `--plan-file` (a plan rebuilt after imports carries moved cash targets and no longer reproduces the
+  approved sha). `--plan-file` is accepted only for a resume (the window exists) or for `admit-holds`, never on a
+  first apply; every rebuilt field except the per-partition digests and the blockers of committed partitions must equal
+  the approved plan (`plan_drift:<fields>`), and each NEW import re-derives its key-less command digest and requires it
+  to equal the plan's (`partition_digest_differs_from_plan`). Committed partitions are skipped after verification.
+
 Billing owner's a13 answers (paths under Starter `packages/dotmac-billing/src/dotmac_billing/`):
 
 - **P-1 = NO.** A customer x currency partition is the smallest holdable unit: any held or blocking row refuses the
@@ -190,6 +287,11 @@ exactly the R5 list (20 INSERT tables, 9 SELECT-only, `UPDATE(generation)` on `o
 migrator. The operator (`erp_owner`)'s `SET ROLE` membership is a Michael root step for the window only
 (`GRANT erp_billing_opening_writer TO erp_owner WITH SET TRUE, INHERIT FALSE, ADMIN FALSE`), revoked after the seal with the
 writer's INSERT grants (runbook F9).
+
+For Billing a17, `e2_0039` checks the active writer against that original list before adding SELECT and INSERT on
+`mod_billing.posting_consequences` (21 INSERT tables in total). It leaves a writer without the direct
+`accounting_facts` INSERT privilege untouched. Apply requires the expanded list and refuses effective database TEMP
+or execution of user-defined SECURITY DEFINER functions. No queue privilege is needed.
 
 Review af472276 hardening (architect findings):
 
@@ -236,7 +338,7 @@ Review af472276 hardening (architect findings):
   apply: `GRANT erp_billing_opening_writer TO erp_owner WITH SET TRUE, INHERIT FALSE, ADMIN FALSE;` (window-only SET,
   never INHERIT or ADMIN). This is safe in graph C because `app_admin` does not reach `erp_owner`, so the
   `writer_admin_reachable` guard still passes (the earlier concern came from the reversed test graph). After the seal:
-  `REVOKE erp_billing_opening_writer FROM erp_owner;`, plus the writer's INSERT grants (F9).
+  `REVOKE erp_billing_opening_writer FROM erp_owner;`, plus the writer's INSERT grants including `mod_billing.posting_consequences` (F9).
 - App_admin provision grants (DR3/B2, review F1/F5): **only on the dedicated v2 cluster (graph C, after the move to it,
   "L2"), never on the shared `dotmac-erp` cluster.** The AR-opening apply is not run on the shared cluster at all.
   Provision needs a CLOSED set of grants (`ar_opening_role.PROVISION_GRANTS`, proved minimal by the PG test that provisions,
