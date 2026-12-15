@@ -25,7 +25,7 @@ _IDENT = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
 SERVING_ROLES = ("app_user", "platform_api", "app_admin")
 
 _SCHEMA = "mod_billing"
-# bi_0009 docstring: INSERT closure.
+# Frozen for e2_0029, which runs before posting_consequences exists.
 INSERT_TABLES = (
     "documents",
     "posting_groups",
@@ -75,7 +75,11 @@ def _ident(role: str) -> str:
     return role
 
 
-def grant_lines(role: str = WRITER_ROLE) -> list[str]:
+def projection_grant(role: str = WRITER_ROLE) -> str:
+    return f"GRANT SELECT, INSERT ON mod_billing.posting_consequences TO {_ident(role)}"
+
+
+def grant_lines(role: str = WRITER_ROLE, *, include_projection: bool = False) -> list[str]:
     _ident(role)
     lines = [f"GRANT USAGE ON SCHEMA {_SCHEMA} TO {role}", f"GRANT USAGE ON SCHEMA public TO {role}"]
     for table in (*INSERT_TABLES, *SELECT_ONLY_TABLES):
@@ -86,10 +90,12 @@ def grant_lines(role: str = WRITER_ROLE) -> list[str]:
     lines.append(f"GRANT UPDATE (id) ON {_SCHEMA}.billing_accounts TO {role}")
     for table in KERNEL_TABLES:
         lines.append(f"GRANT SELECT, INSERT ON public.{table} TO {role}")
+    if include_projection:
+        lines.append(projection_grant(role))
     return lines
 
 
-def expected_privileges() -> set[tuple[str, str, str]]:
+def expected_privileges(*, include_projection: bool = False) -> set[tuple[str, str, str]]:
     """The exact closed set: (kind, object, privilege) with kind in schema / table / column."""
 
     out: set[tuple[str, str, str]] = {("schema", _SCHEMA, "USAGE"), ("schema", "public", "USAGE")}
@@ -102,6 +108,8 @@ def expected_privileges() -> set[tuple[str, str, str]]:
     for table in KERNEL_TABLES:
         out.add(("table", f"public.{table}", "SELECT"))
         out.add(("table", f"public.{table}", "INSERT"))
+    if include_projection:
+        out.update(("table", "mod_billing.posting_consequences", priv) for priv in ("SELECT", "INSERT"))
     return out
 
 
@@ -244,7 +252,26 @@ def assert_exact_privileges(conn, role: str = WRITER_ROLE, expected: set | None 
         raise WriterRoleRefused(f"writer_privileges_not_exact:extra={len(have - want)}:missing={len(want - have)}")
 
 
-def preflight(conn, role: str = WRITER_ROLE, *, operator: str | None = None, allow_creator: str | None = None) -> None:
+#: What billing's post-seal hold admission needs ON TOP of the closed set (a17 reads and writes the hold audit table).
+#: NOT granted by any migration here: widening the writer is a reviewed decision. `admit-holds` passes this to
+#: `preflight` so it refuses (fail closed) until that reviewed grant exists, and refuses any other widening.
+HOLD_ADMISSION_PRIVILEGES: frozenset = frozenset(
+    {
+        ("table", f"{_SCHEMA}.opening_hold_admissions", "SELECT"),
+        ("table", f"{_SCHEMA}.opening_hold_admissions", "INSERT"),
+    }
+)
+
+
+def preflight(
+    conn,
+    role: str = WRITER_ROLE,
+    *,
+    operator: str | None = None,
+    allow_creator: str | None = None,
+    include_projection: bool = False,
+    extra_privileges: frozenset = frozenset(),
+) -> None:
     """Apply-time check (also the final check of the migration): membership, posture, exact privileges, and that no
     non-superuser role can reach ADMIN on the writer. Apply allows NO exception. The migration passes `allow_creator`
     (current_user) only for the creator row it created in this very run, and only if no OTHER role reaches it."""
@@ -253,7 +280,22 @@ def preflight(conn, role: str = WRITER_ROLE, *, operator: str | None = None, all
     problems += admin_reachable_problems(conn, role, allow=frozenset({allow_creator} if allow_creator else ()))
     if problems:
         raise WriterRoleRefused("writer_role_refused:" + ",".join(sorted(set(problems))))
-    assert_exact_privileges(conn, role)
+    assert_exact_privileges(
+        conn, role, expected_privileges(include_projection=include_projection) | set(extra_privileges)
+    )
+    if include_projection:
+        # Direct ACL enumeration alone misses privileges inherited through PUBLIC.
+        if conn.scalar(sa.text("SELECT has_database_privilege(:role, current_database(), 'TEMP')"), {"role": role}):
+            raise WriterRoleRefused("writer_has_temp")
+        if conn.scalar(
+            sa.text(
+                "SELECT EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
+                "WHERE p.prosecdef AND n.nspname NOT IN ('pg_catalog', 'information_schema') "
+                "AND has_function_privilege(:role, p.oid, 'EXECUTE'))"
+            ),
+            {"role": role},
+        ):
+            raise WriterRoleRefused("writer_can_execute_definer")
 
 
 PROVISION_ROLE = "app_admin"

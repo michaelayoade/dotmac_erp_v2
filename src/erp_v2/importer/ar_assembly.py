@@ -8,8 +8,12 @@ injected values.
 Authorities supplied to billing's `OpeningLaneAssemblyAuthorityV1`:
 - import verifier: re-derivation (`verify_import_v2`); reversal is never qualified (`None`);
 - provision verifier: window manifest == the re-derived manifest, principal == the e2_0029 role (name AND oid);
-- seal verifier: admitted population == the census carryable set exactly, no holds, the expected coupled fence;
-- hold approvals: a port that ALWAYS refuses (holds are never used; an operational hold aborts the run).
+- seal verifier: admitted population + the sealed hold list == the census carryable set exactly (disjoint), every
+  held account carries its typed operational hold and nothing else is held, the expected coupled fence (ruling L-5:
+  held partitions seal OUT and are admitted post-seal);
+- hold approvals: a port that ALWAYS refuses. It is consulted only when the window binds dual_control "on"; under
+  "off" (the ERP default) billing admits a hold with a reviewed disposition and no approval. "on" has no Approvals
+  adapter yet, so a post-seal hold admission is refused there (fail closed).
 """
 
 from __future__ import annotations
@@ -171,7 +175,7 @@ class ArAssembly:
 
 
 class RefusingHoldApprovals:
-    """Holds are never used (rev 2 section 9, R4): the approval port ALWAYS refuses."""
+    """No Approvals adapter exists: the approval port ALWAYS refuses (only consulted under dual_control "on")."""
 
     def hold_approval(self, db, *, scope, request_id, subject_type, subject_id, content_digest):
         return None
@@ -330,9 +334,9 @@ class ErpSealVerifier:
             command.scope != asm.scope
             or command.manifest_fingerprint != fingerprint
             or len(admitted) != len(set(admitted))
-            or set(admitted) != set(expected_accounts)
-            or command.held_account_ids
-            or command.operational_holds  # no holds: an operational hold aborts the run for a re-plan
+            or set(admitted) & set(command.held_account_ids)
+            or set(admitted) | set(command.held_account_ids) != set(expected_accounts)
+            or set(command.held_account_ids) != {h.account_id for h in command.operational_holds}
             or command.coupled_watermark != self.expected_coupled_watermark
             or command.authority_ref != self.migration_authority_ref
             or any(a.manifest_fingerprint != fingerprint for a in command.admissions)

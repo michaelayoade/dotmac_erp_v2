@@ -301,7 +301,7 @@ wheels = [
 
 [[package]]
 name = "dotmac-billing"
-version = "0.1.0a16"
+version = "0.1.0a18"
 source = { registry = "https://registry.dotmac.io/api/packages/dotmac/pypi/simple/" }
 dependencies = [
     { name = "alembic" },
@@ -310,7 +310,7 @@ dependencies = [
     { name = "sqlalchemy" },
 ]
 wheels = [
-    { url = "https://registry.dotmac.io/api/packages/dotmac/pypi/files/dotmac-billing/0.1.0a16/dotmac_billing-0.1.0a16-py3-none-any.whl", hash = "sha256:3dbaa3024d604f7b060ec494d22f4e9e1cec6469fd9aa2dca248206bd904c995" },
+    { url = "https://registry.dotmac.io/api/packages/dotmac/pypi/files/dotmac-billing/0.1.0a18/dotmac_billing-0.1.0a18-py3-none-any.whl", hash = "sha256:219288a738712442cab1dce943b3ef3e108af4bf97f46001c3ced2ddf79a84e2" },
 ]
 
 [[package]]
@@ -440,7 +440,7 @@ requires-dist = [
     { name = "dotmac-approvals", specifier = "==0.1.0a9", index = "https://registry.dotmac.io/api/packages/dotmac/pypi/simple/" },
     { name = "dotmac-assets", specifier = "==0.1.0a1", index = "https://registry.dotmac.io/api/packages/dotmac/pypi/simple/" },
     { name = "dotmac-banking", specifier = "==0.1.0a1", index = "https://registry.dotmac.io/api/packages/dotmac/pypi/simple/" },
-    { name = "dotmac-billing", specifier = "==0.1.0a16", index = "https://registry.dotmac.io/api/packages/dotmac/pypi/simple/" },
+    { name = "dotmac-billing", specifier = "==0.1.0a18", index = "https://registry.dotmac.io/api/packages/dotmac/pypi/simple/" },
     { name = "dotmac-collections", specifier = "==0.1.0a1", index = "https://registry.dotmac.io/api/packages/dotmac/pypi/simple/" },
     { name = "dotmac-commercial-agreements", specifier = "==0.1.0a4", index = "https://registry.dotmac.io/api/packages/dotmac/pypi/simple/" },
     { name = "dotmac-customers", specifier = "==0.1.0a2", index = "https://registry.dotmac.io/api/packages/dotmac/pypi/simple/" },

@@ -75,3 +75,10 @@ inbound integrations), health checks, traffic switch, and rollback
 (legacy ERP untouched until the flip completes). Billing mutations
 stay frozen per the 2026-10-12 rule: no new repair/backfill commands
 are written under this cutover; data faults go to manual review.
+
+The AR opening apply (F6.5) pauses itself on a budget gate and reports one of four outcomes (exit 0 sealed, 2 refused,
+4 budget hold, 5 commit uncertain or seal unverified, 8 sealed with holds pending). F7 may start only after the read-only DB check `ar_opening_cli status --require-f7`
+passes; an exit code, a receipt or a log is never the evidence. See `docs/mapping-billing.md` ("F6.5 apply").
+Held partitions seal out and are admitted after the seal by `admit-holds`, inside the same 10 h; setup time counts
+toward the 10 h. F7 waits until no held item is unresolved. A held account with activity cannot currently be admitted (exit 9, named
+`hold_unresolvable`): F7 will not pass for it until billing provides a route. Run `admit-holds` before the F9 revoke.

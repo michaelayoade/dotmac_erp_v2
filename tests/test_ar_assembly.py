@@ -16,6 +16,7 @@ from dotmac_billing import (
 )
 from dotmac_billing.opening_lane import OpeningLaneAssemblyAuthorityV1
 from dotmac_billing.opening_receivable_validation import preview_opening_account_import_v2
+from dotmac_billing.opening_variance_contracts import OpeningOperationalHoldV1
 from dotmac_billing.opening_window_contracts import (
     OpeningWindowAdmissionV1,
     OpeningWindowProvisionVerificationRequestV1,
@@ -240,7 +241,7 @@ def test_provision_verifier_passes_and_refuses_a_wrong_principal_oid_name_or_man
     )
 
 
-def _seal(asm, *, accounts=None, held=(), watermark=FENCE, ref=REF):
+def _seal(asm, *, accounts=None, held=(), watermark=FENCE, ref=REF, reasons=None):
     fingerprint = asm.fingerprint()
     ids = accounts if accounts is not None else sorted(asm.population_account_ids(), key=str)
     admissions = tuple(
@@ -266,6 +267,11 @@ def _seal(asm, *, accounts=None, held=(), watermark=FENCE, ref=REF):
         authority_ref=ref,
         occurred_at=NOW,
         held_account_ids=tuple(sorted(held, key=str)),
+        operational_holds=tuple(
+            OpeningOperationalHoldV1(a, (reasons or {}).get(a, "target_not_pristine")) for a in sorted(held, key=str)
+        )
+        if reasons is not False
+        else (),
     )
 
 
@@ -291,6 +297,24 @@ def test_seal_verifier_passes_only_for_the_exact_census_population() -> None:
     assert _verify_seal(asm, _seal(asm, held=expected[:1])) is None  # holds are never used
     assert _verify_seal(asm, _seal(asm, watermark="other-fence")) is None
     assert _verify_seal(asm, _seal(asm, ref="dotmac-debt-register v9")) is None
+
+
+def test_l5_seal_verifier_accepts_typed_holds_sealed_out_and_nothing_else() -> None:
+    """Ruling L-5: the seal takes the clean set; the held partitions are on the sealed hold list with a typed reason."""
+
+    asm = assembly()
+    expected = sorted(asm.population_account_ids(), key=str)
+    held, clean = expected[:1], expected[1:]
+    assert _verify_seal(asm, _seal(asm, accounts=clean, held=held)) is not None  # clean set + typed hold == census
+    assert _verify_seal(asm, _seal(asm, accounts=clean, held=held, reasons={held[0]: "import_refused"})) is not None
+    # a hold with no typed operational reason, or a reason for an account that is not held
+    assert _verify_seal(asm, _seal(asm, accounts=clean, held=held, reasons=False)) is None
+    # the held account ALSO admitted (counted twice), or neither admitted nor held (a partition lost)
+    assert _verify_seal(asm, _seal(asm, accounts=expected, held=held)) is None
+    assert _verify_seal(asm, _seal(asm, accounts=clean[:-1] if clean else [], held=held)) is None
+    # a stranger on the hold list
+    assert _verify_seal(asm, _seal(asm, accounts=expected, held=[uuid4()])) is None
+    assert _verify_seal(asm, _seal(asm, accounts=clean, held=[*held, uuid4()])) is None
 
 
 def test_a_nonzero_provenance_origin_does_not_change_verification() -> None:

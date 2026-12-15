@@ -70,6 +70,8 @@ def _app_admin_provision_grants(engine):
         c.exec_driver_sql(f'REVOKE {WRITER_ROLE} FROM "{owner}"')
         c.exec_driver_sql(f'GRANT {WRITER_ROLE} TO "{owner}" WITH SET TRUE, INHERIT FALSE, ADMIN FALSE')
     with engine.begin() as c:
+        # Disposable hosted database only. Match the opening prerequisite for effective PUBLIC privileges.
+        c.exec_driver_sql(f'REVOKE TEMPORARY ON DATABASE "{engine.url.database}" FROM PUBLIC')
         c.exec_driver_sql("GRANT USAGE ON SCHEMA mod_billing TO app_admin")
         c.exec_driver_sql("GRANT SELECT ON ALL TABLES IN SCHEMA mod_billing TO app_admin")
         c.exec_driver_sql("GRANT INSERT ON mod_billing.opening_windows TO app_admin")
@@ -517,7 +519,8 @@ def test_writer_privileges_are_exactly_r5(engine):
         import erp_v2.migrations.versions.e2_0029_ar_opening_admissions as mig
 
         assert len(mig.INSERT_TABLES) == 20 and "opening_hold_admissions" not in mig.INSERT_TABLES
-        for table in mig.INSERT_TABLES:
+        assert "posting_consequences" not in mig.INSERT_TABLES
+        for table in (*mig.INSERT_TABLES, "posting_consequences"):
             assert has(table, "SELECT") and has(table, "INSERT"), table
             assert not any(has(table, p) for p in ("UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER")), table
         for table in mig.SELECT_ONLY_TABLES:
@@ -711,18 +714,20 @@ def test_an_adopted_role_is_stripped_to_exactly_r5_and_the_final_assertion_catch
     admin = _admin_engine()
     try:
         with engine.begin() as c:
-            rg.assert_exact_privileges(c, WRITER_ROLE)  # after the migration: exactly R5
+            rg.assert_exact_privileges(
+                c, WRITER_ROLE, rg.expected_privileges(include_projection=True)
+            )  # after the migration: exactly R5
             c.exec_driver_sql(f"GRANT SELECT ON mod_billing.document_lines TO {WRITER_ROLE}")  # a stray widening
             c.exec_driver_sql(f"GRANT UPDATE (epoch) ON mod_billing.opening_windows TO {WRITER_ROLE}")
             with pytest.raises(rg.WriterRoleRefused, match="writer_privileges_not_exact:extra=2"):
-                rg.assert_exact_privileges(c, WRITER_ROLE)
+                rg.assert_exact_privileges(c, WRITER_ROLE, rg.expected_privileges(include_projection=True))
         with admin.connect() as c:
             c.exec_driver_sql(f'REVOKE {WRITER_ROLE} FROM "{owner}"')
         with engine.begin() as c:
             rg.prepare_role(c, WRITER_ROLE)  # adoption strips everything...
-            for line in rg.grant_lines(WRITER_ROLE):  # ...then the closed set is granted again
+            for line in rg.grant_lines(WRITER_ROLE, include_projection=True):  # ...then the closed set is granted again
                 c.exec_driver_sql(line)
-            rg.preflight(c, WRITER_ROLE)
+            rg.preflight(c, WRITER_ROLE, include_projection=True)
     finally:
         with admin.connect() as c:
             c.exec_driver_sql(f'GRANT {WRITER_ROLE} TO "{owner}" WITH SET TRUE, INHERIT FALSE')
@@ -734,11 +739,13 @@ def test_apply_preflight_allows_only_the_session_operator_with_set_and_no_inheri
 
     operator = engine.url.username
     with engine.connect() as c:
-        rg.preflight(c, WRITER_ROLE, operator=operator)  # the fixture granted SET only, INHERIT FALSE
+        rg.preflight(
+            c, WRITER_ROLE, include_projection=True, operator=operator
+        )  # the fixture granted SET only, INHERIT FALSE
         with pytest.raises(rg.WriterRoleRefused, match="member_can_set_writer"):
-            rg.preflight(c, WRITER_ROLE, operator="somebody_else")
+            rg.preflight(c, WRITER_ROLE, include_projection=True, operator="somebody_else")
         with pytest.raises(rg.WriterRoleRefused, match="member_can_set_writer"):
-            rg.preflight(c, WRITER_ROLE)  # no operator named: any SET member refuses
+            rg.preflight(c, WRITER_ROLE, include_projection=True)  # no operator named: any SET member refuses
 
 
 def test_apply_refuses_when_the_operator_inherits_the_writer(engine):
@@ -821,12 +828,12 @@ def test_apply_preflight_refuses_when_any_role_reaches_admin_on_the_writer_direc
             c.exec_driver_sql(f"CREATE ROLE {reach} NOLOGIN")
         with engine.connect() as c:
             with pytest.raises(rg.WriterRoleRefused, match=f"writer_admin_reachable:{owner}"):
-                rg.preflight(c, WRITER_ROLE, operator=owner)  # direct holder
+                rg.preflight(c, WRITER_ROLE, include_projection=True, operator=owner)  # direct holder
         with admin.connect() as c:  # SET-only chain: reach can SET ROLE to the holder and then GRANT
             c.exec_driver_sql(f'GRANT "{owner}" TO {reach} WITH SET TRUE, INHERIT FALSE')
         with engine.connect() as c:
             with pytest.raises(rg.WriterRoleRefused, match=f"writer_admin_reachable:{reach}"):
-                rg.preflight(c, WRITER_ROLE, operator=owner)
+                rg.preflight(c, WRITER_ROLE, include_projection=True, operator=owner)
     finally:
         with admin.connect() as c:
             c.exec_driver_sql(f'REVOKE {WRITER_ROLE} FROM "{owner}"')
@@ -914,11 +921,18 @@ def test_the_gl_attribution_sha_is_bound_into_the_plan_sha(engine):
     assert plan["gl_attribution_sha256"] == GL_SHA
 
 
-def test_writer_gains_no_a14_or_a15_grant(engine):
-    """billing a14 (`withholding_releases`) and a15 (`opening_late_items`) add tables the opening principal never
-    touches: the exact R5 set is unchanged and the writer holds nothing on them."""
+def test_writer_gains_no_grants_on_unrelated_tables_or_private_queues(engine):
+    """ERP selects the tenant plane only. The writer must have no access to private or unrelated tables."""
     with engine.connect() as c:
-        for table in ("withholding_releases", "opening_late_items"):
+        assert c.scalar(sa.text("SELECT to_regclass('mod_billing.platform_opening_check_queue') IS NULL"))
+        for table in (
+            "withholding_releases",
+            "opening_late_items",
+            "opening_check_queue",
+            "posting_tax_positions",
+            "posting_tax_movements",
+            "settlement_cash_destinations",
+        ):
             assert c.scalar(sa.text("SELECT to_regclass(:t) IS NOT NULL"), {"t": f"mod_billing.{table}"}), table
             for priv in ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"):
                 assert not c.scalar(
@@ -927,4 +941,38 @@ def test_writer_gains_no_a14_or_a15_grant(engine):
                 ), (table, priv)
         from erp_v2.importer import ar_opening_role as rg
 
-        rg.assert_exact_privileges(c, WRITER_ROLE)
+        rg.assert_exact_privileges(c, WRITER_ROLE, rg.expected_privileges(include_projection=True))
+
+
+def test_writer_refuses_effective_public_temp_or_definer_access(engine):
+    from erp_v2.importer import ar_opening_role as rg
+
+    operator = engine.url.username
+    with engine.connect() as c:
+        rg.preflight(c, operator=operator, include_projection=True)
+        c.exec_driver_sql(f'GRANT TEMPORARY ON DATABASE "{engine.url.database}" TO PUBLIC')
+        with pytest.raises(rg.WriterRoleRefused, match="writer_has_temp"):
+            rg.preflight(c, operator=operator, include_projection=True)
+        c.rollback()
+        c.exec_driver_sql(
+            "CREATE FUNCTION mod_billing.writer_definer_probe() RETURNS integer "
+            "LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog AS 'SELECT 1'"
+        )
+        c.exec_driver_sql("GRANT EXECUTE ON FUNCTION mod_billing.writer_definer_probe() TO PUBLIC")
+        with pytest.raises(rg.WriterRoleRefused, match="writer_can_execute_definer"):
+            rg.preflight(c, operator=operator, include_projection=True)
+        c.rollback()
+
+
+def test_writer_cannot_create_temp_tables_on_a_fresh_connection(engine):
+    from sqlalchemy.pool import NullPool
+
+    fresh = sa.create_engine(engine.url, poolclass=NullPool, hide_parameters=True)
+    try:
+        with fresh.connect() as c:
+            c.exec_driver_sql(f"SET LOCAL ROLE {WRITER_ROLE}")
+            with pytest.raises(sa.exc.DBAPIError) as refused:
+                c.exec_driver_sql("CREATE TEMP TABLE writer_temp_probe(id integer)")
+            assert refused.value.orig.sqlstate == "42501"
+    finally:
+        fresh.dispose()
