@@ -275,6 +275,10 @@ app_admin, import every partition and seal as the restricted NOLOGIN `erp_billin
     no evidence refuses `held_unresolved` (distinct from `admissions_differ_from_census`); a held row whose amounts differ
     from the census party refuses `held_evidence_differs_from_census`. N1 then ties each held party to Billing's position
     like an original.
+  - **Known limits, closed by C8 (a19 reader).** F7 compares the keyed `command_digest` with Billing's `import_command_digest`
+    only where the pinned Billing exposes it; the anchor's sealed hold list comes from the undeclared Billing read
+    `get_opening_hold_list`. `plan` exits 3 when `plan_ok` is false (blockers or a listed variance, with the reason printed);
+    `f7_problems` and `reconcile` REQUIRE `plan_variances` and `plan_command_digests` (a caller that omits them fails).
   - **Ledger treatment is unchanged and unbuilt (FQ1, Michael).** An admitted held balance is CARRIED in the `erp.opening`
     1400 line with no posting. Nothing in C1-C6 posts, maps or SKIPs it; the mapper rule (C7), the a19 reader cross-check
     (C8) and the DB SKIP guard (H1) wait for the Billing a19 reader. Until then a post-seal held V5 fact stays BLOCKED

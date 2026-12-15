@@ -574,8 +574,8 @@ def f7_problems(
     plan_accounts: Iterable[str],
     manifest_fingerprint: str | None = None,
     receipt_seal_digest: str | None = None,
-    plan_variances: Sequence | None = None,
-    plan_command_digests: Mapping[str, str] | None = None,
+    plan_variances: Sequence,
+    plan_command_digests: Mapping[str, str],
 ) -> list[str]:
     """The F7 entry check: DATABASE evidence only, never an exit code, the receipt or the local log. Empty = ready.
 
@@ -587,10 +587,11 @@ def f7_problems(
     `held_unresolved:<n>` until every held item is resolved.
 
     C3 additions (DB and the sha-bound plan only; no new Billing read): `opening_variances_listed:<n>` from the plan's
-    variances (`plan_variances`; the CLI always passes them), `refused_v6_present:<n>` from the mapper table (REFUSED,
-    version 6; never touched), and held evidence (C5): `held_evidence_missing:<n>` for a Billing hold admission with no
-    ERP evidence row, `held_evidence_differs` when a row disagrees with the plan, with Billing's hold admission
-    (account, receipt, window, disposition digest) or sits on an account that is not an admitted hold. `holds_resolved`
+    variances (`plan_variances` and `plan_command_digests` are REQUIRED keyword-only: a caller that omits them
+    fails, never skips), `refused_v6_present:<n>` from the mapper table (REFUSED, version 6; never touched), and
+    held evidence (C5): `held_evidence_missing:<n>` for a Billing hold admission with no ERP evidence row,
+    `held_evidence_differs` when a row disagrees with the plan, with Billing's hold admission (account, receipt,
+    window, disposition digest) or sits on an account that is not an admitted hold. `holds_resolved`
     is impossible while any of these holds."""
 
     from dotmac_billing import (
@@ -698,7 +699,7 @@ def _held_evidence_differs(
     window_id: UUID,
     plan_sha256: str,
     manifest_fingerprint: str | None,
-    plan_command_digests: Mapping[str, str] | None,
+    plan_command_digests: Mapping[str, str],
 ) -> bool:
     """True when any evidence row is not exactly this plan's, this window's and Billing's own hold admission."""
 
@@ -714,9 +715,11 @@ def _held_evidence_differs(
             return True
         if row["disposition_digest"] != str(admission.disposition.disposition_digest):
             return True
-        if plan_command_digests is not None and plan_command_digests.get(account) != row["plan_command_digest"]:
+        if plan_command_digests.get(account) != row["plan_command_digest"]:
             return True
-        keyed = getattr(admission, "import_command_digest", None)  # not exposed by every Billing pin (C8)
+        keyed = getattr(
+            admission, "import_command_digest", None
+        )  # not exposed by every Billing pin: closed by C8 (a19 reader)
         if keyed is not None and str(keyed) != row["command_digest"]:
             return True
     return False
@@ -731,8 +734,8 @@ def reconcile(
     log_entries: list[dict],
     manifest_fingerprint: str | None = None,
     receipt_seal_digest: str | None = None,
-    plan_variances: Sequence | None = None,
-    plan_command_digests: Mapping[str, str] | None = None,
+    plan_variances: Sequence,
+    plan_command_digests: Mapping[str, str],
 ) -> dict:
     """Read-only: the DB admissions for (window, plan) against the union of the progress logs, plus the F7 check."""
 

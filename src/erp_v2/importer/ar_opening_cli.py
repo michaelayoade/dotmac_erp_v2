@@ -1942,8 +1942,11 @@ def main(argv=None) -> int:
                 _require(bool(args.coupled_watermark), "coupled_watermark_required")
                 _budget_policy(args)  # refuse before any database is touched
             payload, code = _run(args), 0
-            if args.command == "plan" and not payload["preview_ok"]:
-                code = 3
+            if args.command == "plan" and not payload["plan_ok"]:
+                code = 3  # blockers (`preview_ok` false) or a listed variance: the plan cannot be applied
+                if payload["preview_ok"]:
+                    payload["not_ok_because"] = "opening_variances_unresolved"
+                    print(f"ar opening plan: NOT OK, {len(payload['unresolved_variances'])} unresolved variance(s)")
             if args.command in ("apply", "admit-holds"):  # exit 0 means `sealed` / `holds_resolved` and nothing else
                 outcome = payload.get("outcome")
                 code = pause.EXIT_CODES.get(outcome, pause.EXIT_REFUSED)

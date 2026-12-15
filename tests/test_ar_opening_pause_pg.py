@@ -94,6 +94,8 @@ def _db(engine, w, plan):
             plan_sha256=plan["plan_sha256"],
             plan_accounts=sorted(plan["command_digests"]),
             manifest_fingerprint=plan["manifest_fingerprint"],
+            plan_variances=plan["variances"],
+            plan_command_digests=plan["command_digests"],
         )
     return window, admitted, sealed, problems
 

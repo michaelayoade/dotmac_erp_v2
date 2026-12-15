@@ -1053,6 +1053,8 @@ class F7World:
         )
 
     def problems(self, plan_accounts=None, receipt_digest=None, **extra):
+        extra.setdefault("plan_variances", [])
+        extra.setdefault("plan_command_digests", {a: DIGEST for a in self.accounts})
         return pause.f7_problems(
             None,
             scope=TENANT_SCOPE,
@@ -1207,7 +1209,13 @@ def _reconcile(monkeypatch, in_db, in_log, f7=("window_unsealed",)):
     monkeypatch.setattr(pause, "f7_problems", lambda *a, **k: list(f7))
     scope = type("S", (), {"tenant_id": None})()
     return pause.reconcile(
-        None, scope=scope, plan_sha256=PLAN, plan_accounts=[], log_entries=[{"account_id": a} for a in in_log]
+        None,
+        scope=scope,
+        plan_sha256=PLAN,
+        plan_accounts=[],
+        log_entries=[{"account_id": a} for a in in_log],
+        plan_variances=[],
+        plan_command_digests={},
     )
 
 
