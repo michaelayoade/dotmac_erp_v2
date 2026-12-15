@@ -4,6 +4,7 @@ Runs the real mod_sales.quotes / quote_lines specs against the migrated destinat
 ck_sales_quotes_status, ACCEPTED / CONVERTED / VOID quotes and their lines appear only as named refusals, and no
 accepted_* column is ever written."""
 
+from dataclasses import replace
 from uuid import UUID, uuid4
 
 import pytest
@@ -80,8 +81,15 @@ def test_open_quotes_land_and_closed_are_named_refusals(engine) -> None:
     # the module database is disposable (as in the other importer PG tests) and cleanup is not a tenant DELETE.
     tenant = uuid4()
     schema = f"legacy_{uuid4().hex[:12]}"
-    pairings = tuple(p for p in ALL_WAVE_PAIRINGS if p.destination in {"mod_sales.quotes", "mod_sales.quote_lines"})
-    specs, _ = build_specs(pairings, LEGACY_COLUMNS, _dest_tables())
+    # The executor reads spec.source_table literally. The pairings declare `public.<name>` (the census convention) and
+    # the real CLI (_resolve_sources) rewrites each to the snapshot's actual `<schema>.<name>`; mirror that here.
+    pairings = tuple(
+        replace(p, source=f"{schema}.{p.source.rpartition('.')[2]}")
+        for p in ALL_WAVE_PAIRINGS
+        if p.destination in {"mod_sales.quotes", "mod_sales.quote_lines"}
+    )
+    columns = {f"{schema}.{name.rpartition('.')[2]}": cols for name, cols in LEGACY_COLUMNS.items()}
+    specs, _ = build_specs(pairings, columns, _dest_tables())
     by_dest = {s.destination_table: s for s in specs}
     assert all(s.executable for s in specs)
     with Session(engine) as db:
@@ -137,35 +145,46 @@ def test_open_quotes_land_and_closed_are_named_refusals(engine) -> None:
                 sa.text("INSERT INTO quote_line VALUES (:l,:q,1,'x',1,100,0,0,100)"),
                 dict(l=uuid4(), q=qid),
             )
-        maps = {
-            "quote_status_by_legacy": _quote_status_by_legacy(c, c),
-            "quote_line_parent": _quote_line_parent(c, c),
-            "quote_lead": _quote_lead(c, c),
-            "user_label": {"user-1": {"label": "Legacy User"}},
-            "quote_tax_rate": {q.hex: {"tax_rate": 0} for q in STATUS_BY_QUOTE},
-        }
-        q_report = execute_transform(c, c, by_dest["mod_sales.quotes"], id_maps=maps)
-        l_report = execute_transform(c, c, by_dest["mod_sales.quote_lines"], id_maps=maps)
-        landed = {
-            r[0]: r[1]
-            for r in c.execute(sa.text("SELECT id, status FROM mod_sales.quotes WHERE tenant_id = :t"), dict(t=tenant))
-        }
-        accepted_written = c.scalar(
-            sa.text(
-                "SELECT count(*) FROM mod_sales.quotes WHERE tenant_id = :t AND (accepted_at IS NOT NULL OR "
-                "accepted_by_kind IS NOT NULL OR accepted_event_id IS NOT NULL OR "
-                "accepted_snapshot_sha256 IS NOT NULL OR accepted_handoff IS NOT NULL)"
-            ),
-            dict(t=tenant),
-        )
-        line_parents = {
-            r[0]
-            for r in c.execute(
-                sa.text("SELECT quote_id FROM mod_sales.quote_lines WHERE tenant_id = :t"), dict(t=tenant)
+    # Source and destination are separate connections, as in the real CLI. The source connection reads the snapshot
+    # through its search_path (enrolment SQL and the sub-origin customer check use bare names).
+    try:
+        with engine.connect() as src, engine.begin() as c:
+            src.exec_driver_sql(f"SET LOCAL search_path TO {schema}, public")
+            maps = {
+                "quote_status_by_legacy": _quote_status_by_legacy(src, c),
+                "quote_line_parent": _quote_line_parent(src, c),
+                "quote_lead": _quote_lead(src, c),
+                "user_label": {"user-1": {"label": "Legacy User"}},
+                "quote_tax_rate": {q.hex: {"tax_rate": 0} for q in STATUS_BY_QUOTE},
+            }
+            q_report = execute_transform(src, c, by_dest["mod_sales.quotes"], id_maps=maps)
+            l_report = execute_transform(
+                src, c, by_dest["mod_sales.quote_lines"], id_maps=maps, run_constants={"tenant_id": tenant}
             )
-        }
-        has_check = c.scalar(sa.text("SELECT count(*) FROM pg_constraint WHERE conname = 'ck_sales_quotes_status'"))
-        c.exec_driver_sql(f"DROP SCHEMA {schema} CASCADE")
+            landed = {
+                r[0]: r[1]
+                for r in c.execute(
+                    sa.text("SELECT id, status FROM mod_sales.quotes WHERE tenant_id = :t"), dict(t=tenant)
+                )
+            }
+            accepted_written = c.scalar(
+                sa.text(
+                    "SELECT count(*) FROM mod_sales.quotes WHERE tenant_id = :t AND (accepted_at IS NOT NULL OR "
+                    "accepted_by_kind IS NOT NULL OR accepted_event_id IS NOT NULL OR "
+                    "accepted_snapshot_sha256 IS NOT NULL OR accepted_handoff IS NOT NULL)"
+                ),
+                dict(t=tenant),
+            )
+            line_parents = {
+                r[0]
+                for r in c.execute(
+                    sa.text("SELECT quote_id FROM mod_sales.quote_lines WHERE tenant_id = :t"), dict(t=tenant)
+                )
+            }
+            has_check = c.scalar(sa.text("SELECT count(*) FROM pg_constraint WHERE conname = 'ck_sales_quotes_status'"))
+    finally:
+        with engine.begin() as c:
+            c.exec_driver_sql(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
     assert has_check == 1
     assert landed == LANDED  # open quotes landed, lowercase, through ck_sales_quotes_status
     assert accepted_written == 0
