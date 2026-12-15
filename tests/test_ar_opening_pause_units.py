@@ -1359,7 +1359,8 @@ def test_l5_admit_holds_resolves_every_held_item_post_seal_and_f7_passes_only_af
     s.window.dual_control = "off"
     out = s.run_holds(tmp_path / "h1.progress", budget=pause.BudgetPolicy(36000, 2, 34.0), prior=[log1])
     assert out["outcome"] == "holds_resolved" and out["pending_at_start"] == 2 and out["f7_problems"] == []
-    assert [h["partition"] for h in out["hold_admitted"]] == ["p07", "p12"]
+    # pending holds are admitted in ACCOUNT-id order (the sorted hold list), not partition-key order
+    assert [h["partition"] for h in out["hold_admitted"]] == sorted(("p07", "p12"), key=lambda k: str(s.accounts[k]))
     assert s.f7_check() == []  # ... and passes after
     assert len(s.committed) == 28 and len(s.hold_admitted) == 2  # post-seal admissions are NOT originals
     keys = [c.import_command.idempotency_key for c in s.hold_calls]
@@ -1463,17 +1464,30 @@ def test_l5_admit_holds_refuses_before_any_write(monkeypatch, tmp_path, setup, r
     assert raised.value.receipt["outcome"] == "refused" and not s.hold_admitted and not s.hold_calls
 
 
-def test_l5_a_billing_refusal_of_a_hold_admission_aborts_and_admits_nothing(monkeypatch, tmp_path) -> None:
+def test_l5_post_seal_activity_is_the_named_hold_unresolvable_outcome_not_an_abort(monkeypatch, tmp_path) -> None:
     s, log1, _r = _held_run(monkeypatch, tmp_path)
-    s.window.dual_control = "off"
 
-    def refused(db, *, scope, command, authority):
+    def activity(db, *, scope, command, authority):
         raise BillingRuleViolation("opening_hold_post_seal_activity", "activity since the seal")
 
+    monkeypatch.setattr(opening_lane, "admit_held_opening_lane_partition", activity)
+    out = s.run_holds(tmp_path / "h1.progress", budget=pause.BudgetPolicy(36000, 2, 34.0), prior=[log1])
+    assert out["outcome"] == "hold_unresolvable" and pause.EXIT_CODES[out["outcome"]] == 9  # by design (A3-2)
+    assert {u["partition"] for u in out["unresolvable"]} == {"p07", "p12"} and out["hold_admitted"] == []
+    assert not s.hold_admitted and s.f7_check() == ["held_unresolved:2"]  # nothing admitted, F7 keeps refusing
+
+
+def test_l5_a_billing_refusal_other_than_activity_still_aborts_and_admits_nothing(monkeypatch, tmp_path) -> None:
+    s, log1, _r = _held_run(monkeypatch, tmp_path)
+
+    def refused(db, *, scope, command, authority):
+        raise BillingRuleViolation("opening_hold_not_listed", "partition is not on the sealed hold list")
+
     monkeypatch.setattr(opening_lane, "admit_held_opening_lane_partition", refused)
-    with pytest.raises(cli.OperatorRefusal, match="hold_admission_refused:opening_hold_post_seal_activity") as raised:
+    with pytest.raises(cli.OperatorRefusal, match=r"hold_admission_refused:billing\.opening_hold_not_listed") as raised:
         s.run_holds(tmp_path / "h1.progress", budget=pause.BudgetPolicy(36000, 2, 34.0), prior=[log1])
     assert raised.value.receipt["outcome"] == "refused" and raised.value.receipt["hold_admitted"] == []
+    assert raised.value.receipt["unresolvable"] == [] and not s.hold_admitted
 
 
 def test_l5_the_hold_dispositions_file_is_validated(tmp_path) -> None:
