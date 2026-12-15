@@ -215,3 +215,61 @@ def test_receipt_section_reports_counts_digests_and_the_accepted_unconverted_cen
     assert "keys_by_reason" not in quotes  # digests only; the keys are in the receipt exceptions
     assert "accepted_unconverted_census" not in apply["specs"]["mod_sales.quote_lines"]
     assert lq.receipt_section([q], dry_run=True)["equation_proven"] is False
+
+
+def _report(table: str, read: int, written: int, refused: int = 0, other: int = 0):
+    from erp_v2.importer.executor import RowException, TransformReport
+
+    exceptions = [RowException(table, f"r{i}", "status", f"transform_queue:{lq.R_VOID}") for i in range(refused)] + [
+        RowException(table, f"o{i}", "*", "destination rejected row (CheckViolation)") for i in range(other)
+    ]
+    return TransformReport(
+        source_table="quote", destination_table=table, read=read, written=written, exceptions=exceptions
+    )
+
+
+_QUOTES, _LINES = "mod_sales.quotes", "mod_sales.quote_lines"
+
+
+def test_equation_not_proven_without_reports() -> None:
+    section = lq.receipt_section([], dry_run=False)
+    assert section["equation_proven"] is False and section["applied"] is True
+    assert section["in_scope"] is False and section["specs"] == {}
+    assert section["missing_specs"] == [_LINES, _QUOTES]
+
+
+def test_equation_not_proven_when_a_spec_is_missing() -> None:
+    section = lq.receipt_section([_report(_QUOTES, 5, 5)], dry_run=False)
+    assert section["equation_proven"] is False and section["in_scope"] is True
+    assert section["missing_specs"] == [_LINES]
+
+
+def test_equation_not_proven_when_imbalanced() -> None:
+    # 5 read, 3 written, 1 exception row: one row unaccounted for
+    section = lq.receipt_section([_report(_QUOTES, 5, 5), _report(_LINES, 5, 3, refused=1)], dry_run=False)
+    assert section["specs"][_LINES]["balanced"] is False
+    assert section["equation_proven"] is False and section["missing_specs"] == []
+
+
+def test_equation_not_proven_on_a_dry_run() -> None:
+    section = lq.receipt_section([_report(_QUOTES, 5, 5), _report(_LINES, 5, 5)], dry_run=True)
+    assert section["applied"] is False and section["dry_run"] is True
+    assert all(s["balanced"] for s in section["specs"].values())
+    assert section["equation_proven"] is False
+
+
+def test_duplicate_destination_is_flagged_not_overwritten() -> None:
+    first, repeat = _report(_QUOTES, 5, 5), _report(_QUOTES, 9, 0, refused=9)
+    section = lq.receipt_section([first, repeat, _report(_LINES, 5, 5)], dry_run=False)
+    assert section["duplicate_specs"] == [_QUOTES]
+    assert section["specs"][_QUOTES]["read"] == 5  # the first report is kept
+    assert section["equation_proven"] is False
+
+
+def test_equation_proven_on_apply_with_both_specs_balanced_even_if_not_fully_named() -> None:
+    section = lq.receipt_section(
+        [_report(_QUOTES, 5, 3, refused=1, other=1), _report(_LINES, 5, 3, refused=1, other=1)], dry_run=False
+    )
+    assert all(not s["fully_named"] for s in section["specs"].values())
+    assert section["missing_specs"] == [] and section["duplicate_specs"] == []
+    assert section["equation_proven"] is True and section["in_scope"] is True

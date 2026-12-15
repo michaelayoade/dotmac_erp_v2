@@ -39,8 +39,12 @@ status ruling; the rest is as generated. Regenerate from the code when the desti
   (+ any other exception rows, reported separately). The execute receipt carries a `legacy_quotes` section, built
   by `legacy_quotes.receipt_section` per quote spec: read, written, named refusals, other exception rows, counts and
   key digests by reason, `balanced` / `fully_named`, and the accepted-unconverted census (count and keys sha256; the
-  itemised keys are in the receipt `exceptions`). Caveats: `balanced` is meaningful only on an apply
-  (`equation_proven`); on a dry run `written` is read minus exception keys, so it holds by construction. A row with
+  itemised keys are in the receipt `exceptions`). `equation_proven` means: this was an apply (`applied`) AND both
+  quote specs reported (`missing_specs` empty) AND no destination reported twice (`duplicate_specs` empty; the first
+  report is kept, a repeat is flagged, never overwritten) AND every spec is `balanced`. It does not require
+  `fully_named`: other exceptions are allowed by the equation and stay visible per spec. `in_scope` is false when no
+  quote spec ran (read it first; `equation_proven` is then false too). Caveat: on a dry run `written` is read minus
+  exception keys, so `balanced` holds by construction, which is why `equation_proven` needs an apply. A row with
   both a named refusal and another exception counts once, as named (named refusal wins); the current specs cannot
   produce both, because status is the first lookup. `complete` stays false while refusals exist, like the other
   by-design families.

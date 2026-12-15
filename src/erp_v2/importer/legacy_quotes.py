@@ -114,12 +114,23 @@ def _digest(keys: Iterable[str]) -> str:
 
 def receipt_section(reports: Sequence[Any], *, dry_run: bool) -> dict[str, Any]:
     """Per-spec quote reconciliation for the execute receipt (counts and key digests; the itemised keys are already
-    in the receipt ``exceptions``). ``equation_proven`` is true only on an apply. The accepted-unconverted census is
-    the key set refused under ``R_ACCEPTED_UNCONVERTED`` (Sub-customer quotes excluded, see the module docstring)."""
+    in the receipt ``exceptions``). The accepted-unconverted census is the key set refused under
+    ``R_ACCEPTED_UNCONVERTED`` (Sub-customer quotes excluded, see the module docstring).
 
-    section: dict[str, Any] = {"dry_run": dry_run, "equation_proven": not dry_run, "specs": {}}
+    ``equation_proven`` means: this was an apply (``applied``), AND both quote specs reported (no ``missing_specs``),
+    AND no destination reported twice (no ``duplicate_specs``; the first report is kept, a repeat is flagged, never
+    overwritten), AND every spec's ``balanced`` (read = written + named refusals + other exception rows) holds. It
+    does not require ``fully_named``: other exceptions are allowed by the equation and stay visible per spec.
+    ``in_scope`` is false when no quote spec ran (quotes legitimately outside the run); ``equation_proven`` is then
+    false too, so a consumer must read ``in_scope`` first."""
+
+    specs: dict[str, Any] = {}
+    duplicates: set[str] = set()
     for report in reports:
         if report.destination_table not in QUOTE_TABLES:
+            continue
+        if report.destination_table in specs:
+            duplicates.add(report.destination_table)
             continue
         rec = reconcile(report)
         keys = rec.pop("keys_by_reason")
@@ -131,5 +142,19 @@ def receipt_section(reports: Sequence[Any], *, dry_run: bool) -> dict[str, Any]:
         if report.destination_table == "mod_sales.quotes":
             unconverted = keys.get(R_ACCEPTED_UNCONVERTED, [])
             entry["accepted_unconverted_census"] = {"count": len(unconverted), "keys_sha256": _digest(unconverted)}
-        section["specs"][report.destination_table] = entry
-    return section
+        specs[report.destination_table] = entry
+    applied = not dry_run
+    missing = sorted(set(QUOTE_TABLES) - set(specs))
+    duplicate_specs = sorted(duplicates)
+    return {
+        "dry_run": dry_run,
+        "applied": applied,
+        "in_scope": bool(specs),
+        "missing_specs": missing,
+        "duplicate_specs": duplicate_specs,
+        "equation_proven": applied
+        and not missing
+        and not duplicate_specs
+        and all(entry["balanced"] for entry in specs.values()),
+        "specs": specs,
+    }
