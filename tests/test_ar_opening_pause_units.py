@@ -540,6 +540,45 @@ def test_h1_more_than_one_committed_account_in_no_log_refuses_one_is_tolerated(m
     assert len(s.imports()) == before  # nothing admitted without the evidence
 
 
+def test_n1_partition_1_committed_but_unlogged_does_not_deadlock_the_resume(monkeypatch, tmp_path) -> None:
+    s = Timed(monkeypatch)
+    log1 = tmp_path / "r1.progress"
+    with pytest.raises(KillSwitch):  # partition 1 COMMITTED, the process died before its log line
+        s.run(log1, budget=policy(36000), progress=DiesAfterCommit(log1, "p00"))
+    assert len(s.committed) == 1 and partitions_logged(log1) == []
+    log2 = tmp_path / "r2.progress"
+    done = s.run(log2, budget=policy(36000), prior=[log1], run_id="r2")
+    assert done["start_count"] == 1 and done["outcome"] == "sealed" and done["skipped_admitted"] == 1
+    assert [p["reason"] for p in done["projections"]] == ["gate", "pre_seal"]  # no `start` decision without evidence
+    assert [d["outcome"] for d in decisions(log2)] == ["continue", "continue"]  # and no hold was recorded
+    assert done["projections"][0]["committed_total"] == 20  # the N-gate decided once the run had its own samples
+
+
+def test_n1_a_start_with_no_evidence_does_not_consume_an_override_or_hold(monkeypatch, tmp_path) -> None:
+    s = Timed(monkeypatch)
+    log1 = tmp_path / "r1.progress"
+    with pytest.raises(KillSwitch):
+        s.run(log1, budget=policy(36000), progress=DiesAfterCommit(log1, "p00"))
+    held = s.run(tmp_path / "r2.progress", budget=small(500.0), prior=[log1], run_id="r2")
+    assert held["outcome"] == "budget_hold" and held["projections"][0]["reason"] == "gate"  # decided on real samples
+    assert held["hold"]["committed_total"] == 20
+
+
+def test_n2_an_error_in_the_post_seal_verification_is_seal_unverified_exit_5_not_refused(monkeypatch, tmp_path):
+    s = Timed(monkeypatch)
+
+    def lost(*a, **k):
+        raise lost_connection()
+
+    monkeypatch.setattr(pause, "f7_problems", lost)
+    with pytest.raises(cli.OperatorRefusal, match="post_seal_verification_failed") as raised:
+        s.run(tmp_path / "r1.progress", budget=policy(36000))
+    receipt = raised.value.receipt
+    assert receipt["outcome"] == "seal_unverified" and receipt["sealed"] is True
+    assert receipt["f7_problems"] == ["verification_failed:OperationalError"]
+    assert pause.EXIT_CODES[receipt["outcome"]] == 5
+
+
 def test_h1_the_sidecar_is_one_per_run_o_excl_and_every_existing_one_is_discovered(tmp_path) -> None:
     path = tmp_path / "r1.json.progress"
     pause.ProgressLog(path).close()
@@ -861,27 +900,32 @@ def test_the_budget_arguments_are_typed_and_the_seal_floor_defaults_to_780() -> 
 # --- the progress log ---------------------------------------------------------------------------------------------
 
 
-def test_the_progress_log_is_private_append_only_and_survives_a_real_sigkill(tmp_path) -> None:
-    path = tmp_path / "x.progress"
+def test_the_progress_log_is_private_one_per_process_and_survives_a_real_sigkill(tmp_path) -> None:
     code = (
         "import os, signal, sys\n"
         "from pathlib import Path\n"
         "from erp_v2.importer.ar_opening_pause import ProgressLog\n"
         "log = ProgressLog(Path(sys.argv[1]))\n"
         "for i in range(3):\n"
-        "    log.append({'partition': f'p{i}', 'replayed': False})\n"
+        "    log.append({'partition': f'p{i}'})\n"
         "os.kill(os.getpid(), signal.SIGKILL)\n"
     )
     src = str(Path(pause.__file__).resolve().parents[2])  # .../src
     env = {**os.environ, "PYTHONPATH": src}
-    proc = subprocess.run([sys.executable, "-c", code, str(path)], check=False, env=env)  # noqa: S603
+    first = tmp_path / "run1.json.progress"
+    proc = subprocess.run([sys.executable, "-c", code, str(first)], check=False, env=env)  # noqa: S603
     assert proc.returncode == -signal.SIGKILL
-    assert [r["partition"] for r in lines(path)] == ["p0", "p1", "p2"]  # every line was fsync'd before the kill
-    assert oct(path.stat().st_mode & 0o777) == "0o600"
-    again = pause.ProgressLog(path)  # a later run appends, never truncates
-    again.append({"partition": "p3"})
-    again.close()
-    assert [r["partition"] for r in lines(path)] == ["p0", "p1", "p2", "p3"]
+    assert [r["partition"] for r in lines(first)] == ["p0", "p1", "p2"]  # every line was fsync'd before the kill
+    assert oct(first.stat().st_mode & 0o777) == "0o600"
+    with pytest.raises(
+        FileExistsError
+    ):  # O_EXCL: the resume must NOT reopen (append to, or hide) the killed run's file
+        pause.ProgressLog(first)
+    second = pause.ProgressLog(tmp_path / "run2.json.progress")  # the resume uses a NEW receipt / sidecar path
+    second.append({"partition": "p3"})
+    second.close()
+    assert [r["partition"] for r in lines(first)] == ["p0", "p1", "p2"]  # the killed run's evidence is untouched
+    assert [p.name for p in pause.discover_progress(tmp_path)] == ["run1.json.progress", "run2.json.progress"]
 
 
 def test_the_progress_log_refuses_a_symlink(tmp_path) -> None:

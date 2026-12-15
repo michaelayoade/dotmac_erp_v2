@@ -571,6 +571,7 @@ def _apply_opening(
         }
     )
     new_commits = since_eval = 0
+    start_deferred: list[bool] = []
 
     def evaluate(reason: str) -> bool:
         """Project, record the decision durably, and report whether the run must hold (UNSEALED)."""
@@ -587,7 +588,14 @@ def _apply_opening(
                 unlogged_units=unlogged_units,
                 setup_seconds=setup,
             )
-        except ValueError as exc:  # no timing evidence at all: fail closed, a hold, never a guess
+        except ValueError as exc:
+            if reason == "start":
+                # Nothing is measured yet (the one committed partition was never logged): record NO decision and let
+                # the N-gate decide once this run has its own samples. A hold here would strand the window, because
+                # every override would hit the same empty evidence.
+                start_deferred.append(True)
+                return False
+            # later decision points: no timing evidence at all is fail closed, a hold, never a guess
             projection = {"over_budget": True, "total_seconds": None, "error": str(exc)}
         projection.update({"reason": reason, "committed_total": len(done), "new_commits": new_commits})
         receipt["projections"].append(projection)
@@ -616,7 +624,7 @@ def _apply_opening(
     # `continue` is never trusted. A fresh run with nothing committed has no evidence yet; the N-gate covers it.
     if budget is not None and start_count > 0 and evaluate("start"):
         return receipt
-    gate_pending = budget is not None and start_count < budget.gate_after
+    gate_pending = budget is not None and (start_count < budget.gate_after or bool(start_deferred))
 
     with opening_queries.opening_apply_scope():
         for partition in partitions:
@@ -790,17 +798,22 @@ def _apply_opening(
     receipt["seal_population_count"] = seal.population_count
     # The seal COMMITTED. `sealed` is still earned only by the DB: one-to-one plan / ERP / LIVE Billing rows and the
     # population digest recomputed from them (never the exit code, the receipt or the log alone).
-    with Session(engine) as db, db.begin():
-        _set_tenant(db, scope.tenant_id)
-        db.execute(sa.text("SET TRANSACTION READ ONLY"))
-        problems = pause.f7_problems(
-            db,
-            scope=scope,
-            plan_sha256=approved_plan_sha256,
-            plan_accounts=plan_accounts,
-            manifest_fingerprint=assembly.fingerprint(),
-            receipt_seal_digest=seal.population_digest,
-        )
+    try:
+        with Session(engine) as db, db.begin():
+            _set_tenant(db, scope.tenant_id)
+            db.execute(sa.text("SET TRANSACTION READ ONLY"))
+            problems = pause.f7_problems(
+                db,
+                scope=scope,
+                plan_sha256=approved_plan_sha256,
+                plan_accounts=plan_accounts,
+                manifest_fingerprint=assembly.fingerprint(),
+                receipt_seal_digest=seal.population_digest,
+            )
+    except Exception as exc:  # a lost connection or error here: the seal COMMITTED, so it is unverified, not refused
+        receipt["outcome"] = "seal_unverified"
+        receipt["f7_problems"] = [f"verification_failed:{type(exc).__name__}"]
+        raise OperatorRefusal("post_seal_verification_failed") from exc
     receipt["f7_problems"] = problems
     if problems:  # the seal COMMITTED but the DB does not prove it: reconcile (exit 5), never a re-plan
         receipt["outcome"] = "seal_unverified"

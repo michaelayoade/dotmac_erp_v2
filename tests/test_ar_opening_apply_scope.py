@@ -114,6 +114,7 @@ class Seams:
         self.committed: dict[str, str] = {}  # billing account id -> partition key: the fake database's admissions
         self.commit_error: tuple[str, BaseException] | None = None
         self.seal_commit_error: BaseException | None = None  # raised AT the seal transaction's commit
+        self.live_override: list = []  # functions that tamper with the live Billing rows
         self.f7: list[str] = []  # what the DB-only F7 check reports after the seal
         self.persist_override: dict[str, dict] = {}  # partition key -> the (conflicting) row an ON CONFLICT hit left
         self.last: dict[str, dict] = {}  # account id -> the row the importer's INSERT stands for
@@ -160,12 +161,33 @@ class Seams:
         mp.setattr(cli, "_cash_lot_split", lambda manifest: {})
         mp.setattr(dotmac_billing, "get_opening_window", lambda db, scope: self.window)
         mp.setattr(dotmac_billing, "get_opening_cash_target", lambda db, scope, billing_account_id: None)
-        mp.setattr(dotmac_billing, "get_opening_window_admissions", lambda db, scope: [])
+        mp.setattr(dotmac_billing, "get_opening_window_admissions", lambda db, scope: self.live_rows())
         mp.setattr(dotmac_billing, "opening_account_command_digest_v2", lambda command: "dd" * 32)
         mp.setattr(opening_window_contracts, "SealOpeningWindowV1", lambda **kw: SimpleNamespace(**kw))
         mp.setattr(opening_lane, "import_opening_lane_partition", self._import)
         mp.setattr(opening_lane, "seal_opening_lane", self._seal)
         mp.setattr(opening_queries, "opening_apply_scope", self.scope)
+
+    def live_rows(self):
+        """The LIVE Billing admissions of what the fake database committed (what `get_opening_window_admissions`
+        reads): one row per committed account with its receipt, the ERP idempotency key as request_identity, the
+        digest, the scope and the window. `verify_committed` is NOT loosened: it must find exactly these."""
+        out = []
+        for account in self.committed:
+            row = self.last[account]
+            out.append(
+                SimpleNamespace(
+                    scope=self.assembly.scope,
+                    window_id=self.window.window_id,
+                    receipt_id=UUID(row["receipt_id"]),
+                    billing_account_id=UUID(account),
+                    request_identity=f"erp-ar-opening:{self.plan_hash[:16]}:{account}",
+                    request_digest=row["command_digest"],
+                )
+            )
+        for tamper in self.live_override:
+            out = [tamper(x) for x in out]
+        return tuple(out)
 
     def persisted_rows(self, committed: bool):
         return {a: self.last[a] for a in self.committed if a in self.last}
