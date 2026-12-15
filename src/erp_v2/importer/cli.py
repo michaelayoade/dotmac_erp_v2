@@ -31,6 +31,7 @@ from types import SimpleNamespace
 import sqlalchemy as sa
 from sqlalchemy.pool import NullPool
 
+from erp_v2.importer import legacy_quotes
 from erp_v2.importer.destination_guard import (
     INCOMPLETE_CODE,
     GuardReport,
@@ -1269,6 +1270,7 @@ def cmd_execute(args: argparse.Namespace) -> int:
             for e in (*result.exceptions, *transition_exceptions)
         ],
         "sub_origin": sub_origin,
+        "legacy_quotes": legacy_quotes.receipt_section(result.reports, dry_run=not args.apply),
         "destination_guard": destination_guard.as_dict(),
         # Top level, an ISO date or null: B-9r requires it and refuses a mismatch with the opening as-of date.
         "history_cutoff": cutoff_section.get("history_cutoff"),

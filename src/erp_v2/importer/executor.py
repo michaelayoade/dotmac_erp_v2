@@ -662,6 +662,17 @@ def execute_transform(
                         )
                     )
                     continue
+                if isinstance(rewritten, dict) and TRANSFORM_REFUSAL_KEY in rewritten:
+                    # A refusal entry in a rewrite map (a child of a refused parent): named, never a guess.
+                    row_exceptions.append(
+                        RowException(
+                            source_table=spec.source_table,
+                            source_key=str(row[key_source]),
+                            column=dest_col,
+                            reason=f"transform_queue:{rewritten[TRANSFORM_REFUSAL_KEY]}",
+                        )
+                    )
+                    continue
                 value = rewritten
             if value is None and dest_col in spec.null_fallbacks:
                 strategy = spec.null_fallbacks[dest_col]
