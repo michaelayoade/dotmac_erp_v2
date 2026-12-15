@@ -246,7 +246,39 @@ app_admin, import every partition and seal as the restricted NOLOGIN `erp_billin
   is open; an admission for an account not on the hold list refuses). The originals are the plan minus the hold list;
   post-seal admissions are counted separately and never as originals; each must also carry this plan's hold key
   (`erp-ar-opening-hold:<plan16>:<account>`) as its import receipt's request identity and a well-formed reviewed
-  disposition digest. An exit code, a receipt or the local log is never F7 evidence.
+  disposition digest. An exit code, a receipt or the local log is never F7 evidence. Held-balance additions (below): F7
+  also refuses `opening_variances_listed:<n>`, `refused_v6_present:<n>`, `held_evidence_missing:<n>` and
+  `held_evidence_differs`.
+- **Held-balance evidence, variance stop and V6 visibility (design `c0-held-balance-design.md`, items C1-C6).**
+  - **C1/C2: variance stop.** `plan` lists every listed variance in `unresolved_variances` (each classified `emits_v6`
+    for a ledger-lane partition-level variance, `memo_or_batch` otherwise) and reports `plan_ok = preview_ok and no
+    listed variance`. By default EVERY listed variance is unresolved (fail closed; `preview_ok` keeps its meaning).
+    `apply` and `admit-holds` refuse `opening_variances_unresolved` BEFORE their first write (before provisioning /
+    before any hold admission), so this CLI can never create a V6 fact: Billing emits one inside the partition's own
+    import transaction (an original before the seal, a held partition at hold admission). An approved plan made before
+    this change has no `unresolved_variances` key and is `plan_drift` on resume (intended).
+  - **C3/C4: F7 and visibility.** `status --require-f7` stops on listed variances (from the sha-bound plan) and on REFUSED
+    V6 rows (`erp_billing_fact_postings`, version 6; read only). `status` prints `refused_v6: {count, rows:[fact_id,
+    billing_account_id, effect_kind, reason, first_seen_at]}` (ids and codes only). Nothing here updates, deletes or
+    re-dispositions them; the e2_0031 trigger refuses it for any role. Existing REFUSED V6 rows are only counted and listed.
+  - **C5: held evidence row.** `e2_0041_ar_opening_hold_admissions` (after `e2_0039`; `e2_0040` stays reserved for the
+    separate writer grant) adds `erp_ar_opening_hold_admissions`: one immutable row per held account Billing admitted after
+    the seal (unique per account and per receipt; trigger refuses UPDATE and DELETE; `app_user` SELECT only; **no grant of
+    any kind to `erp_billing_opening_writer`**). `admit-holds` writes it in the SAME transaction as
+    `admit_held_opening_lane_partition`, after `RESET ROLE` as the operator session (exactly as the originals' INSERT), with
+    the same read-back (`hold_evidence_conflict` rolls Billing's admission back with it). The row carries the plan, census,
+    snapshot and manifest shas, the plain and keyed command digests, the reviewed disposition digest, Billing's receipt and
+    posting group, and the partition's manifest opening amounts (`receivable_minor` = collectible receivable,
+    `credit_minor` = available cash credit): never a position and never native activity.
+  - **C6: holdings anchor.** The F1 census anchor (`anchor_census`) and `account_positions` read the originals and the held
+    evidence as two disjoint sets (an account or key in both refuses `admission_in_both_populations`). A sealed hold with
+    no evidence refuses `held_unresolved` (distinct from `admissions_differ_from_census`); a held row whose amounts differ
+    from the census party refuses `held_evidence_differs_from_census`. N1 then ties each held party to Billing's position
+    like an original.
+  - **Ledger treatment is unchanged and unbuilt (FQ1, Michael).** An admitted held balance is CARRIED in the `erp.opening`
+    1400 line with no posting. Nothing in C1-C6 posts, maps or SKIPs it; the mapper rule (C7), the a19 reader cross-check
+    (C8) and the DB SKIP guard (H1) wait for the Billing a19 reader. Until then a post-seal held V5 fact stays BLOCKED
+    (`opening_fact_after_seal`), and F7 does not pass on a real hold (every real hold is unadmittable on a18).
 - **Recovery.** A window already SEALED in the DB refuses a re-run (`window_already_sealed_run_status`): read it with
   `status --require-f7`. Otherwise re-run the SAME approved plan into a NEW receipt path, passing the approved plan
   receipt with `--plan-file` (a plan rebuilt after imports carries moved cash targets and no longer reproduces the
@@ -271,8 +303,9 @@ Billing owner's a13 answers (paths under Starter `packages/dotmac-billing/src/do
   verified).
 - **P-3 = YES.** `stored_balance`, `document_residual` and `rebuild` variances are memo basis: no accounting fact, never
   suspense (`opening_variance.py:173-176`); they resolve only by `evidence_confirmed`. `apply` has no allow-variances
-  switch: it proceeds only when every variance is listed in the plan (sha-bound) and equals the manifest's own; each
-  becomes an E36b item (register source `ar_census`). Recognise / confirm are post-flip, as app_user.
+  switch: every variance must be listed in the plan (sha-bound) and equal the manifest's own, **and a listed variance
+  now stops `apply` and `admit-holds` before their first write** (`opening_variances_unresolved`, held-balance C2, below;
+  FQ3/FQ4 decide only how a variance could ever be released). Recognise / confirm are post-flip, as app_user.
 
 Other rules: customers are the imported wave-4 `customer_accounts` (`SubOriginPolicy.INCLUDE`; the account id is the
 legacy customer id); the mint creates billing accounts only and refuses `customer_not_imported`. The window binds the

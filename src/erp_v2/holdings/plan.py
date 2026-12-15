@@ -16,7 +16,7 @@ amount refuses ``holding_fx_unsupported``.
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
@@ -146,22 +146,39 @@ def select_periods(tenant: UUID):
 # --- F1: the local anchor against the #72 admission rows ----------------------------------------------------------
 
 
-def anchor_census(db: Session, tenant: UUID, census: Census, window_id: str) -> str:
-    """Prove the census file is the one #72 admitted from. Every ``erp_ar_opening_admissions`` row of the tenant must
-    carry the census receipt's own digest (its ``census_sha256`` field, which is not the file sha) and exactly one
-    manifest fingerprint, and the admitted (source_account_key, currency) set must equal the census parties that carry
-    open items or cash lots. Returns the manifest fingerprint for the billing window check (a13 reader)."""
-    from erp_v2.importer.ar_opening_models import ArOpeningAdmission
+def anchor_census(
+    db: Session, tenant: UUID, census: Census, window_id: str, *, held_listed: Collection[str] | None = None
+) -> str:
+    """Prove the census file is the one #72 admitted from. The admitted accounts are TWO disjoint populations, read as
+    one set: the originals (``erp_ar_opening_admissions``) and the held accounts Billing admitted after the seal
+    (``erp_ar_opening_hold_admissions``, C5). Every row of both must carry the census receipt's own digest (its
+    ``census_sha256`` field, which is not the file sha) and exactly one manifest fingerprint, and the admitted
+    (source_account_key, currency) set must equal the census parties that carry open items or cash lots. Returns the
+    manifest fingerprint for the billing window check (a13 reader).
+
+    ``held_listed`` is the sealed hold list (Billing); when given, a listed hold without an evidence row refuses
+    ``held_unresolved`` BEFORE the set comparison (distinct from ``admissions_differ_from_census``; F7 already refuses
+    there, this is defense in depth). A held account is never an original, and never in both tables."""
+    from erp_v2.importer.ar_opening_models import ArOpeningAdmission, ArOpeningHoldAdmission
 
     if census.digest is None:
         refuse("census_digest_missing", "the census receipt carries no census_sha256")
-    rows = list(
+    window = UUID(window_id)
+    originals = list(
         db.scalars(
             sa.select(ArOpeningAdmission).where(
-                ArOpeningAdmission.tenant_id == tenant, ArOpeningAdmission.window_id == UUID(window_id)
+                ArOpeningAdmission.tenant_id == tenant, ArOpeningAdmission.window_id == window
             )
         )
     )
+    held = list(
+        db.scalars(
+            sa.select(ArOpeningHoldAdmission).where(
+                ArOpeningHoldAdmission.tenant_id == tenant, ArOpeningHoldAdmission.window_id == window
+            )
+        )
+    )
+    rows = [*originals, *held]
     if not rows:
         refuse("ar_admissions_missing", "no e2_0029 admission rows: the AR opening has not been applied")
     if {r.census_sha256 for r in rows} != {census.digest}:
@@ -169,11 +186,31 @@ def anchor_census(db: Session, tenant: UUID, census: Census, window_id: str) -> 
     manifests = {r.manifest_fingerprint for r in rows}
     if len(manifests) != 1:
         refuse("manifest_fingerprint_not_unique")
-    admitted = {(r.source_account_key, r.currency) for r in rows}
+    original_keys = {(r.source_account_key, r.currency) for r in originals}
+    held_keys = {(r.source_account_key, r.currency) for r in held}
+    original_accounts = {r.billing_account_id for r in originals}
+    held_accounts = {r.billing_account_id for r in held}
+    if original_accounts & held_accounts or original_keys & held_keys:
+        refuse("admission_in_both_populations", "an account is both an original and a held admission")
+    if held_listed is not None:
+        unresolved = {str(a) for a in held_listed} - {str(a) for a in held_accounts}
+        if unresolved:
+            refuse("held_unresolved", f"{len(unresolved)} sealed hold(s) have no ERP held-admission evidence")
     expected = {(p.customer, p.currency) for p in census.parties if p.carried_minor or p.cash_lot_minor}
-    if admitted != expected:
+    if original_keys | held_keys != expected:
         refuse("admissions_differ_from_census", "admitted partitions differ from the census parties")
+    by_key = {(p.customer, p.currency): p for p in census.parties}
+    for r in held:  # the evidence carries the manifest's opening amounts, which are the census split (invariant 3)
+        party = by_key[(r.source_account_key, r.currency)]
+        if (r.receivable_minor, r.credit_minor) != (party.carried_minor, party.cash_lot_minor):
+            refuse("held_evidence_differs_from_census", "a held admission's opening amounts differ from the census")
     return next(iter(manifests))
+
+
+def held_listed_from(billing: Any, db: Session) -> frozenset[str] | None:
+    """The sealed hold list through the Billing reader, or None when the reader offers none (test doubles)."""
+    reader = getattr(billing, "held_account_ids", None)
+    return None if reader is None else frozenset(str(a) for a in reader(db))
 
 
 # --- F6: held[] must be in the register ----------------------------------------------------------------------------

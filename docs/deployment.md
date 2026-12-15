@@ -357,6 +357,12 @@ this does not authorize adjusting balances or switching traffic.
   replication or any membership, and PostgreSQL below 15. The migration role needs CREATEROLE only if the role does
   not exist yet (migrations are run by an operator as `erp_owner`, never by the deploy pipeline); production and rehearsal use runbook R1 (a superuser pre-creates the role; `docs/mapping-billing.md`),
   because `app_admin` reaches `erp_owner`'s would-be ADMIN row. Membership is cluster-global: confirm the ERP cluster is not the CP cluster first.
+- Held-balance evidence (`docs/mapping-billing.md`, items C1-C6) adds the head `e2_0041_ar_opening_hold_admissions` (after
+  `e2_0039_ar_opening_writer_a17`; `e2_0040` stays reserved for the separate writer grant): one additive table
+  `erp_ar_opening_hold_admissions` (FORCE RLS; `REVOKE ALL FROM PUBLIC, app_user, platform_api`; `GRANT SELECT TO app_user`;
+  trigger refuses UPDATE and DELETE for every role; the downgrade refuses while any row exists). It grants NOTHING to
+  `erp_billing_opening_writer` and does not touch that role. Written only by `ar_opening_cli admit-holds` as the operator
+  session after `RESET ROLE`. No new permission, role profile bump, setting or environment variable.
 - AR producer (B-16; `docs/ar-producer.md`) adds the head `e2_0032_ar_producer` (follows `e2_0031`): four tables, `erp_ar_drafts`, `erp_ar_draft_lines`,
   `erp_ar_line_accounts` and `erp_ar_receipts` (RLS forced; W5: runtime column-limited UPDATE on drafts, DML on draft
   lines bounded by a trigger, SELECT and INSERT only on the other two; append-only triggers; the downgrade refuses while

@@ -82,3 +82,6 @@ passes; an exit code, a receipt or a log is never the evidence. See `docs/mappin
 Held partitions seal out and are admitted after the seal by `admit-holds`, inside the same 10 h; setup time counts
 toward the 10 h. F7 waits until no held item is unresolved. A held account with activity cannot currently be admitted (exit 9, named
 `hold_unresolvable`): F7 will not pass for it until billing provides a route. Run `admit-holds` before the F9 revoke.
+`apply` and `admit-holds` also refuse any listed opening variance (`opening_variances_unresolved`) before their first write, and F7
+(`status --require-f7`) stops on a listed variance, on any REFUSED V6 row (listed by id in `status`; never modified) and on held evidence that is
+missing or differs (`docs/mapping-billing.md`, held-balance C1-C6). An admitted held balance is carried in the `erp.opening` 1400 line with no posting.

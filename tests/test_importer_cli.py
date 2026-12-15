@@ -29,7 +29,7 @@ def test_census_receipt(tmp_path) -> None:
     assert main(["census", "--receipt", str(receipt)]) == 0
     data = json.loads(receipt.read_text())
     assert data["legacy_tables_named"] == 426
-    assert "e2_0039_ar_opening_writer_a17" in data["destination_heads"]
+    assert "e2_0041_ar_opening_hold_admissions" in data["destination_heads"]
     assert data["pairings_total"] > 100
 
 

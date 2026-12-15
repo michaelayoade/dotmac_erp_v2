@@ -741,9 +741,9 @@ def test_migration_revision_chain_and_head():
     assert migration.revision == "e2_0032_ar_producer"
     assert migration.down_revision == "e2_0031_billing_fact_postings"
     assert "e2_0032_ar_producer" not in EXPECTED_HEADS  # e2_0033 (B-15 rev 2 VAT) chains after it
-    assert "e2_0039_ar_opening_writer_a17" in EXPECTED_HEADS  # current assembly head
-    heads = {h for h in EXPECTED_HEADS if h.startswith("e2_003")}
-    assert heads == {"e2_0039_ar_opening_writer_a17"}  # one e2 head
+    assert "e2_0041_ar_opening_hold_admissions" in EXPECTED_HEADS  # current assembly head
+    heads = {h for h in EXPECTED_HEADS if h.startswith("e2_0")}
+    assert heads == {"e2_0041_ar_opening_hold_admissions"}  # one e2 head
 
 
 def test_the_gate_check_module_is_read_only():

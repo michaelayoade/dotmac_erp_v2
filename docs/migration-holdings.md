@@ -99,6 +99,10 @@ runtime SELECT only. Downgrade refuses while any row exists.
 * F1: T1 and the holding plan anchor the census to the `erp_ar_opening_admissions` rows (census digest = the receipt's own
   `census_sha256`, one manifest fingerprint, admitted partitions == census parties carrying items or cash lots); T1 also
   compares `BillingReader.window_manifest_fingerprint` (refuses `manifest_fingerprint_unavailable` until the a13 reader).
+  Held accounts (held-balance C6): the anchor and `account_positions` read `erp_ar_opening_admissions` (originals) AND
+  `erp_ar_opening_hold_admissions` (held evidence) as two disjoint sets; a sealed hold without evidence refuses
+  `held_unresolved`, an account in both refuses `admission_in_both_populations`. A held balance is carried in the `erp.opening`
+  1400 line (no posting).
 * F2: `window_already_applied` once any `migration_holding` identity of the window is posted from another plan.
 * F3: apply re-reads the owner subledgers inside its transaction. F4: a release refuses `release_dual_control_unbuilt` while D-9 is ON.
 * F6: every explained (held) row must match an OPEN register exception, with an equal amount where the source records one.
