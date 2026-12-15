@@ -20,7 +20,8 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 
 import pytest
 import sqlalchemy as sa
-from dotmac_billing import opening_admission_population_digest
+from dotmac_billing import opening_admission_population_digest, opening_lane
+from dotmac_billing.errors import BillingRuleViolation
 from dotmac_billing.opening_window_contracts import OpeningWindowAdmissionV1
 from dotmac_kernel.cache import TenantScope
 from test_ar_opening_apply_scope import KillSwitch, Seams
@@ -63,6 +64,22 @@ class Timed(Seams):
         self.t += self.durations.get(key, COLD if self.cold else WARM)
         self.cold = False
         return super()._import(db, scope=scope, command=command, authority=authority)
+
+    hold_seconds = 40.0  # one post-seal hold admission costs this much on the fake clock
+
+    def _admit_hold(self, db, *, scope, command, authority):
+        self.t += self.hold_seconds
+        return super()._admit_hold(db, scope=scope, command=command, authority=authority)
+
+    def run_holds(self, log: Path, *, budget, prior=(), run_id="h1", **extra):
+        return self.admit(
+            budget=budget,
+            progress=pause.ProgressLog(log),
+            prior_progress=tuple(prior),
+            run_id=run_id,
+            clock=self.clock,
+            **extra,
+        )
 
     def run(self, log: Path, *, budget, prior=(), run_id="r1", progress=None, **extra):
         self.cold = True
@@ -168,7 +185,9 @@ def test_f6_setup_is_reported_separately_with_both_budget_outcomes() -> None:
     assert out["total_seconds_excluding_setup"] == pytest.approx(191.5 + 85 + 780)
     assert out["total_seconds_including_setup"] == pytest.approx(out["total_seconds_excluding_setup"] + 100)
     assert out["over_budget_excluding_setup"] is False and out["over_budget_including_setup"] is True
-    assert out["setup_counts_against_budget"] is True and out["over_budget"] is True  # conservative until ruled
+    # ruling F-6: setup COUNTS toward the budget; it is the only behaviour, not a setting
+    assert out["over_budget"] is True and out["over_budget"] == out["over_budget_including_setup"]
+    assert not hasattr(pause, "SETUP_COUNTS_AGAINST_BUDGET")
     assert "held_seconds" in out["estimates"]  # the 34 s held cost is reported as an ESTIMATE
 
 
@@ -360,7 +379,7 @@ def test_f6_setup_is_logged_and_reported_separately_and_can_alone_flip_the_hold(
     assert [r["seconds"] for r in lines(log) if r["kind"] == "setup_done"] == [100.0]
     first = receipt["projections"][0]
     assert first["over_budget_excluding_setup"] is False and first["over_budget_including_setup"] is True
-    assert receipt["outcome"] == "budget_hold"  # setup counts until Michael rules (SETUP_COUNTS_AGAINST_BUDGET)
+    assert receipt["outcome"] == "budget_hold"  # setup counts toward the budget (ruling F-6)
 
 
 def test_a_resume_re_projects_continuously_every_n_new_commits(monkeypatch, tmp_path) -> None:
@@ -748,6 +767,8 @@ BUDGET = [
         ("refused", 2, "refused"),
         ("commit_uncertain", 5, "UNCERTAIN: reconcile"),
         ("seal_unverified", 5, "SEALED but UNVERIFIED: run status"),
+        ("sealed_holds_pending", 8, "sealed, HOLDS PENDING: run admit-holds"),
+        ("holds_resolved", 0, "holds resolved"),
     ],
 )
 def test_each_outcome_has_its_own_exit_code_and_word_and_apply_never_prints_done(
@@ -1082,17 +1103,57 @@ def test_f7_recomputes_the_population_digest_from_live_rows_and_compares_it_with
     assert "seal_population_count_differs_from_live_admissions" in w.problems()
 
 
-def test_f7_never_counts_a_hold_or_a_post_seal_hold_admission_as_an_original(monkeypatch):
+def _hold_world(monkeypatch):
+    """Three planned partitions; the last was HELD at import: sealed out, so it is not an original anywhere."""
     w = F7World(monkeypatch)
-    w.holds = (UUID(int=1),)
-    assert "unexpected_hold_list" in w.problems()
-    w = F7World(monkeypatch)
-    w.hold_admissions = (object(),)
-    assert w.problems() == ["unexpected_post_seal_hold_admission"]
+    held = w.accounts[2]
+    del w.erp[held]
+    w.live = w.live[:2]
+    w.holds = (UUID(held),)
+    return w, held
+
+
+def _hold_admission(account, window=WINDOW):
+    return SimpleNamespace(billing_account_id=UUID(account), window_id=window)
+
+
+def test_l5_f7_waits_while_a_held_item_is_unresolved_and_passes_once_billing_admitted_it(monkeypatch):
+    w, held = _hold_world(monkeypatch)
+    assert w.problems() == ["held_unresolved:1"]  # sealed with the clean set, but F7 must wait
+    w.hold_admissions = (_hold_admission(held),)  # billing's post-seal admission resolves it
+    assert w.problems() == []
+
+
+def test_l5_a_post_seal_admission_is_never_counted_as_an_original(monkeypatch):
+    w, held = _hold_world(monkeypatch)
+    w.hold_admissions = (_hold_admission(held),)
+    w.erp[held] = _erp_row(held)  # the held account passed off as an ORIGINAL ERP admission
+    got = w.problems()
+    assert "plan_vs_erp_not_one_to_one:missing=0:extra=1" in got  # an extra ERP row beyond the originals
+    assert "erp_vs_billing_not_one_to_one:missing=1:extra=0" in got
+    w, held = _hold_world(monkeypatch)
+    w.live = (*w.live, _live(held))  # ... or as a live ORIGINAL billing admission
+    assert any(p.startswith("erp_vs_billing_not_one_to_one") for p in w.problems())
+
+
+def test_l5_f7_refuses_a_hold_admission_for_an_account_that_was_never_on_the_hold_list(monkeypatch):
+    w, held = _hold_world(monkeypatch)
+    w.hold_admissions = (_hold_admission(held), _hold_admission(w.accounts[0]))
+    assert "hold_admission_not_on_hold_list" in w.problems()
+    w, held = _hold_world(monkeypatch)
+    w.hold_admissions = (_hold_admission(held, window=UUID(int=3)),)
+    assert "hold_admission_in_wrong_window" in w.problems()
+
+
+def test_l5_a_hold_list_naming_an_account_outside_the_plan_refuses(monkeypatch):
+    w, _held = _hold_world(monkeypatch)
+    w.holds = (UUID(int=77),)
+    assert "hold_list_outside_plan" in w.problems()
 
 
 def _reconcile(monkeypatch, in_db, in_log, f7=("window_unsealed",)):
     monkeypatch.setattr(pause, "admission_rows", lambda *a: {x: {} for x in in_db})
+    monkeypatch.setattr(pause, "hold_state", lambda db, scope: {"listed": {"h1", "h2"}, "admitted": {"h1"}})
     monkeypatch.setattr(pause, "f7_problems", lambda *a, **k: list(f7))
     scope = type("S", (), {"tenant_id": None})()
     return pause.reconcile(
@@ -1104,6 +1165,9 @@ def test_reconcile_committed_but_unlogged_is_fine_and_logged_but_not_in_the_db_i
     fine = _reconcile(monkeypatch, {"a", "b", "c"}, {"a", "b"})
     assert fine["db_not_in_log"] == ["c"] and fine["log_not_in_db"] == [] and fine["evidence_defect"] is False
     assert fine["f7_ready"] is False  # an unsealed window can never advance to F7
+    # post-seal hold admissions are reported SEPARATELY from the originals
+    assert (fine["held_listed"], fine["hold_admissions"], fine["held_unresolved"]) == (2, 1, 1)
+    assert fine["db_admissions"] == 3
     bad = _reconcile(monkeypatch, {"a"}, {"a", "ghost"})
     assert bad["log_not_in_db"] == ["ghost"] and bad["evidence_defect"] is True
     assert _reconcile(monkeypatch, {"a"}, {"a"}, f7=())["f7_ready"] is True
@@ -1194,3 +1258,226 @@ def test_status_maps_the_evidence_defect_and_the_f7_gate_to_their_exit_codes(mon
         monkeypatch.setattr(pause, "reconcile", lambda db, _r=report, **k: _r)
         assert cli.main([*base, *extra]) == want
     capsys.readouterr()
+
+
+# --- L-5: holds are sealed OUT and admitted AFTER the seal, inside the 10 h ------------------------------------------
+
+HOLD_NOT_PRISTINE = "opening_target_not_pristine"
+HOLD_CHANGED = "opening_target_changed"
+
+
+def _held_run(monkeypatch, tmp_path, *, budget=None):
+    s = Timed(monkeypatch)
+    s.hold_on = {"p07": HOLD_NOT_PRISTINE, "p12": HOLD_CHANGED}
+    log = tmp_path / "r1.progress"
+    receipt = s.run(log, budget=budget or pause.BudgetPolicy(36000, 2, 34.0))
+    return s, log, receipt
+
+
+def test_l5_a_hold_during_import_is_recorded_the_run_continues_and_seals_the_clean_set(monkeypatch, tmp_path):
+    s, log, receipt = _held_run(monkeypatch, tmp_path)
+    assert receipt["outcome"] == "sealed_holds_pending" and receipt["sealed"] is True  # NOT complete: exit 8
+    assert pause.EXIT_CODES[receipt["outcome"]] == 8
+    assert [h["partition"] for h in receipt["held"]] == ["p07", "p12"]
+    assert [h["reason_code"] for h in receipt["held"]] == ["target_not_pristine", "import_refused"]
+    assert len(receipt["admitted"]) == 28 and len(s.committed) == 28  # the clean set only
+    command = s.sealed_command  # exactly what billing a17's seal takes: the sorted hold list + one typed reason each
+    expected = sorted((str(s.accounts["p07"]), str(s.accounts["p12"])))
+    assert [str(a) for a in command.held_account_ids] == expected
+    assert [str(h.account_id) for h in command.operational_holds] == expected
+    assert {h.reason_code for h in command.operational_holds} == {"target_not_pristine", "import_refused"}
+    assert receipt["seal_population_count"] == 28 and receipt["f7_problems"] == ["held_unresolved:2"]
+    kinds = [r["kind"] for r in lines(log)]
+    assert kinds.count("held") == 2 and kinds.count("seal_done") == 1 and kinds.count("partition") == 28
+
+
+def test_l5_the_budget_reserves_the_held_time_before_the_seal(monkeypatch, tmp_path) -> None:
+    _s, _log, receipt = _held_run(monkeypatch, tmp_path)
+    last = receipt["projections"][-1]
+    assert last["reason"] == "pre_seal" and last["held_seconds"] == pytest.approx(2 * 34.0)  # an ESTIMATE
+    assert last["remaining_units"] == 0  # held partitions are not remaining pre-seal work
+    # more holds than the approved H are still reserved, at the held cost each
+    s2 = Timed(monkeypatch)
+    s2.hold_on = {"p07": HOLD_NOT_PRISTINE, "p12": HOLD_CHANGED, "p20": HOLD_NOT_PRISTINE}
+    r2 = s2.run(tmp_path / "r2.progress", budget=pause.BudgetPolicy(36000, 1, 34.0))
+    assert r2["projections"][-1]["held_seconds"] == pytest.approx(3 * 34.0)
+
+
+def test_l5_a_refusal_that_is_not_an_operational_hold_still_aborts_for_a_replan(monkeypatch, tmp_path) -> None:
+    s = Timed(monkeypatch)
+    s.hold_on = {"p03": "opening_manifest_blocked"}  # not in HOLD_CODES
+    with pytest.raises(cli.OperatorRefusal, match="import_refused:opening_manifest_blocked") as raised:
+        s.run(tmp_path / "r1.progress", budget=policy(36000))
+    assert (
+        raised.value.receipt["held"] == [] and "seal" not in s.events and raised.value.receipt["outcome"] == "refused"
+    )
+
+
+def test_l5_admit_holds_resolves_every_held_item_post_seal_and_f7_passes_only_after(monkeypatch, tmp_path):
+    s, log1, _receipt = _held_run(monkeypatch, tmp_path)
+    assert s.f7_check() == ["held_unresolved:2"]  # F7 refuses while unresolved
+    s.window.dual_control = "off"
+    out = s.run_holds(tmp_path / "h1.progress", budget=pause.BudgetPolicy(36000, 2, 34.0), prior=[log1])
+    assert out["outcome"] == "holds_resolved" and out["pending_at_start"] == 2 and out["f7_problems"] == []
+    assert [h["partition"] for h in out["hold_admitted"]] == ["p07", "p12"]
+    assert s.f7_check() == []  # ... and passes after
+    assert len(s.committed) == 28 and len(s.hold_admitted) == 2  # post-seal admissions are NOT originals
+    keys = [c.import_command.idempotency_key for c in s.hold_calls]
+    assert all(k.startswith("erp-ar-opening-hold:") for k in keys) and len(set(keys)) == 2
+    assert all(
+        c.disposition.disposition_digest.startswith("sha256:") and c.maker_ref == "maker-1" for c in s.hold_calls
+    )
+    assert all(c.approval_request_id is None for c in s.hold_calls)  # dual_control "off": none may be supplied
+    assert pause.EXIT_CODES[out["outcome"]] == 0
+
+
+def test_l5_the_post_seal_step_is_resumable_and_never_re_admits(monkeypatch, tmp_path) -> None:
+    s, log1, _r = _held_run(monkeypatch, tmp_path)
+    s.window.dual_control = "off"
+    s.hold_commit_error = lost_connection()  # the first hold admission's COMMIT: fate unknown
+    with pytest.raises(cli.OperatorRefusal) as raised:
+        s.run_holds(tmp_path / "h1.progress", budget=pause.BudgetPolicy(36000, 2, 34.0), prior=[log1])
+    receipt = raised.value.receipt
+    assert receipt["outcome"] == "commit_uncertain" and receipt["in_flight"]["status"] == "unknown"
+    assert receipt["hold_admitted"] == [] and receipt["in_flight"]["phase"] == "hold_admission"
+    s.hold_commit_error = None  # reconcile from the DB: nothing was admitted, so both are still pending
+    done = s.run_holds(
+        tmp_path / "h2.progress",
+        budget=pause.BudgetPolicy(36000, 2, 34.0),
+        prior=[log1, tmp_path / "h1.progress"],
+        run_id="h2",
+    )
+    assert done["outcome"] == "holds_resolved" and done["pending_at_start"] == 2
+    again = s.run_holds(
+        tmp_path / "h3.progress",
+        budget=pause.BudgetPolicy(36000, 2, 34.0),
+        prior=[log1, tmp_path / "h1.progress", tmp_path / "h2.progress"],
+        run_id="h3",
+    )
+    assert again["outcome"] == "holds_resolved" and again["pending_at_start"] == 0 and again["hold_admitted"] == []
+
+
+def test_l5_the_held_time_counts_inside_the_budget_measured_and_never_below_34_s(monkeypatch, tmp_path) -> None:
+    s, log1, _r = _held_run(monkeypatch, tmp_path)
+    s.window.dual_control = "off"
+    out = s.run_holds(tmp_path / "h1.progress", budget=pause.BudgetPolicy(36000, 2, 34.0), prior=[log1])
+    first, second = out["projections"][0], out["projections"][1]
+    assert first["pending_holds"] == 2 and first["hold_seconds_each"] == 34.0  # the floor/estimate
+    assert second["measured_hold_admission_seconds"] == pytest.approx(40.0)  # the first admission was MEASURED
+    assert second["pending_holds"] == 1 and second["hold_seconds_each"] == 40.0  # the measured value, above 34 s
+    lines_ = [r for r in lines(tmp_path / "h1.progress") if r["kind"] == "hold_admission"]
+    assert [r["duration_seconds"] for r in lines_] == [40.0, 40.0]
+
+
+def test_l5_over_budget_before_the_holds_pauses_with_zero_admissions_and_is_sticky(monkeypatch, tmp_path) -> None:
+    s, log1, _r = _held_run(monkeypatch, tmp_path)
+    s.window.dual_control = "off"
+    # 28 partitions measured (~255 s) + 2 x 34 s held reserve: 300 s does not fit, 400 s does
+    held = s.run_holds(tmp_path / "h1.progress", budget=small(300.0), prior=[log1])
+    assert held["outcome"] == "budget_hold" and held["hold_admitted"] == [] and not s.hold_admitted
+    assert pause.EXIT_CODES["budget_hold"] == 4
+    with pytest.raises(cli.OperatorRefusal, match="budget_hold_recorded"):
+        s.run_holds(
+            tmp_path / "h2.progress", budget=small(36000.0), prior=[log1, tmp_path / "h1.progress"], run_id="h2"
+        )
+    assert not s.hold_admitted
+    ok = Timed(monkeypatch)
+    ok.hold_on = {"p07": HOLD_NOT_PRISTINE, "p12": HOLD_CHANGED}
+    log = tmp_path / "ok1.progress"
+    ok.run(log, budget=pause.BudgetPolicy(36000, 2, 34.0))
+    ok.window.dual_control = "off"
+    assert ok.run_holds(tmp_path / "ok2.progress", budget=small(400.0), prior=[log])["outcome"] == "holds_resolved"
+
+
+def test_l5_project_holds_arithmetic() -> None:
+    rows = [{"kind": "partition", "duration_seconds": 100.0}, {"kind": "setup_done", "seconds": 10.0}]
+    rows += [{"kind": "seal_done", "seconds": 20.0}, {"kind": "hold_admission", "duration_seconds": 50.0}]
+    out = pause.project_holds(rows, pending=2, policy=pause.BudgetPolicy(1000, 2, 34.0))
+    assert out["hold_seconds_each"] == 50.0 and out["future_hold_seconds"] == 100.0  # measured 50 > the 34 s floor
+    assert out["total_seconds"] == pytest.approx(100 + 50 + 20 + 10 + 100) and out["seal_basis"] == "measured"
+    unmeasured = pause.project_holds([], pending=1, policy=pause.BudgetPolicy(1000, 1, 34.0))
+    assert unmeasured["seal_basis"] == "floor_estimate" and unmeasured["hold_seconds_each"] == 34.0
+
+
+@pytest.mark.parametrize(
+    ("setup", "reason"),
+    [
+        ("dual", "hold_admission_needs_approvals_adapter"),
+        ("disposition", "hold_disposition_missing"),
+        ("unsealed", "window_not_sealed"),
+        ("maker", "hold_maker_ref_required"),
+    ],
+)
+def test_l5_admit_holds_refuses_before_any_write(monkeypatch, tmp_path, setup, reason) -> None:
+    s, log1, _r = _held_run(monkeypatch, tmp_path)
+    s.window.dual_control = "on" if setup == "dual" else "off"
+    extra = {}
+    if setup == "disposition":
+        extra["dispositions"] = {}
+    if setup == "unsealed":
+        s.seals = 0
+    if setup == "maker":
+        extra["maker_ref"] = " "
+    with pytest.raises(cli.OperatorRefusal, match=reason) as raised:
+        s.run_holds(tmp_path / "h1.progress", budget=pause.BudgetPolicy(36000, 2, 34.0), prior=[log1], **extra)
+    assert raised.value.receipt["outcome"] == "refused" and not s.hold_admitted and not s.hold_calls
+
+
+def test_l5_a_billing_refusal_of_a_hold_admission_aborts_and_admits_nothing(monkeypatch, tmp_path) -> None:
+    s, log1, _r = _held_run(monkeypatch, tmp_path)
+    s.window.dual_control = "off"
+
+    def refused(db, *, scope, command, authority):
+        raise BillingRuleViolation("opening_hold_post_seal_activity", "activity since the seal")
+
+    monkeypatch.setattr(opening_lane, "admit_held_opening_lane_partition", refused)
+    with pytest.raises(cli.OperatorRefusal, match="hold_admission_refused:opening_hold_post_seal_activity") as raised:
+        s.run_holds(tmp_path / "h1.progress", budget=pause.BudgetPolicy(36000, 2, 34.0), prior=[log1])
+    assert raised.value.receipt["outcome"] == "refused" and raised.value.receipt["hold_admitted"] == []
+
+
+def test_l5_the_hold_dispositions_file_is_validated(tmp_path) -> None:
+    good = {str(uuid5(NAMESPACE_URL, "a")): {"disposition_ref": "doc-1", "disposition_digest": "sha256:" + "ab" * 32}}
+    path = tmp_path / "d.json"
+    path.write_text(json.dumps(good))
+    args = SimpleNamespace(hold_dispositions=path)
+    assert cli._hold_dispositions(args) == good
+    for bad, reason in (
+        ({"not-a-uuid": good[next(iter(good))]}, "hold_dispositions_invalid"),
+        ({next(iter(good)): {"disposition_ref": "x", "disposition_digest": "sha256:zz"}}, "hold_dispositions_invalid"),
+        ([], "hold_dispositions_invalid"),
+    ):
+        path.write_text(json.dumps(bad))
+        with pytest.raises(cli.OperatorRefusal, match=reason):
+            cli._hold_dispositions(args)
+    with pytest.raises(cli.OperatorRefusal, match="hold_dispositions_required"):
+        cli._hold_dispositions(SimpleNamespace(hold_dispositions=None))
+    with pytest.raises(cli.OperatorRefusal, match="hold_dispositions_unreadable"):
+        cli._hold_dispositions(SimpleNamespace(hold_dispositions=tmp_path / "missing.json"))
+
+
+def test_l5_the_admit_holds_command_has_the_same_exit_discipline_and_never_prints_done(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("ERP_AR_OPENING_APPLY", "1")
+    monkeypatch.setattr(cli, "_run", lambda args: {"kind": "ar-opening-admit-holds", "outcome": "budget_hold"})
+    argv = _argv(tmp_path, *BUDGET)
+    argv[0] = "admit-holds"
+    assert cli.main(argv) == 4
+    printed = capsys.readouterr().out
+    assert "paused (UNSEALED)" in printed and "done" not in printed
+    (tmp_path / "receipt.json").unlink()
+    monkeypatch.setattr(
+        cli, "_run", lambda args: (_ for _ in ()).throw(cli.OperatorRefusal("x", {"outcome": "refused"}))
+    )
+    assert cli.main(argv) == 2
+    assert json.loads((tmp_path / "receipt.json").read_text())["outcome"] == "refused"
+
+
+def test_l5_the_hold_admission_privileges_are_named_but_never_granted_by_this_change() -> None:
+    from erp_v2.importer import ar_opening_role as role
+
+    assert role.HOLD_ADMISSION_PRIVILEGES == {
+        ("table", "mod_billing.opening_hold_admissions", "SELECT"),
+        ("table", "mod_billing.opening_hold_admissions", "INSERT"),
+    }
+    assert not any("opening_hold_admissions" in line for line in role.grant_lines(include_projection=True))
+    assert not any(t[1].endswith("opening_hold_admissions") for t in role.expected_privileges(include_projection=True))

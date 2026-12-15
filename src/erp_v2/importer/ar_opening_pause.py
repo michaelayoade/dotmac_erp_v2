@@ -43,9 +43,14 @@ EXIT_CODES = {
     "budget_hold": EXIT_BUDGET_HOLD,
     "commit_uncertain": EXIT_COMMIT_UNCERTAIN,
     "seal_unverified": EXIT_COMMIT_UNCERTAIN,  # the seal committed but the DB check did not pass: reconcile, exit 5
+    # Sealed with the clean set; held partitions are still to be admitted post-seal (`admit-holds`). NOT complete.
+    "sealed_holds_pending": 8,
+    "holds_resolved": 0,  # `admit-holds`: every sealed hold admitted post-seal and the DB check passed
 }
 UNCERTAIN_OUTCOMES = frozenset({"commit_uncertain", "seal_unverified"})
 LABELS = {
+    "sealed_holds_pending": "sealed, HOLDS PENDING: run admit-holds",
+    "holds_resolved": "holds resolved",
     "seal_unverified": "SEALED but UNVERIFIED: run status",
     "sealed": "sealed",
     "refused": "refused",
@@ -68,7 +73,8 @@ MAX_BUDGET_SECONDS = 36000.0  # Michael's 10 h ruling: no flag raises it without
 MIN_SEAL_FLOOR_SECONDS = 780.0
 MIN_HELD_COST_SECONDS = 34.0
 STEADY_MIN_SAMPLES = 10  # below this the rate is the MAX observed (conservative), not the median
-SETUP_COUNTS_AGAINST_BUDGET = True  # UNDECIDED (88 F-6): conservative until Michael rules; both outcomes are reported
+# Michael's ruling (F-6, 2026-12-15): setup time COUNTS toward the 10 h budget. Not a setting; both totals are still
+# REPORTED so the setup share is visible.
 
 
 def budget_sha256(
@@ -164,6 +170,7 @@ def project(
     current_run: str | None = None,
     unlogged_units: int = 0,
     setup_seconds: Iterable[float] = (),
+    held_actual: int = 0,
 ) -> dict:
     """The F6.5 stop-rule total, in seconds, with every component named (it is written to the receipt).
 
@@ -195,11 +202,13 @@ def project(
     cold_future = max(colds) if (cold_pending and colds) else 0.0
     unlogged = max(sample) * unlogged_units
     remaining = rate * remaining_units
-    held = policy.held_count * policy.held_cost_seconds
+    # The reserve is the larger of the approved H and the holds actually met (ruling L-5: holds are admitted AFTER
+    # the seal, inside the 10 h), each at the held cost (an ESTIMATE until measured on the host).
+    held = max(policy.held_count, held_actual) * policy.held_cost_seconds
     setup = sum(setup_seconds)
     excluding = measured + unlogged + cold_future + remaining + policy.seal_floor_seconds + held
     including = excluding + setup
-    total = including if SETUP_COUNTS_AGAINST_BUDGET else excluding
+    total = including  # setup counts (ruling F-6)
     return {
         "measured_seconds": measured,
         "unlogged_estimate_seconds": unlogged,
@@ -218,11 +227,42 @@ def project(
         "budget_seconds": policy.budget_seconds,
         "over_budget_excluding_setup": excluding > policy.budget_seconds,
         "over_budget_including_setup": including > policy.budget_seconds,
-        "over_budget": total > policy.budget_seconds,
-        "setup_counts_against_budget": SETUP_COUNTS_AGAINST_BUDGET,
+        "over_budget": including > policy.budget_seconds,
         # ESTIMATES, not measurements: the held cost (34 s is the CI upper bound; local 17 s; never measured on the
         # host), the seal floor (780 s, the #1234 full-size figure) and every "future"/"unlogged"/"remaining" term.
         "estimates": ["held_seconds", "seal_floor_seconds", "future_*", "unlogged_*", "remaining_seconds"],
+    }
+
+
+def project_holds(entries: Iterable[Mapping], *, pending: int, policy: BudgetPolicy) -> dict:
+    """The 10 h total for the POST-SEAL hold admissions (ruling L-5: they count inside the budget).
+
+    T = measured (every partition import of every run, every setup, the MEASURED seal, every hold admission already
+    done) + pending x the hold rate. The hold rate is the held cost (>= 34 s, an ESTIMATE) or, when larger, the
+    slowest hold admission measured so far. Setup counts (ruling F-6)."""
+
+    rows = list(entries)
+    parts = sum(float(e["duration_seconds"]) for e in rows if e.get("kind", "partition") == "partition")
+    holds = [float(e["duration_seconds"]) for e in rows if e.get("kind") == "hold_admission"]
+    seals = [float(e["seconds"]) for e in rows if e.get("kind") == "seal_done"]
+    seal = sum(seals) if seals else policy.seal_floor_seconds  # measured when logged, else the floor
+    setup = sum(setup_seconds_from(rows))
+    rate = max(policy.held_cost_seconds, max(holds) if holds else 0.0)
+    future = pending * rate
+    total = parts + sum(holds) + seal + setup + future
+    return {
+        "measured_partition_seconds": parts,
+        "measured_hold_admission_seconds": sum(holds),
+        "seal_seconds": seal,
+        "seal_basis": "measured" if seals else "floor_estimate",
+        "setup_seconds": setup,
+        "pending_holds": pending,
+        "hold_seconds_each": rate,
+        "future_hold_seconds": future,  # ESTIMATE: >= the 34 s CI upper bound until measured on the host
+        "total_seconds": total,
+        "budget_seconds": policy.budget_seconds,
+        "over_budget": total > policy.budget_seconds,
+        "estimates": ["future_hold_seconds", "seal_seconds when floor_estimate"],
     }
 
 
@@ -417,6 +457,18 @@ def verify_committed(erp_rows: Mapping[str, dict], live, *, scope, window_id: UU
     return sorted(set(problems))
 
 
+def hold_state(db, *, scope) -> dict:
+    """The sealed hold list and the post-seal hold admissions, read from Billing (a17 separate queries). Post-seal
+    admissions are a DIFFERENT population from the originals: they are never in `get_opening_window_admissions`."""
+
+    from dotmac_billing.opening_window_queries import get_opening_hold_admissions, get_opening_hold_list
+
+    listed = {str(a) for a in get_opening_hold_list(db, scope=scope)}
+    admissions = list(get_opening_hold_admissions(db, scope=scope))
+    admitted = {str(a.billing_account_id) for a in admissions}
+    return {"listed": listed, "admitted": admitted, "admissions": admissions}
+
+
 def f7_problems(
     db,
     *,
@@ -428,10 +480,12 @@ def f7_problems(
 ) -> list[str]:
     """The F7 entry check: DATABASE evidence only, never an exit code, the receipt or the local log. Empty = ready.
 
-    One-to-one between the approved plan, the ERP admissions and the LIVE Billing admissions (read separately from
-    the seal's stored command with `get_opening_window_admissions`); the population digest is RECOMPUTED from those
-    live rows and compared with the verified seal. Omissions, substitutions, extras, a wrong scope or window, any hold
-    (the ERP path aborts on a hold; a sealed hold list or a post-seal hold admission is never an original) refuse."""
+    ORIGINALS = plan partitions minus the sealed hold list: one-to-one between the plan, the ERP admissions and the
+    LIVE Billing admissions (`get_opening_window_admissions`); the population digest is RECOMPUTED from those live
+    rows and compared with the verified seal. Omissions, substitutions, extras, a wrong scope or window each refuse.
+    HELD partitions (ruling L-5) are a separate population: each sealed-hold account must be admitted through
+    Billing's post-seal hold admission (`get_opening_hold_admissions`) and is never counted as an original. F7 waits:
+    `held_unresolved:<n>` until every held item is resolved."""
 
     from dotmac_billing import (
         get_opening_window,
@@ -439,7 +493,6 @@ def f7_problems(
         get_opening_window_seal,
         opening_admission_population_digest,
     )
-    from dotmac_billing.opening_window_queries import get_opening_hold_admissions, get_opening_hold_list
 
     window_id = window_id_for(plan_sha256)
     window = get_opening_window(db, scope=scope)
@@ -452,6 +505,11 @@ def f7_problems(
     if seal is None:
         problems.append("window_unsealed")
     plan_set = {str(a) for a in plan_accounts}
+    held = hold_state(db, scope=scope)
+    listed = held["listed"]
+    if listed - plan_set:
+        problems.append("hold_list_outside_plan")
+    originals = plan_set - listed
     erp = admission_rows(db, scope.tenant_id, window_id, plan_sha256)
     live = get_opening_window_admissions(db, scope=scope)
     foreign = [a for a in live if a.scope != scope or a.window_id != window_id]
@@ -461,7 +519,7 @@ def f7_problems(
     if len(by_account) != len(live):
         problems.append("billing_admission_duplicate_account")
     for label, left, right in (
-        ("plan_vs_erp", plan_set, set(erp)),
+        ("plan_vs_erp", originals, set(erp)),
         ("erp_vs_billing", set(erp), set(by_account)),
     ):
         if left != right:
@@ -484,10 +542,15 @@ def f7_problems(
             problems.append("seal_population_digest_differs_from_live_admissions")
         if receipt_seal_digest and seal.population_digest != receipt_seal_digest:
             problems.append("receipt_seal_digest_differs")
-        if seal.command.held_account_ids or get_opening_hold_list(db, scope=scope):
-            problems.append("unexpected_hold_list")
-    if get_opening_hold_admissions(db, scope=scope):
-        problems.append("unexpected_post_seal_hold_admission")
+        if {str(a) for a in seal.command.held_account_ids} != listed:
+            problems.append("hold_list_differs_from_seal")
+    if held["admitted"] - listed:
+        problems.append("hold_admission_not_on_hold_list")
+    if any(a.window_id != window_id for a in held["admissions"]):
+        problems.append("hold_admission_in_wrong_window")
+    unresolved = listed - held["admitted"]
+    if unresolved:
+        problems.append(f"held_unresolved:{len(unresolved)}")
     return sorted(set(problems))
 
 
@@ -505,7 +568,7 @@ def reconcile(
 
     window_id = window_id_for(plan_sha256)
     in_db = admitted_accounts(db, scope.tenant_id, window_id, plan_sha256)
-    in_log = {str(e["account_id"]) for e in log_entries if e.get("kind", "partition") == "partition"}
+    in_log = {str(e["account_id"]) for e in log_entries if e.get("kind", "partition") == "partition"}  # originals
     problems = f7_problems(
         db,
         scope=scope,
@@ -515,9 +578,13 @@ def reconcile(
         receipt_seal_digest=receipt_seal_digest,
     )
     state = decision_state(log_entries)
+    holds = hold_state(db, scope=scope)
     return {
         "window_id": str(window_id),
-        "db_admissions": len(in_db),
+        "held_listed": len(holds["listed"]),
+        "hold_admissions": len(holds["admitted"]),  # post-seal admissions: NEVER counted as originals
+        "held_unresolved": len(holds["listed"] - holds["admitted"]),
+        "db_admissions": len(in_db),  # ORIGINALS only; post-seal hold admissions are counted separately below
         "log_entries": len(in_log),
         # committed but not logged (killed between COMMIT and the log write): at most ONE is tolerated at run start
         "db_not_in_log": sorted(in_db - in_log),

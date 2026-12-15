@@ -252,6 +252,17 @@ def assert_exact_privileges(conn, role: str = WRITER_ROLE, expected: set | None 
         raise WriterRoleRefused(f"writer_privileges_not_exact:extra={len(have - want)}:missing={len(want - have)}")
 
 
+#: What billing's post-seal hold admission needs ON TOP of the closed set (a17 reads and writes the hold audit table).
+#: NOT granted by any migration here: widening the writer is a reviewed decision. `admit-holds` passes this to
+#: `preflight` so it refuses (fail closed) until that reviewed grant exists, and refuses any other widening.
+HOLD_ADMISSION_PRIVILEGES: frozenset = frozenset(
+    {
+        ("table", f"{_SCHEMA}.opening_hold_admissions", "SELECT"),
+        ("table", f"{_SCHEMA}.opening_hold_admissions", "INSERT"),
+    }
+)
+
+
 def preflight(
     conn,
     role: str = WRITER_ROLE,
@@ -259,6 +270,7 @@ def preflight(
     operator: str | None = None,
     allow_creator: str | None = None,
     include_projection: bool = False,
+    extra_privileges: frozenset = frozenset(),
 ) -> None:
     """Apply-time check (also the final check of the migration): membership, posture, exact privileges, and that no
     non-superuser role can reach ADMIN on the writer. Apply allows NO exception. The migration passes `allow_creator`
@@ -268,7 +280,9 @@ def preflight(
     problems += admin_reachable_problems(conn, role, allow=frozenset({allow_creator} if allow_creator else ()))
     if problems:
         raise WriterRoleRefused("writer_role_refused:" + ",".join(sorted(set(problems))))
-    assert_exact_privileges(conn, role, expected_privileges(include_projection=include_projection))
+    assert_exact_privileges(
+        conn, role, expected_privileges(include_projection=include_projection) | set(extra_privileges)
+    )
     if include_projection:
         # Direct ACL enumeration alone misses privileges inherited through PUBLIC.
         if conn.scalar(sa.text("SELECT has_database_privilege(:role, current_database(), 'TEMP')"), {"role": role}):

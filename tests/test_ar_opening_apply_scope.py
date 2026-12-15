@@ -17,6 +17,7 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 
 import pytest
 from dotmac_billing import opening_lane, opening_queries, opening_window_contracts
+from dotmac_billing.errors import BillingRuleViolation
 
 from erp_v2.importer import ar_opening_cli as cli
 from erp_v2.importer import ar_opening_pause as pause
@@ -85,6 +86,12 @@ class FakeSession:
             return False
         if exc_type is not None:
             return False  # rolled back: nothing committed
+        if key == "__hold__":  # a post-seal hold admission's transaction
+            if seams.hold_commit_error is not None:
+                raise seams.hold_commit_error
+            account, receipt = seams.hold_pending
+            seams.hold_admitted[account] = receipt
+            return False
         if key == "__seal__":  # the seal's own transaction
             if seams.seal_commit_error is not None:
                 raise seams.seal_commit_error
@@ -118,6 +125,14 @@ class Seams:
         self.f7: list[str] = []  # what the DB-only F7 check reports after the seal
         self.persist_override: dict[str, dict] = {}  # partition key -> the (conflicting) row an ON CONFLICT hit left
         self.last: dict[str, dict] = {}  # account id -> the row the importer's INSERT stands for
+        self.hold_on: dict[
+            str, str
+        ] = {}  # partition key -> the BillingError code its import raises (an operational hold)
+        self.sealed_command = None  # the SealOpeningWindowV1 the CLI presented
+        self.hold_admitted: dict[str, str] = {}  # account -> receipt: the fake database's post-seal hold admissions
+        self.hold_pending: tuple[str, str] | None = None
+        self.hold_commit_error: BaseException | None = None
+        self.hold_calls: list = []
         self.kill_on: str | None = None  # raise a BaseException (a kill) while importing this partition
         self.events: list = []
         self.scope = RecordingScope(self.events, real_scope)
@@ -153,7 +168,7 @@ class Seams:
         mp.setattr(pause, "admission_rows", lambda db, tenant, window, plan: dict(self.persisted_rows(committed=True)))
         mp.setattr(pause, "count_admissions", lambda db, tenant, window, plan: len(self.committed))
         mp.setattr(pause, "persisted_admission", lambda db, tenant, account: self.persisted_for(account))
-        mp.setattr(pause, "f7_problems", lambda *a, **k: list(self.f7))
+        mp.setattr(pause, "f7_problems", self.f7_check)
         mp.setattr(dotmac_billing, "get_opening_window_seal", lambda db, scope: object() if self.seals else None)
         mp.setattr(role_guard, "preflight", lambda *a, **k: None)
         mp.setattr(cli, "manifest_variances", lambda manifest: [])
@@ -166,6 +181,11 @@ class Seams:
         mp.setattr(opening_window_contracts, "SealOpeningWindowV1", lambda **kw: SimpleNamespace(**kw))
         mp.setattr(opening_lane, "import_opening_lane_partition", self._import)
         mp.setattr(opening_lane, "seal_opening_lane", self._seal)
+        mp.setattr(opening_lane, "admit_held_opening_lane_partition", self._admit_hold)
+        import dotmac_billing.opening_hold_contracts as hold_contracts
+
+        mp.setattr(hold_contracts, "AdmitHeldOpeningAccountV2", lambda **kw: SimpleNamespace(**kw))
+        mp.setattr(pause, "hold_state", lambda db, scope: self.hold_state())
         mp.setattr(opening_queries, "opening_apply_scope", self.scope)
 
     def live_rows(self):
@@ -204,6 +224,8 @@ class Seams:
             raise KillSwitch()
         if key == self.fail_on:
             raise RuntimeError("synthetic partition failure")
+        if key in self.hold_on:  # an operational hold: billing refuses this partition's import
+            raise BillingRuleViolation(self.hold_on[key], "synthetic operational hold")
         self.calls.append(command.idempotency_key)
         account = str(command.partition.account_id)
         self.last[account] = {
@@ -226,7 +248,73 @@ class Seams:
         self.seal_saw_scope_active = self.scope.active
         self.events.append("seal")
         self.seals += 1
-        return SimpleNamespace(population_digest="00" * 32, population_count=len(self.keys))
+        self.sealed_command = command
+        return SimpleNamespace(population_digest="00" * 32, population_count=len(self.committed))
+
+    def f7_check(self, *a, **k):
+        """The DB-only F7 check as the fake database sees it: the configured problems plus the held items that are
+        still unresolved (billing's hold admissions are a separate population from the originals)."""
+        out = list(self.f7)
+        if self.sealed_command is not None:
+            state = self.hold_state()
+            if state["listed"] - state["admitted"]:
+                out.append(f"held_unresolved:{len(state['listed'] - state['admitted'])}")
+        return out
+
+    def hold_state(self):
+        listed = {str(a) for a in self.sealed_command.held_account_ids} if self.sealed_command is not None else set()
+        return {"listed": listed, "admitted": set(self.hold_admitted), "admissions": []}
+
+    def _admit_hold(self, db, *, scope, command, authority):
+        imported = command.import_command
+        key = imported.partition.source_account_key
+        self.current = "__hold__"
+        self.events.append(f"hold:{key}")
+        self.hold_calls.append(command)
+        account = str(imported.partition.account_id)
+        receipt = uuid5(NAMESPACE_URL, f"hold-r:{key}")
+        self.hold_pending = (account, str(receipt))
+        return SimpleNamespace(
+            receipt_id=receipt,
+            billing_account_id=imported.partition.account_id,
+            posting_group_id=uuid5(NAMESPACE_URL, key),
+        )
+
+    def plan(self):
+        return {
+            "plan_sha256": self.plan_hash,
+            "census_sha256": CENSUS,
+            "manifest_fingerprint": FINGERPRINT,
+            "preview_ok": True,
+            "variances": [],
+            "dual_control": "on",
+            "command_digests": self.digests,
+            "gl_attribution_sha256": "",
+        }
+
+    def admit(self, dispositions=None, maker_ref="maker-1", **extra):
+        plan = self.plan()
+        digest = "sha256:" + "ab" * 32
+        if dispositions is None:
+            dispositions = {
+                a: {"disposition_ref": f"doc-{a[:4]}", "disposition_digest": digest}
+                for a in self.sealed_command_holds()
+            }
+        return cli.admit_holds(
+            object(),
+            assembly=self.assembly,
+            authority=SimpleNamespace(migration_authority_ref="ref", expected_dual_control="off"),
+            plan=plan,
+            approved_plan_sha256=plan["plan_sha256"],
+            occurred_at=datetime(2026, 12, 14, tzinfo=UTC),
+            dispositions=dispositions,
+            maker_ref=maker_ref,
+            env={"ERP_AR_OPENING_APPLY": "1"},
+            **extra,
+        )
+
+    def sealed_command_holds(self):
+        return sorted(str(a) for a in self.sealed_command.held_account_ids) if self.sealed_command else []
 
     def apply(self, **extra):
         plan = {

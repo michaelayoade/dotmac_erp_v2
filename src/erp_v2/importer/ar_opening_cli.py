@@ -53,6 +53,10 @@ from erp_v2.importer.ar_census import CensusError, CurrencyRelabelError, parse_r
 from erp_v2.importer.ar_opening_models import TABLE, WRITER_ROLE
 from erp_v2.importer.billing_opening import HEADER_RATE_ROUNDING
 
+# A BillingError at import that is an OPERATIONAL HOLD (billing a17 `OPERATIONAL_HOLD_REASONS`): the partition is left
+# out of the seal, listed on the sealed hold list with its typed reason, and admitted after the seal (ruling L-5).
+# Closed mapping; every other BillingError still aborts the run for a re-plan.
+HOLD_CODES = {"opening_target_not_pristine": "target_not_pristine", "opening_target_changed": "import_refused"}
 FUNCTIONAL_CURRENCY = "NGN"  # P-4/P-7: non-functional AR is refused until ruled on
 ADDRESS_NOT_RECORDED = "Not recorded in legacy ERP"
 # v1's table is `ar.customer` (model schema "ar"); the legacy reader's search_path does not include it.
@@ -347,7 +351,7 @@ def apply_opening(engine, **kwargs) -> dict:
     `receipt["outcome"]` is always set on return or raise: `sealed`, `budget_hold` (returned, UNSEALED), `refused` or
     `commit_uncertain` (both raised). Only `sealed` may advance to F7, and then only after the database seal check."""
 
-    receipt: dict = {"kind": "ar-opening-apply", "admitted": [], "sealed": False, "in_flight": None}
+    receipt: dict = {"kind": "ar-opening-apply", "admitted": [], "held": [], "sealed": False, "in_flight": None}
     try:
         return _apply_opening(engine, receipt=receipt, **kwargs)
     except OperatorRefusal as exc:
@@ -404,6 +408,7 @@ def _apply_opening(
     from dotmac_billing import service as billing
     from dotmac_billing.errors import BillingError
     from dotmac_billing.opening_lane import import_opening_lane_partition, seal_opening_lane
+    from dotmac_billing.opening_variance_contracts import OpeningOperationalHoldV1
     from dotmac_billing.opening_window_contracts import OpeningWindowV1, ProvisionOpeningWindowV1, SealOpeningWindowV1
 
     env = os.environ if env is None else env
@@ -572,11 +577,14 @@ def _apply_opening(
     )
     new_commits = since_eval = 0
     start_deferred: list[bool] = []
+    held: dict[str, dict] = {}  # account -> {partition, reason_code, code}: left out of the seal, admitted AFTER it
 
     def evaluate(reason: str) -> bool:
         """Project, record the decision durably, and report whether the run must hold (UNSEALED)."""
         remaining = sum(
-            pause.weight(units.get(str(p.account_id), (0, 0))) for p in partitions if str(p.account_id) not in done
+            pause.weight(units.get(str(p.account_id), (0, 0)))
+            for p in partitions
+            if str(p.account_id) not in done and str(p.account_id) not in held
         )
         setup = pause.setup_seconds_from(entries)
         try:
@@ -587,6 +595,7 @@ def _apply_opening(
                 current_run=run_id,
                 unlogged_units=unlogged_units,
                 setup_seconds=setup,
+                held_actual=len(held),
             )
         except ValueError as exc:
             if reason == "start":
@@ -706,7 +715,20 @@ def _apply_opening(
                     _require(persisted == expected, "admission_conflict_differs_from_expected")
                     work_done = True
                 # The block exited cleanly: the transaction COMMITTED. Only now is the partition evidence.
-            except BillingError as exc:  # operational hold or any refusal: abort for a re-plan, no hold path
+            except BillingError as exc:
+                if not work_done and exc.code in HOLD_CODES:
+                    # An operational hold: this partition's own transaction rolled back, nothing was admitted. It is
+                    # recorded as HELD and the run continues; it seals OUT and is admitted after the seal (L-5).
+                    held[account] = {
+                        "partition": partition.source_account_key,
+                        "reason_code": HOLD_CODES[exc.code],
+                        "code": exc.code,
+                    }
+                    receipt["held"].append({"account_id": account, **held[account]})
+                    receipt["in_flight"] = None
+                    emit({"kind": "held", "account_id": account, **held[account]})
+                    continue
+                # any other refusal aborts for a re-plan
                 _in_flight_failed(receipt, work_done, exc)
                 receipt["aborted"] = {"partition": partition.source_account_key, "code": exc.code}
                 raise OperatorRefusal(f"import_refused:{exc.code}") from exc
@@ -750,6 +772,7 @@ def _apply_opening(
 
     # 3. seal with the coupled watermark and the full admissions population
     seal_done = False
+    seal_started = clock()
     receipt["in_flight"] = {"phase": "seal", "started_at": datetime.now(UTC).isoformat(), "status": "open"}
     try:
         with Session(engine) as db, db.begin():
@@ -757,6 +780,7 @@ def _apply_opening(
             window = get_opening_window(db, scope=scope)
             _require(window is not None and window.window_id == window_id, "window_missing_at_seal")
             admissions = get_opening_window_admissions(db, scope=scope)
+            held_ids = tuple(sorted((UUID(a) for a in held), key=str))
             command = SealOpeningWindowV1(
                 scope=scope,
                 window_id=window_id,
@@ -767,6 +791,8 @@ def _apply_opening(
                 command_key=f"erp-ar-opening-seal:{approved_plan_sha256[:16]}",
                 authority_ref=authority.migration_authority_ref,
                 occurred_at=occurred_at,
+                held_account_ids=held_ids,  # sealed OUT; admitted afterwards by `admit-holds`
+                operational_holds=tuple(OpeningOperationalHoldV1(i, held[str(i)]["reason_code"]) for i in held_ids),
             )
             db.execute(sa.text(f"SET LOCAL ROLE {WRITER_ROLE}"))
             try:
@@ -778,7 +804,7 @@ def _apply_opening(
             # mismatch aborts BEFORE the commit, so the seal rolls back with it (fail closed, window stays open).
             admitted = pause.count_admissions(db, scope.tenant_id, window_id, approved_plan_sha256)
             _require(
-                seal.population_count == admitted == len(partitions),
+                seal.population_count == admitted == len(partitions) - len(held),
                 "seal_population_differs_from_admissions_or_plan",
             )
             fingerprint = get_opening_window(db, scope=scope).manifest_fingerprint
@@ -792,6 +818,7 @@ def _apply_opening(
         _in_flight_failed(receipt, seal_done, exc)
         raise
     receipt["in_flight"] = None
+    emit({"kind": "seal_done", "seconds": clock() - seal_started})  # measured seal time, for the post-seal budget
     receipt["sealed"] = True
     receipt["window_manifest_fingerprint"] = fingerprint
     receipt["seal_population_digest"] = seal.population_digest
@@ -815,10 +842,14 @@ def _apply_opening(
         receipt["f7_problems"] = [f"verification_failed:{type(exc).__name__}"]
         raise OperatorRefusal("post_seal_verification_failed") from exc
     receipt["f7_problems"] = problems
-    if problems:  # the seal COMMITTED but the DB does not prove it: reconcile (exit 5), never a re-plan
+    # `held_unresolved:<n>` is the EXPECTED state right after a seal that left holds out (ruling L-5); anything else
+    # the DB check reports is not.
+    other = [p for p in problems if not p.startswith("held_unresolved:")]
+    if other:  # the seal COMMITTED but the DB does not prove it: reconcile (exit 5), never a re-plan
         receipt["outcome"] = "seal_unverified"
         raise OperatorRefusal("post_seal_verification_failed")
-    receipt["outcome"] = "sealed"
+    # F7 waits until no held item is unresolved: sealed with holds is NOT complete (exit 8, `admit-holds` next).
+    receipt["outcome"] = "sealed_holds_pending" if held else "sealed"
     return receipt
 
 
@@ -832,6 +863,251 @@ def _in_flight_failed(receipt: dict, work_done: bool, exc: BaseException) -> Non
     receipt["in_flight"]["status"] = status
     if status == "unknown":
         receipt["outcome"] = "commit_uncertain"
+
+
+# --- admit-holds: the post-seal admission of the sealed hold list (ruling L-5) -------------------------------------
+
+
+def admit_holds(engine, **kwargs) -> dict:
+    """Admit every partition on the SEALED hold list through billing a17's post-seal hold path, one per transaction.
+
+    Same discipline as `apply_opening`: `receipt["outcome"]` is always set (`holds_resolved` 0, `budget_hold` 4,
+    `refused` 2, `commit_uncertain` / `seal_unverified` 5); a hold admission is recorded only AFTER its COMMIT; the
+    DATABASE (Billing's hold admissions) is the truth for what is already admitted. Post-seal admissions are counted
+    separately from the originals and never added to the sealed population."""
+
+    receipt: dict = {"kind": "ar-opening-admit-holds", "hold_admitted": [], "in_flight": None}
+    try:
+        return _admit_holds(engine, receipt=receipt, **kwargs)
+    except OperatorRefusal as exc:
+        exc.receipt = receipt
+        _fail(receipt)
+        raise
+    except role_guard.WriterRoleRefused as exc:
+        _fail(receipt)
+        raise OperatorRefusal(str(exc), receipt) from exc
+    except Exception as exc:
+        _fail(receipt)
+        prefix = "commit_uncertain" if receipt["outcome"] == "commit_uncertain" else "admit_holds_failed"
+        raise OperatorRefusal(f"{prefix}:{type(exc).__name__}", receipt) from exc
+
+
+def _admit_holds(
+    engine,
+    *,
+    receipt: dict,
+    assembly,
+    authority,
+    plan: dict,
+    approved_plan_sha256: str,
+    occurred_at: datetime,
+    dispositions: dict,
+    maker_ref: str,
+    env: dict | None = None,
+    budget: pause.BudgetPolicy | None = None,
+    progress=None,
+    prior_progress: Sequence[Path] = (),
+    run_id: str = "run",
+    clock: Callable[[], float] = time.monotonic,
+    run_started: float | None = None,
+) -> dict:
+    from dotmac_billing import get_opening_cash_target, get_opening_window, get_opening_window_seal
+    from dotmac_billing.errors import BillingError
+    from dotmac_billing.opening_hold_contracts import AdmitHeldOpeningAccountV2, OpeningHoldDispositionV1
+    from dotmac_billing.opening_lane import admit_held_opening_lane_partition
+
+    env = os.environ if env is None else env
+    _require(env.get("ERP_AR_OPENING_APPLY") == "1", "explicit_apply_authorization_required")
+    _require(_HEX64.fullmatch(approved_plan_sha256 or "") is not None, "approved_plan_sha_required")
+    _require(plan["plan_sha256"] == approved_plan_sha256, "approved_plan_sha_mismatch")
+    _require(plan["census_sha256"] == assembly.census.sha256, "census_sha_mismatch")
+    _require(plan["manifest_fingerprint"] == assembly.fingerprint(), "manifest_fingerprint_mismatch")
+    _require(plan["preview_ok"] is True, "plan_has_blockers")
+    _require(
+        plan["plan_sha256"]
+        == plan_sha256(
+            plan["manifest_fingerprint"],
+            plan["command_digests"],
+            plan["variances"],
+            plan["dual_control"],
+            plan["gl_attribution_sha256"],
+        ),
+        "plan_sha_not_self_consistent",
+    )
+    _require(bool((maker_ref or "").strip()), "hold_maker_ref_required")
+    started = clock() if run_started is None else run_started
+    entries: list[dict] = pause.read_progress(prior_progress, approved_plan_sha256)
+    override = budget.override_approval_id if budget is not None else None
+    if budget is not None and pause.decision_state(entries)["hold"] and not override:
+        raise OperatorRefusal("budget_hold_recorded")
+    if override:  # one-shot, exactly as for apply
+        _require(
+            not any(
+                e.get("kind") == "decision" and e.get("outcome") == "override" and e.get("approval_id") == override
+                for e in entries
+            ),
+            "override_approval_id_reused",
+        )
+
+    def emit(entry: dict) -> None:
+        row = {"run": run_id, "plan_sha256": approved_plan_sha256, "ts": datetime.now(UTC).isoformat(), **entry}
+        entries.append(row)
+        if progress is not None:
+            progress.append(row)
+
+    scope = assembly.scope
+    window_id = pause.window_id_for(approved_plan_sha256)
+    partitions = {str(p.account_id): p for p in assembly.partitions()}
+    receipt.update(
+        {
+            "plan_sha256": approved_plan_sha256,
+            "window_id": str(window_id),
+            "run_id": run_id,
+            "budget": budget.receipt() if budget is not None else None,
+            "maker_ref": maker_ref,
+        }
+    )
+    with Session(engine) as db, db.begin():
+        _set_tenant(db, scope.tenant_id)
+        window = get_opening_window(db, scope=scope)
+        _require(window is not None and window.window_id == window_id, "window_missing_or_other_plan")
+        _require(get_opening_window_seal(db, scope=scope) is not None, "window_not_sealed")
+        # Billing's hold admission consults an Approvals port only under dual_control "on". ERP has no adapter for it
+        # (RefusingHoldApprovals), so "on" is refused up front, fail closed; "off" (the ERP default) needs none.
+        _require(window.dual_control == "off", "hold_admission_needs_approvals_adapter")
+        state = pause.hold_state(db, scope=scope)
+        _require(state["listed"] <= set(partitions), "hold_list_outside_the_approved_plan")
+        pending = sorted(state["listed"] - state["admitted"])
+        receipt["held_listed"] = len(state["listed"])
+        receipt["hold_admissions_at_start"] = len(state["admitted"])
+        _require(all(a in dispositions for a in pending), "hold_disposition_missing")
+        if pending:
+            # The writer closure does not hold the hold-audit table yet: refuse here (named, before any write) rather
+            # than at the first INSERT. The widening is a reviewed grant that is NOT part of this change.
+            role_guard.preflight(
+                db.connection(),
+                WRITER_ROLE,
+                operator=db.scalar(sa.text("SELECT session_user")),
+                include_projection=True,
+                extra_privileges=role_guard.HOLD_ADMISSION_PRIVILEGES,
+            )
+    receipt["pending_at_start"] = len(pending)
+    emit({"kind": "setup_done", "seconds": clock() - started})
+    if budget is not None and override:
+        emit({"kind": "decision", "outcome": "override", "approval_id": override, "budget": budget.receipt()})
+        receipt["override_approval_id"] = override
+
+    def evaluate(reason: str, remaining: int) -> bool:
+        projection = pause.project_holds(entries, pending=remaining, policy=budget)
+        projection["reason"] = reason
+        receipt.setdefault("projections", []).append(projection)
+        hold = projection["over_budget"]
+        emit(
+            {
+                "kind": "decision",
+                "outcome": "budget_hold" if hold else "continue",
+                "reason": reason,
+                "projection": projection,
+                "budget": budget.receipt(),
+            }
+        )
+        if hold:
+            receipt["outcome"] = "budget_hold"
+            receipt["hold"] = {"reason": reason, "projected_seconds": projection["total_seconds"]}
+        return hold
+
+    with opening_queries_scope():
+        for index, account in enumerate(pending):
+            if budget is not None and evaluate("hold_start" if index == 0 else "hold_next", len(pending) - index):
+                return receipt
+            partition = partitions[account]
+            started_at = clock()
+            receipt["in_flight"] = {
+                "partition": partition.source_account_key,
+                "phase": "hold_admission",
+                "started_at": datetime.now(UTC).isoformat(),
+                "status": "open",
+            }
+            work_done = False
+            try:
+                with Session(engine) as db, db.begin():
+                    _set_tenant(db, scope.tenant_id)
+                    target = get_opening_cash_target(db, scope=scope, billing_account_id=partition.account_id)
+                    imported = assembly.command(
+                        partition,
+                        target=target,
+                        migration_authority_ref=authority.migration_authority_ref,
+                        occurred_at=occurred_at,
+                        idempotency_key=f"erp-ar-opening-hold:{approved_plan_sha256[:16]}:{partition.account_id}",
+                    )
+                    disposition = dispositions[account]
+                    command = AdmitHeldOpeningAccountV2(
+                        scope=scope,
+                        window_id=window_id,
+                        import_command=imported,
+                        disposition=OpeningHoldDispositionV1(
+                            disposition_ref=disposition["disposition_ref"],
+                            disposition_digest=disposition["disposition_digest"],
+                        ),
+                        maker_ref=maker_ref,
+                        approval_request_id=None,  # dual_control "off" only: a supplied approval is refused
+                    )
+                    db.execute(sa.text(f"SET LOCAL ROLE {WRITER_ROLE}"))
+                    result = admit_held_opening_lane_partition(db, scope=scope, command=command, authority=authority)
+                    db.execute(sa.text("RESET ROLE"))
+                    work_done = True
+            except BillingError as exc:
+                _in_flight_failed(receipt, work_done, exc)
+                receipt["aborted"] = {"partition": partition.source_account_key, "code": exc.code}
+                raise OperatorRefusal(f"hold_admission_refused:{exc.code}") from exc
+            except Exception as exc:
+                _in_flight_failed(receipt, work_done, exc)
+                raise
+            seconds = clock() - started_at
+            receipt["in_flight"] = None
+            receipt["hold_admitted"].append(
+                {
+                    "partition": partition.source_account_key,
+                    "account_id": account,
+                    "receipt_id": str(result.receipt_id),
+                    "seconds": seconds,
+                }
+            )
+            emit(  # a DIFFERENT kind from `partition`: a post-seal admission is never an original
+                {
+                    "kind": "hold_admission",
+                    "account_id": account,
+                    "receipt_id": str(result.receipt_id),
+                    "duration_seconds": seconds,
+                }
+            )
+    try:
+        with Session(engine) as db, db.begin():
+            _set_tenant(db, scope.tenant_id)
+            db.execute(sa.text("SET TRANSACTION READ ONLY"))
+            problems = pause.f7_problems(
+                db,
+                scope=scope,
+                plan_sha256=approved_plan_sha256,
+                plan_accounts=set(partitions),
+                manifest_fingerprint=assembly.fingerprint(),
+            )
+    except Exception as exc:
+        receipt["outcome"] = "seal_unverified"
+        receipt["f7_problems"] = [f"verification_failed:{type(exc).__name__}"]
+        raise OperatorRefusal("hold_verification_failed") from exc
+    receipt["f7_problems"] = problems
+    if problems:
+        receipt["outcome"] = "seal_unverified"
+        raise OperatorRefusal("hold_verification_failed")
+    receipt["outcome"] = "holds_resolved"
+    return receipt
+
+
+def opening_queries_scope():
+    from dotmac_billing import opening_queries
+
+    return opening_queries.opening_apply_scope()
 
 
 # --- command line --------------------------------------------------------------------------------------------------
@@ -965,7 +1241,7 @@ def _capture(manifest, params):
 
 
 def _run(args) -> dict:
-    if args.command != "apply":
+    if args.command not in ("apply", "admit-holds"):
         return _run_inner(args, None, 0.0)
     own = Path(str(args.receipt) + ".progress")
     try:
@@ -1095,6 +1371,10 @@ def _run_inner(args, progress, run_started: float) -> dict:
                 gl_attribution_sha256=attribution["gl_attribution_sha256"],  # bound into the plan sha
             )
             oid = role_oid(db)
+        if args.command in ("apply", "admit-holds") and args.plan_file is not None:
+            # A plan REBUILT after partitions were imported carries moved cash targets, so its command digests (and
+            # sha) differ from the approved ones. A resume and the post-seal step run the APPROVED plan receipt.
+            plan = _load_plan(args.plan_file, args.approved_plan_sha256)
         if args.command == "plan":
             if args.budget_seconds is not None and args.held_count is not None and args.held_cost_seconds is not None:
                 plan["budget"] = _budget_policy(args, bound=False).receipt()  # the token Michael's go approves
@@ -1109,6 +1389,22 @@ def _run_inner(args, progress, run_started: float) -> dict:
         budget = _budget_policy(args)  # typed, required for apply; bound to the approved budget sha
         receipt_path = Path(str(args.receipt) + ".progress")
         prior = sorted(set(args.prior_progress or ()) | set(pause.discover_progress(receipt_path.parent)))
+        if args.command == "admit-holds":
+            return admit_holds(
+                engine,
+                assembly=assembly,
+                authority=authority,
+                plan=plan,
+                approved_plan_sha256=args.approved_plan_sha256,
+                occurred_at=occurred_at,
+                dispositions=_hold_dispositions(args),
+                maker_ref=args.maker_ref or "",
+                budget=budget,
+                progress=progress,
+                prior_progress=tuple(prior),
+                run_id=Path(args.receipt).name,
+                run_started=run_started,
+            )
         return apply_opening(
             engine,
             assembly=assembly,
@@ -1127,6 +1423,32 @@ def _run_inner(args, progress, run_started: float) -> dict:
         )
     finally:
         engine.dispose()
+
+
+def _hold_dispositions(args) -> dict:
+    """The reviewed disposition per held account: JSON {account_id: {disposition_ref, disposition_digest}} (the digest
+    is `sha256:<64 hex>` of a document held outside Billing). Required by `admit-holds`; refused on any malformation."""
+
+    path = getattr(args, "hold_dispositions", None)
+    _require(path is not None, "hold_dispositions_required")
+    try:
+        raw = json.loads(Path(path).read_text())
+    except (OSError, ValueError) as exc:
+        raise OperatorRefusal("hold_dispositions_unreadable") from exc
+    _require(isinstance(raw, dict), "hold_dispositions_invalid")
+    for account, item in raw.items():
+        _require(
+            isinstance(item, dict)
+            and isinstance(item.get("disposition_ref"), str)
+            and isinstance(item.get("disposition_digest"), str)
+            and re.fullmatch(r"sha256:[0-9a-f]{64}", item["disposition_digest"]) is not None,
+            "hold_dispositions_invalid",
+        )
+        try:
+            UUID(account)
+        except ValueError as exc:
+            raise OperatorRefusal("hold_dispositions_invalid") from exc
+    return raw
 
 
 def _budget_policy(args, *, bound: bool = True) -> pause.BudgetPolicy:
@@ -1190,7 +1512,7 @@ def _count(value: str) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m erp_v2.importer.ar_opening_cli")
-    parser.add_argument("command", choices=("census", "mint", "plan", "apply"))
+    parser.add_argument("command", choices=("census", "mint", "plan", "apply", "admit-holds"))
     for name in ("manifest", "snapshot-file", "receipt"):
         parser.add_argument("--" + name, required=True, type=Path)
     parser.add_argument("--cutoff", required=True, help="capture cutoff (ISO-8601 with offset), e.g. the opening date")
@@ -1246,6 +1568,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="apply: the seal-time floor in the projection (default 780, the #1234 full-size estimate)",
     )
     parser.add_argument(
+        "--plan-file",
+        type=Path,
+        default=None,
+        help="apply/admit-holds: the APPROVED plan receipt (output of `plan`). Needed to resume or run admit-holds: "
+        "a plan rebuilt after imports carries moved cash targets and no longer reproduces the approved sha",
+    )
+    parser.add_argument(
+        "--hold-dispositions",
+        type=Path,
+        default=None,
+        help="admit-holds: JSON {account_id: {disposition_ref, disposition_digest sha256:<64 hex>}} for every held "
+        "partition (the reviewed disposition billing records with the post-seal admission)",
+    )
+    parser.add_argument("--maker-ref", default=None, help="admit-holds: the maker named on each hold admission")
+    parser.add_argument(
         "--approved-budget-sha256",
         default=None,
         help="apply: the budget token of the approved plan (printed by `plan` as budget.budget_sha256, carried in "
@@ -1283,6 +1620,11 @@ def _plan_accounts(path: Path, approved: str) -> tuple[list[str], str]:
     """The approved plan's partitions and manifest fingerprint, from the plan receipt, after proving it IS the
     approved plan (named sha, self-consistent sha, no blockers)."""
 
+    plan = _load_plan(path, approved)
+    return sorted(plan["command_digests"]), plan["manifest_fingerprint"]
+
+
+def _load_plan(path: Path, approved: str) -> dict:
     try:
         plan = json.loads(path.read_text())
     except (OSError, ValueError) as exc:
@@ -1300,7 +1642,7 @@ def _plan_accounts(path: Path, approved: str) -> tuple[list[str], str]:
         ),
         "plan_sha_not_self_consistent",
     )
-    return sorted(plan["command_digests"]), plan["manifest_fingerprint"]
+    return plan
 
 
 def status_main(argv) -> int:
@@ -1363,7 +1705,7 @@ def main(argv=None) -> int:
         return status_main(argv[1:])
     args = build_parser().parse_args(argv)
     try:
-        if args.command in ("mint", "apply"):
+        if args.command in ("mint", "apply", "admit-holds"):
             _require(os.environ.get("ERP_AR_OPENING_APPLY") == "1", "explicit_apply_authorization_required")
         fd = _receipt_fd(args.receipt)
     except Exception:
@@ -1371,22 +1713,22 @@ def main(argv=None) -> int:
         return 2
     with os.fdopen(fd, "w") as stream:
         try:
-            if args.command in ("plan", "apply"):
+            if args.command in ("plan", "apply", "admit-holds"):
                 _require(
                     bool(args.migration_authority_ref) and bool(args.source_authority_ref), "authority_refs_required"
                 )
-            if args.command == "apply":
+            if args.command in ("apply", "admit-holds"):
                 _require(bool(args.coupled_watermark), "coupled_watermark_required")
                 _budget_policy(args)  # refuse before any database is touched
             payload, code = _run(args), 0
             if args.command == "plan" and not payload["preview_ok"]:
                 code = 3
-            if args.command == "apply":  # exit 0 means `sealed` and nothing else
+            if args.command in ("apply", "admit-holds"):  # exit 0 means `sealed` / `holds_resolved` and nothing else
                 outcome = payload.get("outcome")
                 code = pause.EXIT_CODES.get(outcome, pause.EXIT_REFUSED)
         except OperatorRefusal as exc:
             payload, code = {"refusal": exc.reason}, pause.EXIT_REFUSED
-            if args.command == "apply":  # `outcome` belongs to apply only; the other commands' payloads are unchanged
+            if args.command in ("apply", "admit-holds"):  # `outcome` is theirs only; other payloads are unchanged
                 payload["outcome"] = "refused"
             if exc.receipt:
                 payload["partial_receipt"] = exc.receipt  # what was COMMITTED before the abort
@@ -1397,13 +1739,13 @@ def main(argv=None) -> int:
                 {"refusal": "ar_opening_command_refused", "error_type": type(exc).__name__},
                 pause.EXIT_REFUSED,
             )
-            if args.command == "apply":
+            if args.command in ("apply", "admit-holds"):
                 payload["outcome"] = "refused"
         json.dump(payload, stream, indent=2, sort_keys=True, default=str)
         stream.write("\n")
         stream.flush()
         os.fsync(stream.fileno())
-    if args.command == "apply":  # "done" is retired for apply
+    if args.command in ("apply", "admit-holds"):  # "done" is retired for apply
         print(f"ar opening apply: {pause.LABELS.get(payload.get('outcome'), 'refused')}")
     else:
         print(f"ar opening {args.command}: " + ("refused" if code == 2 else "done"))

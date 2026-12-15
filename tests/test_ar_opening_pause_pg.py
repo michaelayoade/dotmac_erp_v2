@@ -12,7 +12,8 @@ from pathlib import Path
 
 import pytest
 import sqlalchemy as sa
-from dotmac_billing import get_opening_window, get_opening_window_seal
+from dotmac_billing import get_opening_window, get_opening_window_seal, opening_lane
+from dotmac_billing.errors import BillingRuleViolation
 from sqlalchemy.orm import Session
 from test_ar_opening_pg import (  # noqa: F401  (fixtures and helpers of the real-lane module)
     FENCE,
@@ -25,7 +26,7 @@ from test_ar_opening_pg import (  # noqa: F401  (fixtures and helpers of the rea
 from test_posting_bridge_pg import engine as _bridge_engine  # noqa: F401  (hosted-Postgres fixture)
 
 from erp_v2.importer import ar_opening_pause as pause
-from erp_v2.importer.ar_opening_cli import OperatorRefusal, apply_opening
+from erp_v2.importer.ar_opening_cli import OperatorRefusal, admit_holds, apply_opening
 
 
 @pytest.fixture(scope="module")
@@ -162,3 +163,72 @@ def test_acceptance_2_pg_a_hold_is_sticky_across_a_restart_until_a_go_bound_over
     done = _apply(engine, w, plan, oid, tmp_path, "r3", go, prior=[tmp_path / "r1.progress"])
     assert done["outcome"] == "sealed" and done["override_approval_id"] == "dotmac-debt-register v9"
     assert _db(engine, w, plan)[1:] == (3, True, [])
+
+
+def test_l5_pg_a_hold_seals_out_then_billing_a17_admits_it_post_seal_and_f7_waits(engine, tmp_path, monkeypatch):
+    """Real a17: the partition whose import is refused as an operational hold is left out of the seal (typed reason on
+    the sealed hold list), the seal takes the clean set, F7 waits, and billing's POST-SEAL hold admission resolves it.
+    The import refusal is injected at the lane call (a real non-pristine account needs state this fixture lacks)."""
+
+    w = _world(engine)
+    plan, oid = _plan(engine, w, dual="off")  # hold admission needs no Approvals adapter only under dual_control off
+    held = w.asm.partitions()[-1]
+    real = opening_lane.import_opening_lane_partition
+
+    def refusing(db, *, scope, command, authority):
+        if command.partition.source_account_key == held.source_account_key:
+            raise BillingRuleViolation("opening_target_not_pristine", "injected operational hold")
+        return real(db, scope=scope, command=command, authority=authority)
+
+    monkeypatch.setattr(opening_lane, "import_opening_lane_partition", refusing)
+    log1 = tmp_path / "r1.progress"
+    budget = pause.BudgetPolicy(36000.0, 1, 34.0, gate_after=2)
+    common = {
+        "assembly": w.asm,
+        "authority": _authority(w, oid, "off"),
+        "plan": plan,
+        "approved_plan_sha256": plan["plan_sha256"],
+        "occurred_at": NOW,
+        "env": {"ERP_AR_OPENING_APPLY": "1"},
+        "budget": budget,
+    }
+    sealed = apply_opening(
+        engine,
+        applied_by="tester",
+        coupled_watermark=FENCE,
+        dual_control=False,
+        progress=pause.ProgressLog(log1),
+        run_id="r1",
+        **common,
+    )
+    assert sealed["outcome"] == "sealed_holds_pending" and [h["partition"] for h in sealed["held"]] == [
+        held.source_account_key
+    ]
+    _window, admitted, is_sealed, problems = _db(engine, w, plan)
+    assert admitted == 2 and is_sealed is True and problems == ["held_unresolved:1"]  # originals only; F7 waits
+
+    disposition = {str(held.account_id): {"disposition_ref": "reviewed-1", "disposition_digest": "sha256:" + "ab" * 32}}
+    hold_args = {**common, "dispositions": disposition, "maker_ref": "maker-1", "prior_progress": (log1,)}
+    with pytest.raises(OperatorRefusal, match="writer_privileges_not_exact"):  # the closed writer set is NOT widened
+        admit_holds(engine, progress=pause.ProgressLog(tmp_path / "h0.progress"), run_id="h0", **hold_args)
+    # TEST-ONLY grant: the reviewed widening of the writer (opening_hold_admissions) is not part of this change.
+    writer = "erp_billing_opening_writer"
+    with engine.begin() as c:
+        c.exec_driver_sql(f"GRANT SELECT, INSERT ON mod_billing.opening_hold_admissions TO {writer}")
+    try:
+        done = admit_holds(
+            engine,
+            progress=pause.ProgressLog(tmp_path / "h1.progress"),
+            run_id="h1",
+            **{**hold_args, "prior_progress": (log1, tmp_path / "h0.progress")},
+        )
+    finally:
+        with engine.begin() as c:
+            c.exec_driver_sql(f"REVOKE SELECT, INSERT ON mod_billing.opening_hold_admissions FROM {writer}")
+    assert done["outcome"] == "holds_resolved" and len(done["hold_admitted"]) == 1
+    _window, admitted, is_sealed, problems = _db(engine, w, plan)
+    assert admitted == 2 and is_sealed is True and problems == []  # still 2 originals; the hold is counted apart
+    with Session(engine) as db, db.begin():
+        db.execute(sa.text("SELECT set_config('app.current_tenant', :t, true)"), {"t": str(w.tenant)})
+        state = pause.hold_state(db, scope=w.scope)
+    assert state["listed"] == state["admitted"] == {str(held.account_id)}

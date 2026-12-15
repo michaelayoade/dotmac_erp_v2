@@ -201,25 +201,45 @@ app_admin, import every partition and seal as the restricted NOLOGIN `erp_billin
   keeps a later run from drifting away from what the go named. A release from a hold, or a budget above the ruling,
   needs `--override-approval-id`; it is written to the receipt and the ledger and is **one-shot** (reuse refuses
   `override_approval_id_reused`). The code cannot check the id against the register; the go must name it.
-- **Projection.** `T = measured (every logged NEW commit of every run, once) + estimates for work not yet measured
-  only (unlogged commits, this run's cold start if unpaid, remaining units x s, seal floor, H x h)`. There is no
-  replay term. With fewer than 10 steady samples `s` is the max observed. **Estimates, not measurements:** the held
-  cost (34 s is the CI upper bound; local 17 s; never measured on the host) and the seal floor. **Setup** (load and
-  re-plan before the first write, hours on Dec-11) is reported separately with both outcomes;
-  `SETUP_COUNTS_AGAINST_BUDGET = True` is the conservative default until Michael rules whether it counts.
-- **OPEN POLICY DECISION for Michael (L-5, not decided here).** The projection RESERVES `H x h` for held partitions,
-  but the ERP path has no hold path: it aborts on a hold, and the F7 check refuses ANY hold list or post-seal hold
-  admission. With H > 0 the budget reserves time for work this path can never complete, and a plan with a hold can never
-  reach F7. Either H = 0 for this path, or a hold path is defined. Until ruled, the code keeps reserving `H x h`.
+- **Projection.** `T = measured (every logged NEW commit of every run, once) + setup + estimates for work not yet
+  measured only (unlogged commits, this run's cold start if unpaid, remaining units x s, seal floor, H x h)`. There is
+  no replay term. With fewer than 10 steady samples `s` is the max observed. **Estimates, not measurements:** the held
+  cost (34 s is the CI upper bound; local 17 s; never measured on the host) and the seal floor. **Setup COUNTS toward
+  the 10 h budget** (Michael's ruling F-6, 2026-12-15): it is the only behaviour, not a setting. The setup share is
+  still reported separately in each projection (`setup_seconds`, `total_seconds_excluding_setup`).
+- **Held partitions: sealed OUT, admitted AFTER the seal, inside the 10 h (Michael's ruling L-5, 2026-12-15).**
+  A BillingError at import that is an operational hold (closed mapping `HOLD_CODES`: `opening_target_not_pristine` ->
+  `target_not_pristine`, `opening_target_changed` -> `import_refused`, the two typed reasons billing a17 allows) no
+  longer aborts the run: the partition is recorded as HELD (`receipt.held[]`, a `held` progress line) and the run
+  continues; every other refusal still aborts for a re-plan. The seal takes the clean set plus the sorted hold list
+  with one typed reason each (a17 `seal_opening_window` accepts `held_account_ids` + `operational_holds`; the ERP
+  seal verifier now requires clean set + hold list == the census population, disjoint, every held account typed).
+  The apply then reports `sealed_holds_pending` (exit 8): sealed, but NOT complete. `ar_opening_cli admit-holds`
+  (same flags, plus `--hold-dispositions` JSON {account: {disposition_ref, disposition_digest sha256:...}},
+  `--maker-ref`, `--plan-file`) admits each sealed-hold account through billing's post-seal path
+  (`admit_held_opening_lane_partition`), one per transaction, as the writer, with the same outcome and exit codes
+  (`holds_resolved` 0, `budget_hold` 4, `commit_uncertain`/`seal_unverified` 5, `refused` 2), progress sidecar
+  (`hold_admission` lines, a different kind from `partition`) and budget: the projection reserves `max(H, holds met)
+  x h` before the seal and, after it, prices the pending holds at the held cost (>= 34 s, an ESTIMATE) or the slowest
+  hold admission MEASURED, whichever is larger, on top of the measured partitions, seal and setup.
+  **Two things are not in this change and need a reviewed decision:** (1) the writer's closed grant set does not
+  contain `opening_hold_admissions` (SELECT, INSERT), so `admit-holds` refuses (`writer_privileges_not_exact`) until
+  that widening is granted by a reviewed migration; `ar_opening_role.HOLD_ADMISSION_PRIVILEGES` names it and
+  `preflight(extra_privileges=...)` accepts exactly it, nothing is granted here; (2) under `dual_control` "on" billing
+  needs an Approvals port and the ERP has none (`RefusingHoldApprovals`), so hold admission is refused there
+  (`hold_admission_needs_approvals_adapter`); under "off" (the ERP default) none is needed or allowed.
 - **F7 entry check (DB-only).** `ar_opening_cli status --manifest M --plan PLAN --approved-plan-sha256 S [--progress P]
   --require-f7`, read-only. Ready only when the window is SEALED and plan partitions = ERP admissions = LIVE Billing
   admissions one to one (omission, substitution, extra, wrong scope or window each refuse), receipt/request identities
   and digests agree, `opening_admission_population_digest` recomputed from the live rows equals the verified seal, and
-  there is no hold list or post-seal hold admission (a hold admission is never counted as an original). An exit code,
-  a receipt or the local log is never F7 evidence.
+  EVERY sealed-hold account is resolved by a billing post-seal hold admission (`held_unresolved:<n>` refuses while any
+  is open; an admission for an account not on the hold list refuses). The originals are the plan minus the hold list;
+  post-seal admissions are counted separately and never as originals. An exit code, a receipt or the local log is never
+  F7 evidence.
 - **Recovery.** A window already SEALED in the DB refuses a re-run (`window_already_sealed_run_status`): read it with
-  `status --require-f7`. Otherwise re-run the SAME approved plan into a NEW receipt path; committed partitions are
-  skipped after verification.
+  `status --require-f7`. Otherwise re-run the SAME approved plan into a NEW receipt path, passing the approved plan
+  receipt with `--plan-file` (a plan rebuilt after imports carries moved cash targets and no longer reproduces the
+  approved sha); committed partitions are skipped after verification.
 
 Billing owner's a13 answers (paths under Starter `packages/dotmac-billing/src/dotmac_billing/`):
 
