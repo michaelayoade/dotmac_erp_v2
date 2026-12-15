@@ -118,9 +118,11 @@ def test_acceptance_1_pg_a_commit_failure_on_the_last_partition_counts_only_the_
     assert "window_unsealed" in problems and problems  # the F7 check refuses
 
     done = _apply(engine, w, plan, oid, tmp_path, "r2", _policy(), prior=[tmp_path / "r1.progress"])
-    assert done["outcome"] == "sealed" and [a["replayed"] for a in done["admitted"]].count(True) == 2
+    # H-0: the two committed partitions are verified against the live a17 admissions and SKIPPED, not replayed
+    # (a rebuilt command is refused by Billing as a different request on the same key).
+    assert done["outcome"] == "sealed" and done["skipped_admitted"] == 2 and len(done["admitted"]) == 1
     assert [p["reason"] for p in receipt["projections"]] == ["gate"]  # run 1 fired once, before the 3rd admission
-    assert [p["reason"] for p in done["projections"]] == ["pre_seal"]  # the decision is durable: no second gate
+    assert [p["reason"] for p in done["projections"]] == ["start", "pre_seal"]  # every run decides again at its start
     window, admitted, sealed, problems = _db(engine, w, plan)
     assert (
         admitted == 3 and sealed is True and problems == []

@@ -364,7 +364,7 @@ def apply_opening(engine, **kwargs) -> dict:
 
 
 def _fail(receipt: dict) -> None:
-    if receipt.get("outcome") != "commit_uncertain":
+    if receipt.get("outcome") not in pause.UNCERTAIN_OUTCOMES:
         receipt["outcome"] = "refused"
 
 
@@ -437,6 +437,14 @@ def _apply_opening(
     override = budget.override_approval_id if budget is not None else None
     if budget is not None and pause.decision_state(entries)["hold"] and not override:
         raise OperatorRefusal("budget_hold_recorded")
+    if override:  # one-shot (88 M-3): an approval id is consumed by its first use for this plan
+        _require(
+            not any(
+                e.get("kind") == "decision" and e.get("outcome") == "override" and e.get("approval_id") == override
+                for e in entries
+            ),
+            "override_approval_id_reused",
+        )
 
     def emit(entry: dict) -> None:
         """One durable line (fsync'd by the sidecar) and the in-memory copy the gate reads."""
@@ -525,7 +533,7 @@ def _apply_opening(
         emit({"kind": "decision", "outcome": "override", "approval_id": override, "budget": budget.receipt()})
         receipt["override_approval_id"] = override
 
-    # 2. import every partition as the restricted principal (idempotent: a re-run replays the stored receipt)
+    # 2. import every partition as the restricted principal (committed ones are skipped on a re-run, never replayed)
     # ONE scope around the whole partition loop so the window manifest decodes once per run, not once per partition.
     # The seal below stays OUTSIDE the scope (billing's gate times the loop under the scope and the seal separately);
     # the scope's exit drops the decode cache on success and on any raise.
@@ -535,23 +543,39 @@ def _apply_opening(
     with Session(engine) as db, db.begin():
         _set_tenant(db, scope.tenant_id)
         committed_rows = pause.admission_rows(db, scope.tenant_id, window_id, approved_plan_sha256)  # DB = truth
-    # Committed progress is rebuilt from the DATABASE by (window, plan), never from a log or a receipt: a row that
-    # names an account outside the approved plan counts for nothing and refuses the run.
+    # Committed progress is rebuilt from the DATABASE by (window, plan), never from a log or a receipt. A committed
+    # partition is NEVER replayed (a rebuilt command carries a moved cash target and Billing refuses it as a different
+    # request on the same key): it is SKIPPED, and only after the live Billing admission is shown to be exactly the one
+    # this plan's ERP row names. Any mismatch is a refusal, never a skip.
     _require(set(committed_rows) <= plan_accounts, "admission_outside_the_approved_plan")
+    with Session(engine) as db, db.begin():
+        _set_tenant(db, scope.tenant_id)
+        live = get_opening_window_admissions(db, scope=scope)
+    mismatches = pause.verify_committed(
+        committed_rows, live, scope=scope, window_id=window_id, plan_sha256=approved_plan_sha256
+    )
+    _require(not mismatches, "committed_admission_mismatch:" + ";".join(mismatches))
     done = set(committed_rows)
     start_count = len(done)
     logged = {e["account_id"] for e in entries if e.get("kind", "partition") == "partition"}
-    unlogged_units = sum(pause.weight(units.get(a, (0, 0))) for a in done - logged)  # committed, never logged
-    receipt.update({"start_count": start_count, "plan_partitions": len(partitions), "projections": []})
+    unlogged = done - logged
+    if budget is not None:  # more than one committed account in no log = evidence moved or lost (88 H-1)
+        _require(len(unlogged) <= 1, "prior_progress_missing")
+    unlogged_units = sum(pause.weight(units.get(a, (0, 0))) for a in unlogged)
+    receipt.update(
+        {
+            "start_count": start_count,
+            "skipped_admitted": start_count,
+            "plan_partitions": len(partitions),
+            "projections": [],
+        }
+    )
     new_commits = since_eval = 0
-    decided = budget is not None and pause.decision_state(entries)["decided"]
 
-    def evaluate(reason: str, remaining_done: set[str], pending_replays: int) -> bool:
+    def evaluate(reason: str) -> bool:
         """Project, record the decision durably, and report whether the run must hold (UNSEALED)."""
         remaining = sum(
-            pause.weight(units.get(str(p.account_id), (0, 0)))
-            for p in partitions
-            if str(p.account_id) not in remaining_done
+            pause.weight(units.get(str(p.account_id), (0, 0))) for p in partitions if str(p.account_id) not in done
         )
         setup = pause.setup_seconds_from(entries)
         try:
@@ -560,13 +584,12 @@ def _apply_opening(
                 remaining_units=remaining,
                 policy=budget,
                 current_run=run_id,
-                pending_replay_units=pending_replays,
                 unlogged_units=unlogged_units,
                 setup_seconds=setup,
             )
         except ValueError as exc:  # no timing evidence at all: fail closed, a hold, never a guess
             projection = {"over_budget": True, "total_seconds": None, "error": str(exc)}
-        projection.update({"reason": reason, "committed_total": len(remaining_done), "new_commits": new_commits})
+        projection.update({"reason": reason, "committed_total": len(done), "new_commits": new_commits})
         receipt["projections"].append(projection)
         hold = projection["over_budget"]
         emit(
@@ -574,7 +597,7 @@ def _apply_opening(
                 "kind": "decision",
                 "outcome": "budget_hold" if hold else "continue",
                 "reason": reason,
-                "committed_total": len(remaining_done),
+                "committed_total": len(done),
                 "projection": projection,
                 "budget": budget.receipt(),
             }
@@ -589,20 +612,27 @@ def _apply_opening(
             }
         return hold
 
+    # A decision at the START of every run, before any new admission, from ALL prior evidence (88 H-2): a stale
+    # `continue` is never trusted. A fresh run with nothing committed has no evidence yet; the N-gate covers it.
+    if budget is not None and start_count > 0 and evaluate("start"):
+        return receipt
+    gate_pending = budget is not None and start_count < budget.gate_after
+
     with opening_queries.opening_apply_scope():
         for partition in partitions:
             account = str(partition.account_id)
-            replayed = account in done
-            # The gate rules BEFORE each new admission (88 F-1): the first time the DB total is >= N and no decision is
-            # recorded for this stretch (so a crash after commit 20 is gated before 21), then every `reproject_every`.
-            if budget is not None and not replayed:
-                due = (not decided and len(done) >= budget.gate_after) or (
-                    decided and since_eval >= budget.reproject_every
-                )
-                if due:
-                    reason = "gate" if not decided else "reproject"
-                    decided, since_eval = True, 0
-                    if evaluate(reason, done, 0):
+            if account in done:
+                continue  # committed and verified at the start of the run: skipped, never replayed
+            # The N-gate rules BEFORE the admission that follows the N-th commit (88 F-1), then every
+            # `reproject_every` new commits.
+            if budget is not None:
+                if gate_pending and len(done) >= budget.gate_after:
+                    gate_pending, since_eval = False, 0
+                    if evaluate("gate"):
+                        return receipt
+                elif not gate_pending and since_eval >= budget.reproject_every:
+                    since_eval = 0
+                    if evaluate("reproject"):
                         return receipt
             started_at = clock()
             receipt["in_flight"] = {
@@ -685,7 +715,6 @@ def _apply_opening(
                     "receipt_id": str(result.receipt_id),
                     "posting_group_id": str(result.posting_group_id),
                     "command_digest": digest,
-                    "replayed": replayed,
                     "seconds": seconds,
                     "units": {"lines": lines, "receipts": receipts},
                 }
@@ -702,18 +731,14 @@ def _apply_opening(
                     "end_monotonic": started_at + seconds,
                     "duration_seconds": seconds,
                     "units": {"lines": lines, "receipts": receipts},
-                    "replayed": replayed,
                 }
             )
-            if not replayed:
-                new_commits += 1
-                since_eval += 1
+            new_commits += 1
+            since_eval += 1
         # Mandatory pre-seal check (88 F-4): a short plan or a short final segment is still compared with the budget
         # before the irreversible seal, with the seal floor and the held admissions included.
-        if budget is not None:
-            decided = True
-            if evaluate("pre_seal", done, 0):
-                return receipt
+        if budget is not None and evaluate("pre_seal"):
+            return receipt
 
     # 3. seal with the coupled watermark and the full admissions population
     seal_done = False
@@ -777,7 +802,9 @@ def _apply_opening(
             receipt_seal_digest=seal.population_digest,
         )
     receipt["f7_problems"] = problems
-    _require(not problems, "post_seal_verification_failed")
+    if problems:  # the seal COMMITTED but the DB does not prove it: reconcile (exit 5), never a re-plan
+        receipt["outcome"] = "seal_unverified"
+        raise OperatorRefusal("post_seal_verification_failed")
     receipt["outcome"] = "sealed"
     return receipt
 
@@ -928,7 +955,10 @@ def _run(args) -> dict:
     if args.command != "apply":
         return _run_inner(args, None, 0.0)
     own = Path(str(args.receipt) + ".progress")
-    progress = pause.ProgressLog(own)  # fsync'd per line: a kill loses nothing already committed
+    try:
+        progress = pause.ProgressLog(own)  # O_EXCL, fsync'd per line: a kill loses nothing already committed
+    except FileExistsError as exc:  # a reused receipt path must never append to (or hide) an earlier run's evidence
+        raise OperatorRefusal("progress_sidecar_exists") from exc
     try:
         started = time.monotonic()
         progress.append(
@@ -1065,7 +1095,7 @@ def _run_inner(args, progress, run_started: float) -> dict:
         )
         budget = _budget_policy(args)  # typed, required for apply; bound to the approved budget sha
         receipt_path = Path(str(args.receipt) + ".progress")
-        prior = sorted(set(args.prior_progress or ()) | set(pause.discover_progress(receipt_path.parent, receipt_path)))
+        prior = sorted(set(args.prior_progress or ()) | set(pause.discover_progress(receipt_path.parent)))
         return apply_opening(
             engine,
             assembly=assembly,
@@ -1342,16 +1372,20 @@ def main(argv=None) -> int:
                 outcome = payload.get("outcome")
                 code = pause.EXIT_CODES.get(outcome, pause.EXIT_REFUSED)
         except OperatorRefusal as exc:
-            payload, code = {"refusal": exc.reason, "outcome": "refused"}, pause.EXIT_REFUSED
+            payload, code = {"refusal": exc.reason}, pause.EXIT_REFUSED
+            if args.command == "apply":  # `outcome` belongs to apply only; the other commands' payloads are unchanged
+                payload["outcome"] = "refused"
             if exc.receipt:
                 payload["partial_receipt"] = exc.receipt  # what was COMMITTED before the abort
-                if exc.receipt.get("outcome") == "commit_uncertain":
-                    payload["outcome"], code = "commit_uncertain", pause.EXIT_COMMIT_UNCERTAIN
+                if exc.receipt.get("outcome") in pause.UNCERTAIN_OUTCOMES:
+                    payload["outcome"], code = exc.receipt["outcome"], pause.EXIT_COMMIT_UNCERTAIN
         except Exception as exc:  # the class name only: no message text, no values
             payload, code = (
-                {"refusal": "ar_opening_command_refused", "error_type": type(exc).__name__, "outcome": "refused"},
+                {"refusal": "ar_opening_command_refused", "error_type": type(exc).__name__},
                 pause.EXIT_REFUSED,
             )
+            if args.command == "apply":
+                payload["outcome"] = "refused"
         json.dump(payload, stream, indent=2, sort_keys=True, default=str)
         stream.write("\n")
         stream.flush()

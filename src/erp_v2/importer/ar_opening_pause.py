@@ -9,9 +9,9 @@ Projection (checkpoint-03/04):
     T = sum(logged work seconds, every run of the plan, cold starts included)
         + s x remaining_units + seal_floor + held_count x held_cost
 where `s` is the median seconds per work unit of the steady NEW partitions (the first NEW partition of each run is
-the cold start and is excluded; replays are excluded). Work units are document lines + receipts (floor 1).
-The replay cost is MEASURED (replays are timed in the progress log), not estimated. The seal floor (780 s) and the
-held-admission cost are typed operator inputs (UNSUPPORTED estimates until measured on the real host).
+the cold start and is excluded). Work units are document lines + receipts (floor 1). A resume SKIPS committed
+partitions after verifying them against the live Billing admissions; it never replays them. The seal floor (780 s)
+and the held-admission cost are typed operator inputs (UNSUPPORTED estimates until measured on the real host).
 """
 
 from __future__ import annotations
@@ -42,8 +42,11 @@ EXIT_CODES = {
     "refused": EXIT_REFUSED,
     "budget_hold": EXIT_BUDGET_HOLD,
     "commit_uncertain": EXIT_COMMIT_UNCERTAIN,
+    "seal_unverified": EXIT_COMMIT_UNCERTAIN,  # the seal committed but the DB check did not pass: reconcile, exit 5
 }
+UNCERTAIN_OUTCOMES = frozenset({"commit_uncertain", "seal_unverified"})
 LABELS = {
+    "seal_unverified": "SEALED but UNVERIFIED: run status",
     "sealed": "sealed",
     "refused": "refused",
     "budget_hold": "paused (UNSEALED)",
@@ -60,6 +63,10 @@ def window_id_for(plan_sha256: str) -> UUID:
 # --- budget -----------------------------------------------------------------------------------------------------
 
 MAX_BUDGET_SECONDS = 36000.0  # Michael's 10 h ruling: no flag raises it without a go-bound override approval id
+# Hard floors no flag can lower (88 M-3), until each figure is MEASURED on the host: the #1234 full-size seal estimate
+# and the CI upper bound of the held-admission cost.
+MIN_SEAL_FLOOR_SECONDS = 780.0
+MIN_HELD_COST_SECONDS = 34.0
 STEADY_MIN_SAMPLES = 10  # below this the rate is the MAX observed (conservative), not the median
 SETUP_COUNTS_AGAINST_BUDGET = True  # UNDECIDED (88 F-6): conservative until Michael rules; both outcomes are reported
 
@@ -98,6 +105,10 @@ class BudgetPolicy:
                 raise ValueError(f"{name}_invalid")
         if self.budget_seconds <= 0:
             raise ValueError("budget_seconds_invalid")
+        if self.seal_floor_seconds < MIN_SEAL_FLOOR_SECONDS:
+            raise ValueError("seal_floor_below_hard_floor")
+        if self.held_cost_seconds < MIN_HELD_COST_SECONDS:
+            raise ValueError("held_cost_below_hard_floor")
         if isinstance(self.held_count, bool) or not isinstance(self.held_count, int) or self.held_count < 0:
             raise ValueError("held_count_invalid")
         if self.gate_after < 1 or self.reproject_every < 1:
@@ -123,7 +134,6 @@ class Sample:
     partition: str
     seconds: float
     units: int
-    replayed: bool
 
 
 def partition_units(manifest) -> dict[str, tuple[int, int]]:
@@ -152,15 +162,15 @@ def project(
     remaining_units: int,
     policy: BudgetPolicy,
     current_run: str | None = None,
-    pending_replay_units: int = 0,
     unlogged_units: int = 0,
     setup_seconds: Iterable[float] = (),
 ) -> dict:
     """The F6.5 stop-rule total, in seconds, with every component named (it is written to the receipt).
 
-    T = MEASURED (every logged sample of every run, replays included: counted ONCE) + ESTIMATES for work not yet
-    measured only: committed-but-unlogged partitions (bounded at the max steady rate), replays not yet run (x r),
-    this run's cold start when it has not paid it yet, the remaining units (x s), the seal floor and H x h.
+    T = MEASURED (every logged NEW-commit sample of every run, counted once) + ESTIMATES for work not yet measured
+    only: committed-but-unlogged partitions (bounded at the max steady rate), this run's cold start when it has not
+    paid it yet, the remaining units (x s), the seal floor and H x h. Already-committed partitions are SKIPPED on a
+    resume (verified against the live Billing admissions), never replayed, so there is no replay term.
     Setup (load + re-plan before the first write, 88 F-6) is reported SEPARATELY, with both budget outcomes."""
 
     rows = list(samples)
@@ -169,12 +179,8 @@ def project(
     steady: list[float] = []
     fresh: list[float] = []
     colds: list[float] = []
-    replay_rates: list[float] = []
     for x in rows:
         rate = x.seconds / max(1, x.units)
-        if x.replayed:
-            replay_rates.append(rate)  # replays never feed the steady rate; they measure r
-            continue
         fresh.append(rate)
         if x.run in seen_runs:
             steady.append(rate)
@@ -185,21 +191,18 @@ def project(
     if not sample:
         raise ValueError("no_new_partition_timing")
     rate = _rate(sample)
-    replay_rate = _rate(replay_rates) if replay_rates else rate  # r: measured when any replay ran, else bounded by s
     cold_pending = current_run is not None and current_run not in seen_runs
     cold_future = max(colds) if (cold_pending and colds) else 0.0
     unlogged = max(sample) * unlogged_units
-    future_replays = replay_rate * pending_replay_units
     remaining = rate * remaining_units
     held = policy.held_count * policy.held_cost_seconds
     setup = sum(setup_seconds)
-    excluding = measured + unlogged + future_replays + cold_future + remaining + policy.seal_floor_seconds + held
+    excluding = measured + unlogged + cold_future + remaining + policy.seal_floor_seconds + held
     including = excluding + setup
     total = including if SETUP_COUNTS_AGAINST_BUDGET else excluding
     return {
         "measured_seconds": measured,
         "unlogged_estimate_seconds": unlogged,
-        "future_replay_estimate_seconds": future_replays,
         "future_cold_start_estimate_seconds": cold_future,
         "steady_seconds_per_unit": rate,
         "steady_samples": len(sample),
@@ -217,8 +220,8 @@ def project(
         "over_budget_including_setup": including > policy.budget_seconds,
         "over_budget": total > policy.budget_seconds,
         "setup_counts_against_budget": SETUP_COUNTS_AGAINST_BUDGET,
-        # ESTIMATES, not measurements: the held cost (CI 22-34 s, local 17 s, never measured on the host), the seal
-        # floor (780 s, the #1234 full-size figure), r when no replay ran, and every "future"/"unlogged" term.
+        # ESTIMATES, not measurements: the held cost (34 s is the CI upper bound; local 17 s; never measured on the
+        # host), the seal floor (780 s, the #1234 full-size figure) and every "future"/"unlogged"/"remaining" term.
         "estimates": ["held_seconds", "seal_floor_seconds", "future_*", "unlogged_*", "remaining_seconds"],
     }
 
@@ -265,15 +268,16 @@ def commit_status(exc: BaseException) -> str:
 
 
 class ProgressLog:
-    """Append-only JSONL sidecar (`<receipt>.progress`, mode 0600, O_APPEND); every line is fsync'd. The main receipt
-    is single-shot (O_EXCL) and is lost on a kill; this is not."""
+    """Append-only JSONL sidecar (`<receipt>.progress`, mode 0600, O_APPEND, O_EXCL: ONE sidecar per run, never
+    reopened, so a reused receipt path cannot append to, or hide, an earlier run's evidence); every line is fsync'd.
+    The main receipt is single-shot (O_EXCL) and is lost on a kill; this is not."""
 
     def __init__(self, path: Path):
         parent = path.parent.resolve(strict=True)
         if parent != Path(os.path.abspath(path.parent)):
             raise ValueError("progress_symlink_forbidden")
         self.path = path
-        self.fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+        self.fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_APPEND | os.O_NOFOLLOW, 0o600)
         try:
             dirfd = os.open(parent, os.O_RDONLY)
             try:
@@ -312,12 +316,12 @@ def read_progress(paths: Iterable[Path], plan_sha256: str | None = None) -> list
     return out
 
 
-def discover_progress(directory: Path, exclude: Path | None = None) -> list[Path]:
-    """Every sidecar of earlier runs in the receipts directory, so a hold or a decision cannot be forgotten by
-    omitting a `--prior-progress` flag. (The database cannot hold a decision without a migration; a log moved off the
-    host is the residual gap, named in the docs.)"""
+def discover_progress(directory: Path) -> list[Path]:
+    """EVERY existing sidecar in the receipts directory (the run's own is created later and is never among them), so a
+    hold or a decision cannot be forgotten by omitting a `--prior-progress` flag. A log moved off the host is caught
+    by the missing-evidence refusal at run start (more than one committed account in no log)."""
 
-    return sorted(p for p in Path(directory).glob("*.progress") if exclude is None or p.resolve() != exclude.resolve())
+    return sorted(Path(directory).glob("*.progress"))
 
 
 def samples_from(entries: Iterable[Mapping]) -> list[Sample]:
@@ -327,7 +331,6 @@ def samples_from(entries: Iterable[Mapping]) -> list[Sample]:
             partition=str(e["account_id"]),
             seconds=float(e["duration_seconds"]),
             units=int(e["units"]["lines"]) + int(e["units"]["receipts"]),
-            replayed=bool(e["replayed"]),
         )
         for e in entries
         if e.get("kind", "partition") == "partition"
@@ -383,6 +386,35 @@ def admitted_accounts(db, tenant_id: UUID, window_id: UUID, plan_sha256: str) ->
 
 def count_admissions(db, tenant_id: UUID, window_id: UUID, plan_sha256: str) -> int:
     return len(admission_rows(db, tenant_id, window_id, plan_sha256))
+
+
+def verify_committed(erp_rows: Mapping[str, dict], live, *, scope, window_id: UUID, plan_sha256: str) -> list[str]:
+    """Before any skip (88 F-7(3)): each committed ERP admission must be matched by the LIVE Billing admission with
+    the same receipt, the ERP idempotency key as `request_identity` and the stored ERP command digest as
+    `request_digest`, in this scope and window. Any mismatch, and any live admission without an ERP row, is a
+    refusal, never a skip."""
+
+    problems: list[str] = []
+    by_account = {str(a.billing_account_id): a for a in live}
+    if len(by_account) != len(list(live)):
+        problems.append("billing_admission_duplicate_account")
+    prefix = f"erp-ar-opening:{plan_sha256[:16]}:"
+    for account, row in erp_rows.items():
+        item = by_account.get(account)
+        if item is None:
+            problems.append("erp_admission_without_billing_admission")
+            continue
+        if item.scope != scope or str(item.window_id) != str(window_id):
+            problems.append("billing_admission_in_wrong_scope_or_window")
+        if str(item.receipt_id) != row["receipt_id"]:
+            problems.append("receipt_differs")
+        if item.request_identity != prefix + account:
+            problems.append("request_identity_differs")
+        if item.request_digest != row["command_digest"]:
+            problems.append("request_digest_differs")
+    if set(by_account) - set(erp_rows):
+        problems.append("billing_admission_without_erp_admission")
+    return sorted(set(problems))
 
 
 def f7_problems(
@@ -487,7 +519,7 @@ def reconcile(
         "window_id": str(window_id),
         "db_admissions": len(in_db),
         "log_entries": len(in_log),
-        # committed but not logged (killed between COMMIT and the log write): fine, the next run replays and logs it
+        # committed but not logged (killed between COMMIT and the log write): at most ONE is tolerated at run start
         "db_not_in_log": sorted(in_db - in_log),
         # impossible by construction (the log is written after COMMIT): an evidence defect, STOP and escalate
         "log_not_in_db": sorted(in_log - in_db),

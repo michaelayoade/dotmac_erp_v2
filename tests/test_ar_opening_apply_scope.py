@@ -335,10 +335,12 @@ def test_retry_after_a_mid_loop_failure_starts_a_clean_scope_does_not_double_app
     receipt = s.apply()
     assert s.scope.entered == 2 and s.scope.exits == [RuntimeError, None]  # a second, fresh entry; first one was closed
     assert s.events.index("scope_enter", s.events.index("scope_exit") + 1) > s.events.index("scope_exit")
-    assert set(first_keys) <= set(s.applied) and len(s.applied) == len(KEYS)  # same idempotency key for p1: a replay
+    assert set(first_keys) <= set(s.applied) and len(s.applied) == len(KEYS)  # p1's key was used once
     assert all(count == 1 for count in s.applied.values())
-    # p1 was presented twice with the IDENTICAL key (so billing replays it); every other key exactly once.
-    assert s.calls.count(next(iter(first_keys))) == 2 and len(s.calls) == len(KEYS) + 2 - 1
+    # p1 was committed and verified against the live Billing admission: SKIPPED, never presented again (a rebuilt
+    # command is refused by real a17 as a different request on the same key). Every key is presented exactly once.
+    assert s.calls.count(next(iter(first_keys))) == 1 and len(s.calls) == len(KEYS)
+    assert receipt["skipped_admitted"] == 1 and [a["partition"] for a in receipt["admitted"]] == ["p2", "p3"]
     assert len(set(s.calls)) == len(KEYS)
     assert s.seals == 1 and receipt["sealed"] is True and s.events.count("seal") == 1
     assert s.events.index("seal") > len(s.events) - 3  # after the second scope exit

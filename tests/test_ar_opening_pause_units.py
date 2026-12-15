@@ -52,6 +52,7 @@ class Timed(Seams):
     def __init__(self, monkeypatch, **kw):
         self.t = 0.0
         self.cold = True
+        self.durations: dict[str, float] = {}  # partition key -> seconds, overriding the cold/warm default
         super().__init__(monkeypatch, keys=KEYS30, **kw)
 
     def clock(self) -> float:
@@ -59,12 +60,9 @@ class Timed(Seams):
 
     def _import(self, db, *, scope, command, authority):
         key = command.partition.source_account_key
-        fresh = str(self.accounts[key]) not in self.committed
-        if fresh:
-            self.t += COLD if self.cold else WARM
-            self.cold = False
-        out = super()._import(db, scope=scope, command=command, authority=authority)
-        return out
+        self.t += self.durations.get(key, COLD if self.cold else WARM)
+        self.cold = False
+        return super()._import(db, scope=scope, command=command, authority=authority)
 
     def run(self, log: Path, *, budget, prior=(), run_id="r1", progress=None, **extra):
         self.cold = True
@@ -77,11 +75,19 @@ class Timed(Seams):
             **extra,
         )
 
+    def imports(self) -> list[str]:
+        return [e for e in self.events if e.startswith("import:")]
+
 
 def policy(budget=36000.0, **kw):
     if budget > pause.MAX_BUDGET_SECONDS:  # above the 10 h ruling only with a go-bound id (a test-fixture id here)
         kw.setdefault("override_approval_id", "test-fixture")
     return pause.BudgetPolicy(budget_seconds=budget, held_count=0, held_cost_seconds=34.0, **kw)
+
+
+def small(budget, **kw):
+    """A policy with the hard floors (780 s seal, 34 s held) and no held partitions."""
+    return pause.BudgetPolicy(budget, 0, 34.0, **kw)
 
 
 def lines(path: Path) -> list[dict]:
@@ -113,7 +119,7 @@ class DiesAfterCommit(pause.ProgressLog):
 
 
 def _samples(cold, warm, n=20, run="r"):
-    return [pause.Sample(run, f"a{i}", cold if i == 0 else warm, 1, False) for i in range(n)]
+    return [pause.Sample(run, f"a{i}", cold if i == 0 else warm, 1) for i in range(n)]
 
 
 def test_projection_reproduces_the_checkpoint_03_pass_and_stop_cases() -> None:
@@ -124,43 +130,30 @@ def test_projection_reproduces_the_checkpoint_03_pass_and_stop_cases() -> None:
     assert stop["total_seconds"] == pytest.approx(36275.0) and stop["over_budget"] is True
 
 
-def test_f1_the_88_start_of_run_2_total_after_a_crash_at_20_is_33717_6_with_no_double_count() -> None:
-    """88 worked example: 19 logged (d1 = 40, then 11.4), #20 committed but unlogged, run 2 not started yet."""
+def test_the_88_start_of_run_2_total_after_a_crash_at_20_has_no_replay_term() -> None:
+    """88 worked example: 19 logged (d1 = 40, then 11.4), #20 committed but unlogged, run 2 not started yet. The
+    committed partitions are SKIPPED on the resume, so the 228 s replay estimate of the 88 table is gone."""
 
     pol = pause.BudgetPolicy(budget_seconds=36000, held_count=100, held_cost_seconds=34)
-    logged = _samples(40, 11.4, n=19, run="r1")
     out = pause.project(
-        logged,
-        remaining_units=2545,
-        policy=pol,
-        current_run="r2",
-        pending_replay_units=20,
-        unlogged_units=1,
+        _samples(40, 11.4, n=19, run="r1"), remaining_units=2545, policy=pol, current_run="r2", unlogged_units=1
     )
     assert out["measured_seconds"] == pytest.approx(245.2)
     assert out["unlogged_estimate_seconds"] == pytest.approx(11.4)  # bounded at the max steady rate
     assert out["future_cold_start_estimate_seconds"] == pytest.approx(40.0)
-    assert out["future_replay_estimate_seconds"] == pytest.approx(228.0)
-    assert out["total_seconds"] == pytest.approx(33717.6) and out["over_budget"] is False
+    assert out["total_seconds"] == pytest.approx(33717.6 - 228.0) and out["over_budget"] is False
+    assert "future_replay_estimate_seconds" not in out
 
 
-def test_f5_a_replay_is_counted_once_measured_after_it_ran_and_estimated_only_while_pending() -> None:
-    pol = policy(1e9, seal_floor_seconds=0)
-    new = _samples(30, 8.5, n=12, run="r1")
-    replays = [pause.Sample("r2", f"a{i}", 8.0, 1, True) for i in range(5)]
-    pending = pause.project([*new, *replays[:2]], remaining_units=0, policy=pol, pending_replay_units=3)
-    done = pause.project([*new, *replays], remaining_units=0, policy=pol, pending_replay_units=0)
-    assert pending["measured_seconds"] == pytest.approx(new_total := sum(x.seconds for x in new) + 16.0)
-    assert pending["future_replay_estimate_seconds"] == pytest.approx(3 * 8.0)  # r is MEASURED once replays ran
-    assert done["measured_seconds"] == pytest.approx(new_total + 24.0)
-    assert done["future_replay_estimate_seconds"] == 0.0
-    assert done["total_seconds"] == pytest.approx(pending["total_seconds"])  # moved from estimate to measured, once
+def test_a_run_that_has_paid_its_cold_start_adds_no_future_cold_start() -> None:
+    out = pause.project(_samples(30, 8.5, n=20, run="r"), remaining_units=10, policy=small(1e9 / 1e6), current_run="r")
+    assert out["future_cold_start_estimate_seconds"] == 0.0
 
 
 def test_below_ten_steady_samples_the_rate_is_the_max_observed_not_the_median() -> None:
-    pol = policy(1e9, seal_floor_seconds=0)
-    rows = [pause.Sample("r", "a0", 30, 1, False)] + [
-        pause.Sample("r", f"a{i}", w, 1, False) for i, w in ((1, 8.0), (2, 9.0), (3, 20.0))
+    pol = policy(1e9)
+    rows = [pause.Sample("r", "a0", 30, 1)] + [
+        pause.Sample("r", f"a{i}", w, 1) for i, w in ((1, 8.0), (2, 9.0), (3, 20.0))
     ]
     out = pause.project(rows, remaining_units=10, policy=pol)
     assert out["rate_basis"] == "max_observed" and out["steady_seconds_per_unit"] == 20.0
@@ -181,14 +174,14 @@ def test_f6_setup_is_reported_separately_with_both_budget_outcomes() -> None:
 
 def test_projection_scales_by_work_units_not_partition_count() -> None:
     pol = policy(1e9)
-    rows = [pause.Sample("r", "a0", 10, 1, False)] + [pause.Sample("r", f"a{i}", 8.0, 4, False) for i in range(1, 6)]
+    rows = [pause.Sample("r", "a0", 10, 1)] + [pause.Sample("r", f"a{i}", 8.0, 4) for i in range(1, 6)]
     out = pause.project(rows, remaining_units=100, policy=pol)
     assert out["steady_seconds_per_unit"] == pytest.approx(2.0) and out["remaining_seconds"] == pytest.approx(200.0)
 
 
 def test_no_timing_at_all_cannot_project() -> None:
     with pytest.raises(ValueError, match="no_new_partition_timing"):
-        pause.project([pause.Sample("r", "a", 5, 1, True)], remaining_units=1, policy=policy())
+        pause.project([], remaining_units=1, policy=policy())
 
 
 @pytest.mark.parametrize(
@@ -200,17 +193,25 @@ def test_no_timing_at_all_cannot_project() -> None:
         {"budget_seconds": True},
         {"budget_seconds": 36000.5},  # above the 10 h ruling with no go-bound override approval
         {"held_cost_seconds": -1},
+        {"held_cost_seconds": 33.9},  # hard floor: the CI upper bound until measured on the host
         {"held_count": -1},
         {"held_count": 1.5},
         {"seal_floor_seconds": -1},
+        {"seal_floor_seconds": 779.0},  # hard floor: the #1234 full-size seal estimate
     ],
 )
-def test_the_typed_budget_inputs_are_validated(kw) -> None:
-    base = {"budget_seconds": 1.0, "held_count": 0, "held_cost_seconds": 0.0}
+def test_the_typed_budget_inputs_are_validated_and_the_floors_cannot_be_lowered(kw) -> None:
+    base = {"budget_seconds": 1000.0, "held_count": 0, "held_cost_seconds": 34.0}
+    if kw == {"budget_seconds": 36000.5}:
+        with pytest.raises(ValueError, match="needs_override"):
+            pause.BudgetPolicy(**{**base, **kw})
+        # the same value WITH the go-bound override id is the only way above the ruling
+        assert pause.BudgetPolicy(**{**base, **kw, "override_approval_id": "dotmac-debt-register v1"})
+        return
     with pytest.raises(ValueError):
         pause.BudgetPolicy(**{**base, **kw})
-    if kw == {"budget_seconds": 36000.5}:  # the same value WITH the override id is the only way above the ruling
-        assert pause.BudgetPolicy(**{**base, **kw, "override_approval_id": "dotmac-debt-register v1"})
+    with pytest.raises(ValueError):  # an override id never lowers a floor or repairs an invalid input
+        pause.BudgetPolicy(**{**base, **kw, "override_approval_id": "dotmac-debt-register v1"})
 
 
 def test_commit_failures_are_classified_rolled_back_only_when_the_database_said_so() -> None:
@@ -240,6 +241,7 @@ def test_inside_the_budget_the_run_continues_in_one_process_and_records_each_dec
     assert receipt["budget"]["budget_seconds"] == 36000 and receipt["budget"]["held_cost_seconds"] == 34.0
     assert receipt["budget"]["seal_floor_seconds"] == 780.0 and receipt["budget"]["held_count"] == 0
     assert receipt["budget"]["budget_sha256"] == policy(36000).sha256()
+    assert receipt["skipped_admitted"] == 0
 
 
 def test_over_budget_at_the_gate_pauses_unsealed_with_the_projection_and_a_progress_line_per_commit(
@@ -247,20 +249,21 @@ def test_over_budget_at_the_gate_pauses_unsealed_with_the_projection_and_a_progr
 ):
     s = Timed(monkeypatch)
     log = tmp_path / "r1.progress"
-    receipt = s.run(log, budget=policy(500.0))  # 191.5 elapsed + 85 remaining + 780 seal floor > 500
+    receipt = s.run(log, budget=policy(500.0))  # 191.5 measured + 85 remaining + 780 seal floor > 500
     assert receipt["outcome"] == "budget_hold" and receipt["sealed"] is False
     assert "seal" not in s.events and s.seals == 0 and s.scope.exits == [None]  # scope closed cleanly, no seal
     assert len(receipt["admitted"]) == 20 and len(s.committed) == 20 and receipt["in_flight"] is None
     assert receipt["hold"]["committed_total"] == 20 and receipt["hold"]["budget_seconds"] == 500.0
-    assert receipt["hold"]["projected_seconds"] == pytest.approx(191.5 + 10 * WARM + 780.0 + 30.0)  # + future cold
+    # the run has already paid its cold start (T-1): no future cold start in the total
+    assert receipt["hold"]["projected_seconds"] == pytest.approx(191.5 + 10 * WARM + 780.0)
     rows = partitions_logged(log)
-    assert len(rows) == 20 and all(r["replayed"] is False for r in rows)
+    assert len(rows) == 20 and all("replayed" not in r for r in rows)
     assert rows[0]["duration_seconds"] == COLD and rows[1]["duration_seconds"] == WARM
     assert {"partition", "account_id", "receipt_id", "start_monotonic", "end_monotonic", "units", "run"} <= set(rows[0])
     assert [d["outcome"] for d in decisions(log)] == ["budget_hold"]
 
 
-def test_f1_crash_after_commit_20_before_its_log_line_is_gated_before_the_first_new_admission(monkeypatch, tmp_path):
+def test_f1_crash_after_commit_20_before_its_log_line_is_decided_before_any_new_admission(monkeypatch, tmp_path):
     s = Timed(monkeypatch)
     log1 = tmp_path / "r1.progress"
     with pytest.raises(KillSwitch):
@@ -268,22 +271,37 @@ def test_f1_crash_after_commit_20_before_its_log_line_is_gated_before_the_first_
     assert len(s.committed) == 20 and len(partitions_logged(log1)) == 19  # DB = 20, log = 19, no decision recorded
     assert decisions(log1) == []
 
-    s.committed_before = dict(s.committed)
+    imports_before = len(s.imports())
     tight = s.run(tmp_path / "r2.progress", budget=policy(500.0), prior=[log1], run_id="r2")
     assert tight["outcome"] == "budget_hold" and tight["start_count"] == 20  # rebuilt from the DB by window + plan
-    assert len(s.committed) == 20 and [a["replayed"] for a in tight["admitted"]] == [True] * 20  # ZERO new admissions
-    assert tight["projections"][0]["reason"] == "gate" and tight["projections"][0]["unlogged_estimate_seconds"] > 0
+    assert tight["projections"][0]["reason"] == "start" and tight["projections"][0]["unlogged_estimate_seconds"] > 0
+    assert len(s.imports()) == imports_before and tight["admitted"] == [] and len(s.committed) == 20  # ZERO new
 
 
-def test_f1_the_same_crash_with_a_normal_budget_gates_once_then_continues_and_seals(monkeypatch, tmp_path):
+def test_the_same_crash_with_a_normal_budget_decides_at_the_start_skips_and_seals(monkeypatch, tmp_path):
     s = Timed(monkeypatch)
     log1 = tmp_path / "r1.progress"
     with pytest.raises(KillSwitch):
         s.run(log1, budget=policy(36000), progress=DiesAfterCommit(log1, "p19"))
-    log2 = tmp_path / "r2.progress"
-    done = s.run(log2, budget=policy(36000), prior=[log1], run_id="r2")
-    assert done["outcome"] == "sealed" and [p["reason"] for p in done["projections"]] == ["gate", "pre_seal"]
-    assert done["projections"][0]["committed_total"] == 20 and len(s.committed) == 30
+    done = s.run(tmp_path / "r2.progress", budget=policy(36000), prior=[log1], run_id="r2")
+    assert done["outcome"] == "sealed" and [p["reason"] for p in done["projections"]] == ["start", "pre_seal"]
+    assert done["skipped_admitted"] == 20 and [a["partition"] for a in done["admitted"]] == list(KEYS30[20:])
+    assert len(s.committed) == 30 and len(set(s.applied)) == 30
+
+
+def test_h2_a_stale_continue_is_never_trusted_every_run_decides_again_at_its_start(monkeypatch, tmp_path):
+    s = Timed(monkeypatch, fail_on="p24")
+    s.durations = {k: 400.0 for k in KEYS30}  # slow, but inside the budget at run 1's gate: a `continue`
+    log1 = tmp_path / "r1.progress"
+    with pytest.raises(cli.OperatorRefusal):
+        s.run(log1, budget=policy(36000))
+    assert [d["outcome"] for d in decisions(log1)] == ["continue"]
+    s.fail_on = None
+    imports_before = len(s.imports())
+    # a tighter go: the SAME evidence no longer fits, and the earlier `continue` must not carry the resume past it
+    held = s.run(tmp_path / "r2.progress", budget=small(12000.0), prior=[log1], run_id="r2")
+    assert held["outcome"] == "budget_hold" and held["projections"][0]["reason"] == "start"
+    assert held["admitted"] == [] and len(s.imports()) == imports_before  # decided BEFORE any new admission
 
 
 def test_f2_a_recorded_hold_makes_a_same_plan_restart_refuse_before_any_write(monkeypatch, tmp_path) -> None:
@@ -297,41 +315,41 @@ def test_f2_a_recorded_hold_makes_a_same_plan_restart_refuse_before_any_write(mo
     assert s.events == events_before and s.committed == committed_before  # no provision, no import, no scope entry
 
 
-def test_f2_only_a_go_bound_override_releases_a_hold_and_it_is_bound_into_the_receipt(monkeypatch, tmp_path) -> None:
+def test_f2_only_a_go_bound_override_releases_a_hold_it_is_bound_into_the_receipt_and_is_one_shot(
+    monkeypatch, tmp_path
+):
     s = Timed(monkeypatch)
-    log1, log2 = tmp_path / "r1.progress", tmp_path / "r2.progress"
+    log1, log2, log3 = (tmp_path / f"r{i}.progress" for i in (1, 2, 3))
     s.run(log1, budget=policy(500.0))
-    released = s.run(
-        log2, budget=policy(36000, override_approval_id="dotmac-debt-register v9"), prior=[log1], run_id="r2"
-    )
+    go = policy(36000, override_approval_id="dotmac-debt-register v9")
+    released = s.run(log2, budget=go, prior=[log1], run_id="r2")
     assert released["outcome"] == "sealed" and released["override_approval_id"] == "dotmac-debt-register v9"
     kinds = [(d["outcome"], d.get("approval_id")) for d in decisions(log2)]
     assert kinds[0] == ("override", "dotmac-debt-register v9") and [k[0] for k in kinds[1:]] == ["continue", "continue"]
+    with pytest.raises(cli.OperatorRefusal, match="override_approval_id_reused"):  # the id is consumed
+        Timed(monkeypatch).run(log3, budget=go, prior=[log1, log2], run_id="r3")
 
 
-def test_f1_the_gate_does_not_fire_before_n_and_a_short_plan_is_still_checked_before_the_seal(monkeypatch, tmp_path):
+def test_the_gate_does_not_fire_before_n_and_a_short_plan_is_still_checked_before_the_seal(monkeypatch, tmp_path):
     s = Timed(monkeypatch)
-    pol = pause.BudgetPolicy(1.0, 0, 0.0, gate_after=31)  # P = 30 < N: the gate can never fire
+    pol = small(1.0, gate_after=31)  # P = 30 < N: the N-gate can never fire
     receipt = s.run(tmp_path / "r1.progress", budget=pol)
     assert [p["reason"] for p in receipt["projections"]] == ["pre_seal"]  # F-4: mandatory check before the seal
     assert receipt["outcome"] == "budget_hold" and s.seals == 0 and len(s.committed) == 30  # all in, never sealed
-    ok = Timed(monkeypatch).run(tmp_path / "ok.progress", budget=pause.BudgetPolicy(36000, 0, 0.0, gate_after=31))
+    ok = Timed(monkeypatch).run(tmp_path / "ok.progress", budget=small(36000, gate_after=31))
     assert ok["outcome"] == "sealed" and [p["reason"] for p in ok["projections"]] == ["pre_seal"]
 
 
-def test_f4_a_short_final_segment_after_a_resume_is_checked_before_the_seal(monkeypatch, tmp_path) -> None:
+def test_f4_a_short_final_segment_that_turns_slow_is_caught_before_the_seal(monkeypatch, tmp_path) -> None:
     s = Timed(monkeypatch, fail_on="p24")
+    log1 = tmp_path / "r1.progress"
     with pytest.raises(cli.OperatorRefusal):
-        s.run(tmp_path / "r1.progress", budget=policy(36000))
+        s.run(log1, budget=policy(36000))
     s.fail_on = None
-    # 6 NEW partitions, far below reproject_every: only the pre-seal check can catch an over-budget segment
-    held = s.run(
-        tmp_path / "r2.progress",
-        budget=pause.BudgetPolicy(1.0, 0, 0.0, reproject_every=100),
-        prior=[tmp_path / "r1.progress"],
-        run_id="r2",
-    )
-    assert held["outcome"] == "budget_hold" and held["projections"][-1]["reason"] == "pre_seal" and s.seals == 0
+    s.durations = {k: 500.0 for k in KEYS30[26:]}  # the last 4 partitions are slow: not enough for a reproject
+    held = s.run(tmp_path / "r2.progress", budget=small(2500.0, reproject_every=100), prior=[log1], run_id="r2")
+    assert [p["reason"] for p in held["projections"]] == ["start", "pre_seal"]
+    assert held["outcome"] == "budget_hold" and held["projections"][0]["over_budget"] is False and s.seals == 0
 
 
 def test_f6_setup_is_logged_and_reported_separately_and_can_alone_flip_the_hold(monkeypatch, tmp_path) -> None:
@@ -345,23 +363,76 @@ def test_f6_setup_is_logged_and_reported_separately_and_can_alone_flip_the_hold(
     assert receipt["outcome"] == "budget_hold"  # setup counts until Michael rules (SETUP_COUNTS_AGAINST_BUDGET)
 
 
-def test_a_resume_past_n_with_a_recorded_decision_does_not_gate_again_but_enforces_continuously(monkeypatch, tmp_path):
+def test_a_resume_re_projects_continuously_every_n_new_commits(monkeypatch, tmp_path) -> None:
     s = Timed(monkeypatch, fail_on="p24")
     with pytest.raises(cli.OperatorRefusal):
         s.run(tmp_path / "r1.progress", budget=policy(36000))
-    assert len(s.committed) == 24 and s.fail_on == "p24"
     s.fail_on = None
-    quiet = s.run(tmp_path / "r2.progress", budget=policy(36000), prior=[tmp_path / "r1.progress"], run_id="r2")
-    assert quiet["outcome"] == "sealed" and quiet["start_count"] == 24
-    assert [p["reason"] for p in quiet["projections"]] == ["pre_seal"]  # the gate already ruled in run 1
+    ok = s.run(
+        tmp_path / "r2.progress", budget=small(36000, reproject_every=2), prior=[tmp_path / "r1.progress"], run_id="r2"
+    )
+    assert [p["reason"] for p in ok["projections"]] == ["start", "reproject", "reproject", "pre_seal"]
 
-    t = Timed(monkeypatch, fail_on="p24")
+
+# --- H-0: a committed partition is verified against live Billing, then SKIPPED, never replayed ----------------------
+
+
+def test_h0_a_resume_never_re_presents_a_committed_partition_to_billing(monkeypatch, tmp_path) -> None:
+    s = Timed(monkeypatch, fail_on="p05")
     with pytest.raises(cli.OperatorRefusal):
-        t.run(tmp_path / "x1.progress", budget=policy(36000))
-    t.fail_on = None
-    tight = pause.BudgetPolicy(36000, 0, 0.0, reproject_every=2)
-    ok = t.run(tmp_path / "x2.progress", budget=tight, prior=[tmp_path / "x1.progress"], run_id="x2")
-    assert [p["reason"] for p in ok["projections"]].count("reproject") == 2  # every 2 NEW commits (24..29)
+        s.run(tmp_path / "r1.progress", budget=policy(36000))
+    first = [k for k in s.calls]
+    s.fail_on = None
+    done = s.run(tmp_path / "r2.progress", budget=policy(36000), prior=[tmp_path / "r1.progress"], run_id="r2")
+    assert done["outcome"] == "sealed" and done["skipped_admitted"] == 5
+    assert [a["partition"] for a in done["admitted"]] == list(KEYS30[5:])
+    assert not set(first) & set(s.calls[len(first) :])  # no key the first run used was presented again
+    assert len(s.calls) == 30 and len(set(s.calls)) == 30
+
+
+def _tamper(**fields):
+    return lambda x: SimpleNamespace(**{**vars(x), **fields})
+
+
+@pytest.mark.parametrize(
+    ("label", "tamper"),
+    [
+        ("digest", _tamper(request_digest="ee" * 32)),
+        ("identity", _tamper(request_identity="erp-ar-opening:other:x")),
+        ("receipt", _tamper(receipt_id=UUID(int=5))),
+        ("window", _tamper(window_id=UUID(int=6))),
+        ("scope", _tamper(scope=SimpleNamespace(tenant_id=UUID(int=7)))),
+    ],
+)
+def test_h0_a_live_billing_admission_that_is_not_the_erp_one_refuses_and_is_never_skipped(
+    monkeypatch, tmp_path, label, tamper
+) -> None:
+    s = Timed(monkeypatch, fail_on="p05")
+    with pytest.raises(cli.OperatorRefusal):
+        s.run(tmp_path / "r1.progress", budget=policy(36000))
+    s.fail_on = None
+    s.live_override = [tamper]
+    imports_before = len(s.imports())
+    with pytest.raises(cli.OperatorRefusal, match="committed_admission_mismatch") as raised:
+        s.run(tmp_path / "r2.progress", budget=policy(36000), prior=[tmp_path / "r1.progress"], run_id="r2")
+    assert raised.value.receipt["outcome"] == "refused" and len(s.imports()) == imports_before
+
+
+def test_h0_verify_committed_refuses_a_missing_or_an_extra_live_admission() -> None:
+    account = str(uuid5(NAMESPACE_URL, "a"))
+    row = {"account": account, "receipt_id": str(UUID(int=1)), "command_digest": DIGEST}
+    live = SimpleNamespace(
+        scope=TENANT_SCOPE,
+        window_id=WINDOW,
+        receipt_id=UUID(int=1),
+        billing_account_id=UUID(account),
+        request_identity=f"erp-ar-opening:{PLAN[:16]}:{account}",
+        request_digest=DIGEST,
+    )
+    kw = {"scope": TENANT_SCOPE, "window_id": WINDOW, "plan_sha256": PLAN}
+    assert pause.verify_committed({account: row}, [live], **kw) == []
+    assert pause.verify_committed({account: row}, [], **kw) == ["erp_admission_without_billing_admission"]
+    assert pause.verify_committed({}, [live], **kw) == ["billing_admission_without_erp_admission"]
 
 
 # --- no false completion: committed-only admitted[], in_flight, exit codes ---
@@ -381,12 +452,11 @@ def test_acceptance_1_a_commit_failure_at_partition_20_counts_only_the_19_commit
     assert receipt["sealed"] is False and "seal" not in s.events  # provisioned, never sealed
 
     s.commit_error = None  # the trigger is removed: re-run the SAME plan into a NEW receipt
-    log2 = tmp_path / "r2.progress"
-    done = s.run(log2, budget=policy(36000), prior=[log1], run_id="r2")
-    assert done["outcome"] == "sealed" and s.seals == 1 and done["start_count"] == 19
-    flags = [a["replayed"] for a in done["admitted"]]
-    assert flags == [True] * 19 + [False] * 11 and len(s.committed) == 30
-    assert done["projections"][0]["reason"] == "gate" and done["projections"][0]["committed_total"] == 20
+    done = s.run(tmp_path / "r2.progress", budget=policy(36000), prior=[log1], run_id="r2")
+    assert done["outcome"] == "sealed" and s.seals == 1 and done["start_count"] == 19 and done["skipped_admitted"] == 19
+    assert [a["partition"] for a in done["admitted"]] == list(KEYS30[19:]) and len(s.committed) == 30
+    assert [p["reason"] for p in done["projections"]] == ["start", "gate", "pre_seal"]
+    assert done["projections"][1]["committed_total"] == 20  # the N-gate fires once, before the 21st admission
     assert len(set(s.applied)) == 30 and all(v == 1 for v in s.applied.values())  # no duplicate billing receipt
 
 
@@ -438,16 +508,16 @@ def test_on_conflict_do_nothing_hit_is_compared_with_the_persisted_row_and_a_mis
     assert len(partitions_logged(log)) == 5 and len(s.committed) == 5 and receipt["outcome"] == "refused"
 
 
-def test_an_exact_retry_matches_the_persisted_row_and_adds_no_second_admission(monkeypatch, tmp_path) -> None:
+def test_an_exact_retry_skips_the_committed_rows_untouched_and_adds_no_second_admission(monkeypatch, tmp_path) -> None:
     s = Timed(monkeypatch, fail_on="p05")
     with pytest.raises(cli.OperatorRefusal):
         s.run(tmp_path / "r1.progress", budget=policy(36000))
     rows_before = {a: dict(r) for a, r in s.last.items() if a in s.committed}
     s.fail_on = None
     done = s.run(tmp_path / "r2.progress", budget=policy(36000), prior=[tmp_path / "r1.progress"], run_id="r2")
-    assert [a["replayed"] for a in done["admitted"]][:5] == [True] * 5  # exact matches, flagged replays
+    assert done["skipped_admitted"] == 5 and len(done["admitted"]) == 25
     assert all(s.last[a] == r for a, r in rows_before.items())  # the persisted rows are untouched
-    assert len(s.committed) == 30 == len({a["receipt_id"] for a in done["admitted"]})  # one admission per partition
+    assert len(s.committed) == 30 == len({a["receipt_id"] for a in done["admitted"]}) + 5
 
 
 def test_an_admission_row_outside_the_approved_plan_refuses_the_run_at_start(monkeypatch, tmp_path) -> None:
@@ -456,7 +526,34 @@ def test_an_admission_row_outside_the_approved_plan_refuses_the_run_at_start(mon
     s.last["99999999-0000-0000-0000-000000000000"] = {"account": "99999999-0000-0000-0000-000000000000"}
     with pytest.raises(cli.OperatorRefusal, match="admission_outside_the_approved_plan"):
         s.run(tmp_path / "r1.progress", budget=policy(36000))
-    assert not [e for e in s.events if e.startswith("import:")]
+    assert not s.imports()
+
+
+def test_h1_more_than_one_committed_account_in_no_log_refuses_one_is_tolerated(monkeypatch, tmp_path) -> None:
+    s = Timed(monkeypatch, fail_on="p24")
+    with pytest.raises(cli.OperatorRefusal):
+        s.run(tmp_path / "r1.progress", budget=policy(36000))
+    s.fail_on = None
+    before = len(s.imports())
+    with pytest.raises(cli.OperatorRefusal, match="prior_progress_missing"):  # the evidence was moved or lost
+        s.run(tmp_path / "r2.progress", budget=policy(36000), prior=[], run_id="r2")
+    assert len(s.imports()) == before  # nothing admitted without the evidence
+
+
+def test_h1_the_sidecar_is_one_per_run_o_excl_and_every_existing_one_is_discovered(tmp_path) -> None:
+    path = tmp_path / "r1.json.progress"
+    pause.ProgressLog(path).close()
+    with pytest.raises(FileExistsError):  # a reused receipt path cannot append to, or hide, an earlier run
+        pause.ProgressLog(path)
+    pause.ProgressLog(tmp_path / "r0.json.progress").close()
+    assert [p.name for p in pause.discover_progress(tmp_path)] == ["r0.json.progress", "r1.json.progress"]
+
+
+def test_h1_a_reused_receipt_path_refuses_before_anything_else(monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("ERP_AR_OPENING_APPLY", "1")
+    (tmp_path / "receipt.json.progress").write_text('{"kind": "decision"}\n')  # an earlier run left its sidecar
+    assert cli.main(_argv(tmp_path, *BUDGET)) == 2
+    assert json.loads((tmp_path / "receipt.json").read_text())["refusal"] == "progress_sidecar_exists"
 
 
 def test_f7_a_seal_that_disagrees_with_the_admissions_aborts_and_is_not_reported_sealed(monkeypatch, tmp_path) -> None:
@@ -468,12 +565,14 @@ def test_f7_a_seal_that_disagrees_with_the_admissions_aborts_and_is_not_reported
     assert raised.value.receipt["in_flight"]["phase"] == "seal"
 
 
-def test_a_committed_seal_the_db_check_rejects_is_refused_never_exit_zero(monkeypatch, tmp_path) -> None:
+def test_l4_a_committed_seal_the_db_check_rejects_is_seal_unverified_exit_5_never_refused(monkeypatch, tmp_path):
     s = Timed(monkeypatch)
     s.f7 = ["seal_population_digest_differs_from_live_admissions"]
     with pytest.raises(cli.OperatorRefusal, match="post_seal_verification_failed") as raised:
         s.run(tmp_path / "r1.progress", budget=policy(36000))
-    assert raised.value.receipt["outcome"] == "refused" and raised.value.receipt["f7_problems"] == s.f7
+    receipt = raised.value.receipt
+    assert receipt["outcome"] == "seal_unverified" and receipt["sealed"] is True and receipt["f7_problems"] == s.f7
+    assert pause.EXIT_CODES["seal_unverified"] == 5
 
 
 def test_f7_a_lost_connection_at_the_seal_commit_is_uncertain_not_sealed_and_a_rerun_is_refused(monkeypatch, tmp_path):
@@ -489,13 +588,13 @@ def test_f7_a_lost_connection_at_the_seal_commit_is_uncertain_not_sealed_and_a_r
         "started_at": receipt["in_flight"]["started_at"],
         "status": "unknown",
     }
-    # Reconcile first: the DB shows the window SEALED (the commit had reached the server). The retry does NOT replay
-    # 30 partitions; it is refused and the operator reads `status --require-f7` instead.
-    imports_before = len([e for e in s.events if e.startswith("import:")])
+    # Reconcile first: the DB shows the window SEALED (the commit had reached the server). The retry does NOT touch
+    # the 30 partitions; it is refused and the operator reads `status --require-f7` instead.
+    imports_before = len(s.imports())
     s.seal_commit_error = None
     with pytest.raises(cli.OperatorRefusal, match="window_already_sealed_run_status"):
         s.run(tmp_path / "r2.progress", budget=policy(36000), prior=[tmp_path / "r1.progress"], run_id="r2")
-    assert len([e for e in s.events if e.startswith("import:")]) == imports_before
+    assert len(s.imports()) == imports_before
 
 
 def test_acceptance_2_hold_then_refused_restart_then_released_kill_then_a_normal_run_seals_once(monkeypatch, tmp_path):
@@ -513,40 +612,39 @@ def test_acceptance_2_hold_then_refused_restart_then_released_kill_then_a_normal
     with pytest.raises(KillSwitch):
         s.run(log2, budget=go, prior=[log1], run_id="r2")
     rows2 = partitions_logged(log2)
-    assert [r["replayed"] for r in rows2] == [True] * 20 + [False] * 4  # 20 replays, then 21-24 new
+    assert [r["partition"] for r in rows2] == list(KEYS30[20:24])  # 21-24 new; the 20 committed were SKIPPED
     assert len(s.committed) == 24 and s.seals == 0  # partition 25 rolled back, the window is unsealed
     assert set(s.committed) == {r["account_id"] for r in partitions_logged(log1) + rows2}  # reconcile: DB = log
 
     s.kill_on = None  # run 3, normal budget, fed by the evidence of runs 1 and 2
     run3 = s.run(log3, budget=policy(36000), prior=[log1, log2], run_id="r3")
-    assert run3["start_count"] == 24 and [p["reason"] for p in run3["projections"]] == ["pre_seal"]  # no new gate
-    assert [a["replayed"] for a in run3["admitted"]] == [True] * 24 + [False] * 6
+    assert run3["start_count"] == 24 and [p["reason"] for p in run3["projections"]] == ["start", "pre_seal"]
+    assert run3["skipped_admitted"] == 24 and [a["partition"] for a in run3["admitted"]] == list(KEYS30[24:])
     assert run3["outcome"] == "sealed" and s.seals == 1 and run3["seal_population_count"] == 30
     assert len(s.committed) == 30 and len(set(s.applied)) == 30  # imports 25..P exactly once
 
 
-def test_the_budget_evidence_sums_the_work_of_every_run_including_extra_cold_starts_and_replays(tmp_path) -> None:
+def test_the_budget_evidence_sums_the_work_of_every_run_including_extra_cold_starts(tmp_path) -> None:
     plan = "ab" * 32
     rows = []
-    for run, flags in (("r1", [False] * 20), ("r2", [True] * 20 + [False] * 4)):
-        for i, replayed in enumerate(flags):
+    for run, n in (("r1", 20), ("r2", 4)):
+        for i in range(n):
             rows.append(
                 {
                     "run": run,
                     "plan_sha256": plan,
-                    "account_id": f"a{i}",
+                    "account_id": f"{run}-{i}",
                     "duration_seconds": WARM,
                     "units": {"lines": 1, "receipts": 0},
-                    "replayed": replayed,
                 }
             )
     other_plan = dict(rows[0], plan_sha256="cd" * 32)  # another plan's evidence is never mixed in
     log = tmp_path / "prior.progress"
     log.write_text("\n".join(json.dumps(r) for r in [*rows, other_plan]) + "\n{torn")
     entries = pause.read_progress([log], plan)
-    assert len(entries) == 44  # 20 + 20 replays + 4 new; the torn tail and the other plan are ignored
-    out = pause.project(pause.samples_from(entries), remaining_units=0, policy=policy(1e9, seal_floor_seconds=0))
-    assert out["measured_seconds"] == pytest.approx(44 * WARM)
+    assert len(entries) == 24  # the torn tail and the other plan are ignored
+    out = pause.project(pause.samples_from(entries), remaining_units=0, policy=policy(1e9))
+    assert out["measured_seconds"] == pytest.approx(24 * WARM)
 
 
 def test_decision_state_orders_by_timestamp_and_an_override_releases_only_an_earlier_hold() -> None:
@@ -610,6 +708,7 @@ BUDGET = [
         ("budget_hold", 4, "paused (UNSEALED)"),
         ("refused", 2, "refused"),
         ("commit_uncertain", 5, "UNCERTAIN: reconcile"),
+        ("seal_unverified", 5, "SEALED but UNVERIFIED: run status"),
     ],
 )
 def test_each_outcome_has_its_own_exit_code_and_word_and_apply_never_prints_done(
@@ -692,6 +791,46 @@ def test_f3_only_the_override_id_with_its_own_approved_sha_runs_above_the_ruling
 def test_the_plan_prints_the_budget_token_the_apply_must_reproduce() -> None:
     args = cli.build_parser().parse_args(_argv(Path("/nonexistent"), *BUDGET))
     assert cli._budget_policy(args, bound=False).receipt()["budget_sha256"] == BUDGET_SHA
+
+
+def test_r1_only_apply_carries_an_outcome_the_other_commands_refusals_are_unchanged(monkeypatch, tmp_path) -> None:
+    def refuse(args):
+        raise cli.OperatorRefusal("ar_currency_relabel_invalid:x:not_found")
+
+    def boom(args):
+        raise KeyError("super-secret-value")
+
+    for command in ("census", "plan"):
+        for fn, want in (
+            (refuse, {"refusal": "ar_currency_relabel_invalid:x:not_found"}),
+            (boom, {"refusal": "ar_opening_command_refused", "error_type": "KeyError"}),
+        ):
+            monkeypatch.setattr(cli, "_run", fn)
+            argv = _argv(tmp_path, "--approved-plan-sha256", "a" * 64)
+            argv[0] = command
+            assert cli.main(argv) == 2
+            assert json.loads((tmp_path / "receipt.json").read_text()) == want  # no `outcome`, byte for byte
+            (tmp_path / "receipt.json").unlink()
+    monkeypatch.setenv("ERP_AR_OPENING_APPLY", "1")
+    monkeypatch.setattr(cli, "_run", boom)
+    assert cli.main(_argv(tmp_path, *BUDGET)) == 2
+    assert json.loads((tmp_path / "receipt.json").read_text())["outcome"] == "refused"
+
+
+def test_m3_the_cli_refuses_a_lowered_seal_floor_or_held_cost_and_a_reused_override_is_documented_one_shot(
+    monkeypatch, tmp_path
+) -> None:
+    monkeypatch.setenv("ERP_AR_OPENING_APPLY", "1")
+    monkeypatch.setattr(cli, "_run", lambda args: {"outcome": "sealed"})
+    for extra, reason in (
+        (["--seal-floor-seconds", "100"], "seal_floor_below_hard_floor"),
+        (["--held-cost-seconds", "10"], "held_cost_below_hard_floor"),
+    ):
+        argv = [a for a in _argv(tmp_path, *BUDGET)]
+        argv += extra
+        assert cli.main(argv) == 2
+        assert json.loads((tmp_path / "receipt.json").read_text())["refusal"] == reason
+        (tmp_path / "receipt.json").unlink()
 
 
 def test_a_kill_leaves_the_single_shot_receipt_empty_and_the_progress_log_is_the_evidence(monkeypatch, tmp_path):
