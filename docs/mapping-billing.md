@@ -158,6 +158,50 @@ a12/a13 bind ONE window to ONE complete `OpeningManifestV2`; every command carri
 app_admin, import every partition and seal as the restricted NOLOGIN `erp_billing_opening_writer` created by
 `e2_0029`). The opening posts no GL.
 
+### F6.5 apply: budget gate, outcomes, evidence and the F7 entry check (Billing a17 pin)
+
+`apply` is hours long and irreversible at the seal, so it carries its own controls (`ar_opening_pause.py`):
+
+- **Outcome and exit code (`receipt.outcome`).** `sealed` = 0, `refused` = 2, `budget_hold` = 4 (printed
+  `paused (UNSEALED)`), `commit_uncertain` = 5 (printed `UNCERTAIN: reconcile`). The word "done" is retired for apply:
+  exit 0 means sealed and nothing else. A killed run leaves an EMPTY receipt; that is incomplete evidence, never success.
+  `plan` exits 3 on blockers, `status` exits 6 (evidence defect) or 7 (`--require-f7`, not ready).
+- **Committed-only evidence.** `admitted[]` is appended only AFTER the partition's COMMIT. `in_flight` names the open
+  partition (or `phase: seal`) with `status` `rolled_back` (the database reported the error before the commit finished)
+  or `unknown` (lost connection at COMMIT, exit 5). An unknown outcome is settled from the DATABASE with `status`
+  before any retry. After the `ON CONFLICT DO NOTHING` insert the persisted row is read back and must equal the
+  expected window, plan, account, receipt and digest; a mismatch aborts the partition and never counts as progress.
+  `sealed` is reported only after the seal COMMITS and the DB check below passes.
+- **Progress sidecar.** `<receipt>.progress` (JSONL, 0600, O_APPEND, fsync per line, written after the COMMIT) holds
+  `run_started`, `setup_done`, one `partition` line per partition (monotonic start/end, units = lines + receipts,
+  `replayed`) and every budget `decision`. It survives a kill. Earlier runs' sidecars in the receipt directory (and
+  `--prior-progress`) are read automatically so a decision cannot be forgotten by omitting a flag. Residual gap: a
+  sidecar copied off the host is not seen; the database cannot hold a decision without a migration.
+- **Budget gate (in process, no pause-and-exit).** Typed `--budget-seconds`, `--held-count`, `--held-cost-seconds`,
+  `--seal-floor-seconds` (default 780) are bound into the receipt. The budget is bound to the approved plan: `plan`
+  prints `budget.budget_sha256`, Michael's go carries it, and `apply` refuses typed values that do not reproduce it
+  (`--approved-budget-sha256`). Above the 10 h ruling (36,000 s), or to release a recorded hold, a go-bound
+  `--override-approval-id` is required and is written to the receipt and the decision ledger.
+  Committed progress is rebuilt from the DATABASE by (window, plan). The gate is evaluated BEFORE each new admission
+  when the DB total is >= N (20) and no decision is recorded (so a crash after commit 20 is gated before 21), then
+  every 100 new commits, and ALWAYS before the seal (a short plan or final segment is checked too). Over budget =
+  `budget_hold`, UNSEALED, durable and sticky: a same-plan restart refuses `budget_hold_recorded` before any write.
+- **Projection.** `T = measured (every logged sample, replays included, once) + estimates for work not yet
+  measured only (unlogged commits, replays pending x r, this run's cold start, remaining units x s, seal floor,
+  H x h)`. With fewer than 10 steady samples `s` is the max observed. **Estimates, not measurements:** the held
+  cost (34 s is the CI upper bound; local 17 s; never measured on the host), the seal floor, and r until a replay is
+  timed. **Setup** (load and re-plan before the first write, hours on Dec-11) is reported separately with both
+  outcomes; `SETUP_COUNTS_AGAINST_BUDGET = True` is the conservative default until Michael rules whether it counts.
+- **F7 entry check (DB-only).** `ar_opening_cli status --manifest M --plan PLAN --approved-plan-sha256 S [--progress P]
+  --require-f7`, read-only. Ready only when the window is SEALED and plan partitions = ERP admissions = LIVE Billing
+  admissions (`get_opening_window_admissions`) one to one (omission, substitution, extra, wrong scope or window each
+  refuse), receipt/request identities and digests agree, `opening_admission_population_digest` recomputed from the live
+  rows equals the verified seal, and there is no hold list or post-seal hold admission (the ERP path aborts on a hold;
+  a hold admission is never counted as an original). An exit code, a receipt or the local log is never F7 evidence.
+- **Recovery.** A window already SEALED in the DB refuses a re-run (`window_already_sealed_run_status`): read it with
+  `status --require-f7`. Otherwise re-run the SAME approved plan into a NEW receipt path; committed partitions replay
+  by idempotency key and are measured.
+
 Billing owner's a13 answers (paths under Starter `packages/dotmac-billing/src/dotmac_billing/`):
 
 - **P-1 = NO.** A customer x currency partition is the smallest holdable unit: any held or blocking row refuses the

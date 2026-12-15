@@ -75,3 +75,7 @@ inbound integrations), health checks, traffic switch, and rollback
 (legacy ERP untouched until the flip completes). Billing mutations
 stay frozen per the 2026-10-12 rule: no new repair/backfill commands
 are written under this cutover; data faults go to manual review.
+
+The AR opening apply (F6.5) pauses itself on a budget gate and reports one of four outcomes (exit 0 sealed, 2 refused,
+4 budget hold, 5 commit uncertain). F7 may start only after the read-only DB check `ar_opening_cli status --require-f7`
+passes; an exit code, a receipt or a log is never the evidence. See `docs/mapping-billing.md` ("F6.5 apply").

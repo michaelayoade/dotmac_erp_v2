@@ -19,12 +19,17 @@ import pytest
 from dotmac_billing import opening_lane, opening_queries, opening_window_contracts
 
 from erp_v2.importer import ar_opening_cli as cli
+from erp_v2.importer import ar_opening_pause as pause
 from erp_v2.importer import ar_opening_role as role_guard
 
 TENANT = UUID("00000000-0000-0000-0000-0000000000aa")
 FINGERPRINT = "cd" * 32
 CENSUS = "ef" * 32
 KEYS = ("p1", "p2", "p3")
+
+
+class KillSwitch(BaseException):
+    """Stands in for SIGKILL/SIGINT: not an Exception, so nothing in the CLI's `except Exception` can absorb it."""
 
 
 class RecordingScope:
@@ -64,13 +69,29 @@ class RecordingScope:
 
 
 class FakeSession:
-    def __init__(self, engine):
-        pass
+    """A loop session COMMITS on a clean exit (the partition the importer last touched becomes a committed DB row);
+    `seams.commit_error` raises AT that exit, as a deferred constraint or a lost connection would."""
+
+    def __init__(self, seams):
+        self.seams = seams
 
     def __enter__(self):
         return self
 
-    def __exit__(self, *exc):
+    def __exit__(self, exc_type, exc, tb):
+        seams, key = self.seams, self.seams.current
+        seams.current = None
+        if key is None:
+            return False
+        if exc_type is not None:
+            return False  # rolled back: nothing committed
+        if key == "__seal__":  # the seal's own transaction
+            if seams.seal_commit_error is not None:
+                raise seams.seal_commit_error
+            return False
+        if seams.commit_error is not None and seams.commit_error[0] == key:
+            raise seams.commit_error[1]
+        seams.committed[str(seams.accounts[key])] = key
         return False
 
     def begin(self):
@@ -87,7 +108,16 @@ class FakeSession:
 
 
 class Seams:
-    def __init__(self, monkeypatch, fail_on: str | None = None, real_scope=None):
+    def __init__(self, monkeypatch, fail_on: str | None = None, real_scope=None, keys=KEYS):
+        self.keys = tuple(keys)
+        self.current: str | None = None  # the partition whose transaction is open
+        self.committed: dict[str, str] = {}  # billing account id -> partition key: the fake database's admissions
+        self.commit_error: tuple[str, BaseException] | None = None
+        self.seal_commit_error: BaseException | None = None  # raised AT the seal transaction's commit
+        self.f7: list[str] = []  # what the DB-only F7 check reports after the seal
+        self.persist_override: dict[str, dict] = {}  # partition key -> the (conflicting) row an ON CONFLICT hit left
+        self.last: dict[str, dict] = {}  # account id -> the row the importer's INSERT stands for
+        self.kill_on: str | None = None  # raise a BaseException (a kill) while importing this partition
         self.events: list = []
         self.scope = RecordingScope(self.events, real_scope)
         self.fail_on = fail_on
@@ -96,8 +126,9 @@ class Seams:
         self.calls: list[str] = []  # every key the CLI presented to billing, in order
         self.seal_saw_scope_active: bool | None = None
         self.partitions = [
-            SimpleNamespace(source_account_key=k, currency="NGN", account_id=uuid5(NAMESPACE_URL, k)) for k in KEYS
+            SimpleNamespace(source_account_key=k, currency="NGN", account_id=uuid5(NAMESPACE_URL, k)) for k in self.keys
         ]
+        self.accounts = {p.source_account_key: p.account_id for p in self.partitions}
         self.digests = {str(p.account_id): "dd" * 32 for p in self.partitions}
         self.plan_hash = cli.plan_sha256(FINGERPRINT, self.digests, [], "on", "")
         self.window = SimpleNamespace(
@@ -117,7 +148,12 @@ class Seams:
         import dotmac_billing
 
         mp = monkeypatch
-        mp.setattr(cli, "Session", FakeSession)
+        mp.setattr(cli, "Session", lambda engine: FakeSession(self))
+        mp.setattr(pause, "admission_rows", lambda db, tenant, window, plan: dict(self.persisted_rows(committed=True)))
+        mp.setattr(pause, "count_admissions", lambda db, tenant, window, plan: len(self.committed))
+        mp.setattr(pause, "persisted_admission", lambda db, tenant, account: self.persisted_for(account))
+        mp.setattr(pause, "f7_problems", lambda *a, **k: list(self.f7))
+        mp.setattr(dotmac_billing, "get_opening_window_seal", lambda db, scope: object() if self.seals else None)
         mp.setattr(role_guard, "preflight", lambda *a, **k: None)
         mp.setattr(cli, "manifest_variances", lambda manifest: [])
         mp.setattr(cli, "t1_credit_by_currency", lambda manifest: {})
@@ -131,12 +167,30 @@ class Seams:
         mp.setattr(opening_lane, "seal_opening_lane", self._seal)
         mp.setattr(opening_queries, "opening_apply_scope", self.scope)
 
+    def persisted_rows(self, committed: bool):
+        return {a: self.last[a] for a in self.committed if a in self.last}
+
+    def persisted_for(self, account):
+        key = self.committed.get(str(account)) or self.current
+        return self.persist_override.get(key) or self.last.get(str(account))
+
     def _import(self, db, *, scope, command, authority):
         key = command.partition.source_account_key
+        self.current = key
         self.events.append(f"import:{key}")
+        if key == self.kill_on:
+            raise KillSwitch()
         if key == self.fail_on:
             raise RuntimeError("synthetic partition failure")
         self.calls.append(command.idempotency_key)
+        account = str(command.partition.account_id)
+        self.last[account] = {
+            "account": account,
+            "receipt_id": str(uuid5(NAMESPACE_URL, f"r:{key}")),
+            "command_digest": "dd" * 32,
+            "window_id": str(self.window.window_id),
+            "plan_sha256": self.plan_hash,
+        }
         # Billing's idempotency contract: a repeated key replays the stored receipt, it never applies twice.
         self.applied[command.idempotency_key] = 1
         return SimpleNamespace(
@@ -146,12 +200,13 @@ class Seams:
         )
 
     def _seal(self, db, *, scope, command, authority):
+        self.current = "__seal__"
         self.seal_saw_scope_active = self.scope.active
         self.events.append("seal")
         self.seals += 1
-        return SimpleNamespace(population_digest="00" * 32, population_count=len(KEYS))
+        return SimpleNamespace(population_digest="00" * 32, population_count=len(self.keys))
 
-    def apply(self):
+    def apply(self, **extra):
         plan = {
             "plan_sha256": self.plan_hash,
             "census_sha256": CENSUS,
@@ -173,6 +228,7 @@ class Seams:
             coupled_watermark="fence",
             dual_control=True,
             env={"ERP_AR_OPENING_APPLY": "1"},
+            **extra,
         )
 
 
