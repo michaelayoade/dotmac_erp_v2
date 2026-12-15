@@ -17,7 +17,6 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 
 import pytest
 from dotmac_billing import opening_lane, opening_queries, opening_window_contracts
-from dotmac_billing.errors import BillingRuleViolation
 
 from erp_v2.importer import ar_opening_cli as cli
 from erp_v2.importer import ar_opening_pause as pause
@@ -115,8 +114,9 @@ class FakeSession:
 
 
 class Seams:
-    def __init__(self, monkeypatch, fail_on: str | None = None, real_scope=None, keys=KEYS):
+    def __init__(self, monkeypatch, fail_on: str | None = None, real_scope=None, keys=KEYS, dual="on"):
         self.keys = tuple(keys)
+        self.dual = dual  # the window's dual_control: holds can only be sealed out under "off"
         self.current: str | None = None  # the partition whose transaction is open
         self.committed: dict[str, str] = {}  # billing account id -> partition key: the fake database's admissions
         self.commit_error: tuple[str, BaseException] | None = None
@@ -125,9 +125,8 @@ class Seams:
         self.f7: list[str] = []  # what the DB-only F7 check reports after the seal
         self.persist_override: dict[str, dict] = {}  # partition key -> the (conflicting) row an ON CONFLICT hit left
         self.last: dict[str, dict] = {}  # account id -> the row the importer's INSERT stands for
-        self.hold_on: dict[
-            str, str
-        ] = {}  # partition key -> the BillingError code its import raises (an operational hold)
+        # partition key -> (the REAL billing error class, its bare code) its import raises: an operational hold
+        self.hold_on: dict[str, tuple[type, str]] = {}
         self.sealed_command = None  # the SealOpeningWindowV1 the CLI presented
         self.hold_admitted: dict[str, str] = {}  # account -> receipt: the fake database's post-seal hold admissions
         self.hold_pending: tuple[str, str] | None = None
@@ -146,11 +145,11 @@ class Seams:
         ]
         self.accounts = {p.source_account_key: p.account_id for p in self.partitions}
         self.digests = {str(p.account_id): "dd" * 32 for p in self.partitions}
-        self.plan_hash = cli.plan_sha256(FINGERPRINT, self.digests, [], "on", "")
+        self.plan_hash = cli.plan_sha256(FINGERPRINT, self.digests, [], self.dual, "")
         self.window = SimpleNamespace(
             window_id=uuid5(NAMESPACE_URL, f"erp-ar-opening-window:{self.plan_hash}"),
             manifest_fingerprint=FINGERPRINT,
-            dual_control="on",
+            dual_control=self.dual,
             scope=None,
         )
         self.assembly = SimpleNamespace(
@@ -159,7 +158,9 @@ class Seams:
             fingerprint=lambda: FINGERPRINT,
             manifest=lambda: SimpleNamespace(),
             partitions=lambda: list(self.partitions),
-            command=lambda partition, **kw: SimpleNamespace(partition=partition, idempotency_key=kw["idempotency_key"]),
+            command=lambda partition, **kw: SimpleNamespace(
+                partition=partition, idempotency_key=kw.get("idempotency_key")
+            ),
         )
         import dotmac_billing
 
@@ -224,8 +225,9 @@ class Seams:
             raise KillSwitch()
         if key == self.fail_on:
             raise RuntimeError("synthetic partition failure")
-        if key in self.hold_on:  # an operational hold: billing refuses this partition's import
-            raise BillingRuleViolation(self.hold_on[key], "synthetic operational hold")
+        if key in self.hold_on:  # an operational hold: billing refuses this partition's import (real class, real code)
+            error_class, code = self.hold_on[key]
+            raise error_class(code, "synthetic operational hold")
         self.calls.append(command.idempotency_key)
         account = str(command.partition.account_id)
         self.last[account] = {
@@ -287,7 +289,7 @@ class Seams:
             "manifest_fingerprint": FINGERPRINT,
             "preview_ok": True,
             "variances": [],
-            "dual_control": "on",
+            "dual_control": self.dual,
             "command_digests": self.digests,
             "gl_attribution_sha256": "",
         }
@@ -323,20 +325,20 @@ class Seams:
             "manifest_fingerprint": FINGERPRINT,
             "preview_ok": True,
             "variances": [],
-            "dual_control": "on",
+            "dual_control": self.dual,
             "command_digests": self.digests,
             "gl_attribution_sha256": "",
         }
         return cli.apply_opening(
             object(),
             assembly=self.assembly,
-            authority=SimpleNamespace(migration_authority_ref="ref", expected_dual_control="on"),
+            authority=SimpleNamespace(migration_authority_ref="ref", expected_dual_control=self.dual),
             plan=plan,
             approved_plan_sha256=plan["plan_sha256"],
             occurred_at=datetime(2026, 12, 14, tzinfo=UTC),
             applied_by="tester",
             coupled_watermark="fence",
-            dual_control=True,
+            dual_control=self.dual == "on",
             env={"ERP_AR_OPENING_APPLY": "1"},
             **extra,
         )
@@ -380,7 +382,7 @@ def test_the_seal_runs_after_the_scope_has_exited_not_inside_it(monkeypatch) -> 
 
 
 def test_the_installed_billing_version_and_the_api_agree() -> None:
-    assert installed_version("dotmac-billing") == "0.1.0a17"
+    assert installed_version("dotmac-billing") == "0.1.0a18"
     assert callable(opening_queries.opening_apply_scope)
 
 

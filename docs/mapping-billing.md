@@ -158,11 +158,11 @@ a12/a13 bind ONE window to ONE complete `OpeningManifestV2`; every command carri
 app_admin, import every partition and seal as the restricted NOLOGIN `erp_billing_opening_writer` created by
 `e2_0029`). The opening posts no GL.
 
-### F6.5 apply: budget gate, outcomes, evidence and the F7 entry check (Billing a17 pin)
+### F6.5 apply: budget gate, outcomes, evidence and the F7 entry check (Billing a18 pin; a17 had no later migration, heads unchanged)
 
 `apply` is hours long and irreversible at the seal, so it carries its own controls (`ar_opening_pause.py`):
 
-- **Outcome and exit code (`receipt.outcome`, apply only).** `sealed` = 0, `refused` = 2, `budget_hold` = 4 (printed
+- **Outcome and exit code (`receipt.outcome`, apply only).** `sealed` = 0, `holds_resolved` = 0 (`admit-holds`), `sealed_holds_pending` = 8, `hold_unresolvable` = 9, `refused` = 2, `budget_hold` = 4 (printed
   `paused (UNSEALED)`), `commit_uncertain` = 5 (printed `UNCERTAIN: reconcile`), `seal_unverified` = 5 (the seal
   COMMITTED but the DB check did not pass; printed `SEALED but UNVERIFIED: run status`; reconcile, never re-plan). The
   word "done" is retired for apply: exit 0 means sealed and nothing else. A killed run leaves an EMPTY receipt; that is
@@ -208,9 +208,10 @@ app_admin, import every partition and seal as the restricted NOLOGIN `erp_billin
   the 10 h budget** (Michael's ruling F-6, 2026-12-15): it is the only behaviour, not a setting. The setup share is
   still reported separately in each projection (`setup_seconds`, `total_seconds_excluding_setup`).
 - **Held partitions: sealed OUT, admitted AFTER the seal, inside the 10 h (Michael's ruling L-5, 2026-12-15).**
-  A BillingError at import that is an operational hold (closed mapping `HOLD_CODES`: `opening_target_not_pristine` ->
-  `target_not_pristine`, `opening_target_changed` -> `import_refused`, the two typed reasons billing a17 allows) no
-  longer aborts the run: the partition is recorded as HELD (`receipt.held[]`, a `held` progress line) and the run
+  A BillingError at import that is an operational hold (closed mapping `HOLD_CODES`, keyed by billing's real codes, which carry the `billing.` prefix:
+  `billing.opening_target_not_pristine` -> `target_not_pristine`, `billing.opening_target_changed` ->
+  `import_refused`, the two typed reasons billing allows) no longer aborts the run, under `dual_control` "off" only
+  (under "on" nothing can admit a hold later, so a hold there is a refusal that aborts for a re-plan): the partition is recorded as HELD (`receipt.held[]`, a `held` progress line) and the run
   continues; every other refusal still aborts for a re-plan. The seal takes the clean set plus the sorted hold list
   with one typed reason each (a17 `seal_opening_window` accepts `held_account_ids` + `operational_holds`; the ERP
   seal verifier now requires clean set + hold list == the census population, disjoint, every held account typed).
@@ -222,6 +223,15 @@ app_admin, import every partition and seal as the restricted NOLOGIN `erp_billin
   (`hold_admission` lines, a different kind from `partition`) and budget: the projection reserves `max(H, holds met)
   x h` before the seal and, after it, prices the pending holds at the held cost (>= 34 s, an ESTIMATE) or the slowest
   hold admission MEASURED, whichever is larger, on top of the measured partitions, seal and setup.
+  **Cap:** more holds than the approved H abort the run BEFORE the seal (`held_exceeds_approved_h`), so a plan cannot
+  seal out an unbounded set. Run `admit-holds` BEFORE the F9 revoke of the writer's grants: it writes as the writer.
+  **Held accounts WITH ACTIVITY cannot currently be resolved, and F7 will not pass for them.** Billing a17 and a18
+  admit a held account after the seal only if it is still financially pristine (`opening_hold_post_seal_activity`
+  otherwise), and the two holds the importer can raise (`target_not_pristine`, `target_changed`) both mean activity on
+  the account. `admit-holds` is pristine-only by design: it refuses such an account with the NAMED outcome
+  `hold_unresolvable` (exit 9, `unresolvable[]` in the receipt, never silent) and `status --require-f7` keeps reporting
+  `held_unresolved`. Michael has asked billing for a new route for active held accounts; it is not built and nothing
+  else resolves them here.
   **Two things are not in this change and need a reviewed decision:** (1) the writer's closed grant set does not
   contain `opening_hold_admissions` (SELECT, INSERT), so `admit-holds` refuses (`writer_privileges_not_exact`) until
   that widening is granted by a reviewed migration; `ar_opening_role.HOLD_ADMISSION_PRIVILEGES` names it and
@@ -234,12 +244,16 @@ app_admin, import every partition and seal as the restricted NOLOGIN `erp_billin
   and digests agree, `opening_admission_population_digest` recomputed from the live rows equals the verified seal, and
   EVERY sealed-hold account is resolved by a billing post-seal hold admission (`held_unresolved:<n>` refuses while any
   is open; an admission for an account not on the hold list refuses). The originals are the plan minus the hold list;
-  post-seal admissions are counted separately and never as originals. An exit code, a receipt or the local log is never
-  F7 evidence.
+  post-seal admissions are counted separately and never as originals; each must also carry this plan's hold key
+  (`erp-ar-opening-hold:<plan16>:<account>`) as its import receipt's request identity and a well-formed reviewed
+  disposition digest. An exit code, a receipt or the local log is never F7 evidence.
 - **Recovery.** A window already SEALED in the DB refuses a re-run (`window_already_sealed_run_status`): read it with
   `status --require-f7`. Otherwise re-run the SAME approved plan into a NEW receipt path, passing the approved plan
   receipt with `--plan-file` (a plan rebuilt after imports carries moved cash targets and no longer reproduces the
-  approved sha); committed partitions are skipped after verification.
+  approved sha). `--plan-file` is accepted only for a resume (the window exists) or for `admit-holds`, never on a
+  first apply; every rebuilt field except the per-partition digests and the blockers of committed partitions must equal
+  the approved plan (`plan_drift:<fields>`), and each NEW import re-derives its key-less command digest and requires it
+  to equal the plan's (`partition_digest_differs_from_plan`). Committed partitions are skipped after verification.
 
 Billing owner's a13 answers (paths under Starter `packages/dotmac-billing/src/dotmac_billing/`):
 

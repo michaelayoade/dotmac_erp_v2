@@ -21,7 +21,7 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 import pytest
 import sqlalchemy as sa
 from dotmac_billing import opening_admission_population_digest, opening_lane
-from dotmac_billing.errors import BillingRuleViolation
+from dotmac_billing.errors import BillingConflict, BillingRuleViolation
 from dotmac_billing.opening_window_contracts import OpeningWindowAdmissionV1
 from dotmac_kernel.cache import TenantScope
 from test_ar_opening_apply_scope import KillSwitch, Seams
@@ -769,6 +769,7 @@ BUDGET = [
         ("seal_unverified", 5, "SEALED but UNVERIFIED: run status"),
         ("sealed_holds_pending", 8, "sealed, HOLDS PENDING: run admit-holds"),
         ("holds_resolved", 0, "holds resolved"),
+        ("hold_unresolvable", 9, "HOLD CANNOT BE ADMITTED (account has activity): F7 will not pass"),
     ],
 )
 def test_each_outcome_has_its_own_exit_code_and_word_and_apply_never_prints_done(
@@ -1019,6 +1020,17 @@ class F7World:
         mp.setattr(owq, "get_opening_hold_list", lambda db, scope: self.holds)
         mp.setattr(owq, "get_opening_hold_admissions", lambda db, scope: self.hold_admissions)
         mp.setattr(pause, "admission_rows", lambda db, tenant, window, plan: dict(self.erp))
+        self.hold_identity_override: dict[str, str] = {}
+        mp.setattr(
+            pause,
+            "hold_request_identities",
+            lambda db, ids: {
+                str(a.receipt_id): self.hold_identity_override.get(
+                    str(a.billing_account_id), f"erp-ar-opening-hold:{PLAN[:16]}:{a.billing_account_id}"
+                )
+                for a in self.hold_admissions
+            },
+        )
 
     def seal(self):
         if not self.sealed:
@@ -1113,8 +1125,13 @@ def _hold_world(monkeypatch):
     return w, held
 
 
-def _hold_admission(account, window=WINDOW):
-    return SimpleNamespace(billing_account_id=UUID(account), window_id=window)
+def _hold_admission(account, window=WINDOW, digest="sha256:" + "ab" * 32):
+    return SimpleNamespace(
+        billing_account_id=UUID(account),
+        window_id=window,
+        receipt_id=uuid5(NAMESPACE_URL, "hold-receipt:" + account),
+        disposition=SimpleNamespace(disposition_digest=digest),
+    )
 
 
 def test_l5_f7_waits_while_a_held_item_is_unresolved_and_passes_once_billing_admitted_it(monkeypatch):
@@ -1262,12 +1279,13 @@ def test_status_maps_the_evidence_defect_and_the_f7_gate_to_their_exit_codes(mon
 
 # --- L-5: holds are sealed OUT and admitted AFTER the seal, inside the 10 h ------------------------------------------
 
-HOLD_NOT_PRISTINE = "opening_target_not_pristine"
-HOLD_CHANGED = "opening_target_changed"
+# The REAL billing error classes with their REAL bare codes (a18 service.py:8189, 8214; `.code` adds "billing.").
+HOLD_NOT_PRISTINE = (BillingRuleViolation, "opening_target_not_pristine")
+HOLD_CHANGED = (BillingConflict, "opening_target_changed")
 
 
 def _held_run(monkeypatch, tmp_path, *, budget=None):
-    s = Timed(monkeypatch)
+    s = Timed(monkeypatch, dual="off")  # a hold can only be sealed out where it can later be admitted
     s.hold_on = {"p07": HOLD_NOT_PRISTINE, "p12": HOLD_CHANGED}
     log = tmp_path / "r1.progress"
     receipt = s.run(log, budget=budget or pause.BudgetPolicy(36000, 2, 34.0))
@@ -1296,17 +1314,39 @@ def test_l5_the_budget_reserves_the_held_time_before_the_seal(monkeypatch, tmp_p
     last = receipt["projections"][-1]
     assert last["reason"] == "pre_seal" and last["held_seconds"] == pytest.approx(2 * 34.0)  # an ESTIMATE
     assert last["remaining_units"] == 0  # held partitions are not remaining pre-seal work
-    # more holds than the approved H are still reserved, at the held cost each
-    s2 = Timed(monkeypatch)
-    s2.hold_on = {"p07": HOLD_NOT_PRISTINE, "p12": HOLD_CHANGED, "p20": HOLD_NOT_PRISTINE}
-    r2 = s2.run(tmp_path / "r2.progress", budget=pause.BudgetPolicy(36000, 1, 34.0))
-    assert r2["projections"][-1]["held_seconds"] == pytest.approx(3 * 34.0)
+
+
+def test_a3_1_the_hold_map_is_keyed_by_billings_real_prefixed_codes() -> None:
+    assert set(cli.HOLD_CODES) == {
+        BillingRuleViolation(HOLD_NOT_PRISTINE[1], "x").code,
+        BillingConflict(HOLD_CHANGED[1], "x").code,
+    }
+    assert set(cli.HOLD_CODES) == {"billing.opening_target_not_pristine", "billing.opening_target_changed"}
+    assert BillingRuleViolation("opening_hold_post_seal_activity", "x").code == cli.HOLD_ACTIVITY_CODE
+
+
+def test_a3_2_more_holds_than_the_approved_h_abort_before_the_seal(monkeypatch, tmp_path) -> None:
+    s = Timed(monkeypatch, dual="off")
+    s.hold_on = {"p07": HOLD_NOT_PRISTINE, "p12": HOLD_CHANGED, "p20": HOLD_NOT_PRISTINE}
+    with pytest.raises(cli.OperatorRefusal, match="held_exceeds_approved_h") as raised:
+        s.run(tmp_path / "r1.progress", budget=pause.BudgetPolicy(36000, 2, 34.0))
+    receipt = raised.value.receipt
+    assert receipt["outcome"] == "refused" and receipt["held_exceeds_approved"] == {"held": 3, "approved": 2}
+    assert "seal" not in s.events and s.seals == 0 and receipt["sealed"] is False
+
+
+def test_a3_3_under_dual_control_on_a_hold_is_a_refusal_not_a_seal_out(monkeypatch, tmp_path) -> None:
+    s = Timed(monkeypatch, dual="on")  # an "on" window has no hold-admission route in the ERP (no Approvals adapter)
+    s.hold_on = {"p07": HOLD_NOT_PRISTINE}
+    with pytest.raises(cli.OperatorRefusal, match=r"import_refused:billing\.opening_target_not_pristine") as raised:
+        s.run(tmp_path / "r1.progress", budget=pause.BudgetPolicy(36000, 5, 34.0))
+    assert raised.value.receipt["held"] == [] and "seal" not in s.events and s.seals == 0
 
 
 def test_l5_a_refusal_that_is_not_an_operational_hold_still_aborts_for_a_replan(monkeypatch, tmp_path) -> None:
-    s = Timed(monkeypatch)
-    s.hold_on = {"p03": "opening_manifest_blocked"}  # not in HOLD_CODES
-    with pytest.raises(cli.OperatorRefusal, match="import_refused:opening_manifest_blocked") as raised:
+    s = Timed(monkeypatch, dual="off")
+    s.hold_on = {"p03": (BillingRuleViolation, "opening_manifest_blocked")}  # not in HOLD_CODES
+    with pytest.raises(cli.OperatorRefusal, match=r"import_refused:billing\.opening_manifest_blocked") as raised:
         s.run(tmp_path / "r1.progress", budget=policy(36000))
     assert (
         raised.value.receipt["held"] == [] and "seal" not in s.events and raised.value.receipt["outcome"] == "refused"
@@ -1381,7 +1421,7 @@ def test_l5_over_budget_before_the_holds_pauses_with_zero_admissions_and_is_stic
             tmp_path / "h2.progress", budget=small(36000.0), prior=[log1, tmp_path / "h1.progress"], run_id="h2"
         )
     assert not s.hold_admitted
-    ok = Timed(monkeypatch)
+    ok = Timed(monkeypatch, dual="off")
     ok.hold_on = {"p07": HOLD_NOT_PRISTINE, "p12": HOLD_CHANGED}
     log = tmp_path / "ok1.progress"
     ok.run(log, budget=pause.BudgetPolicy(36000, 2, 34.0))
@@ -1481,3 +1521,113 @@ def test_l5_the_hold_admission_privileges_are_named_but_never_granted_by_this_ch
     }
     assert not any("opening_hold_admissions" in line for line in role.grant_lines(include_projection=True))
     assert not any(t[1].endswith("opening_hold_admissions") for t in role.expected_privileges(include_projection=True))
+
+
+def test_nit_f7_checks_each_hold_admissions_request_identity_and_disposition_digest(monkeypatch):
+    w, held = _hold_world(monkeypatch)
+    w.hold_admissions = (_hold_admission(held),)
+    assert w.problems() == []
+    w.hold_identity_override[held] = f"erp-ar-opening-hold:other:{held}"  # not THIS plan's hold key
+    assert w.problems() == ["hold_request_identity_differs"]
+    w.hold_identity_override.clear()
+    w.hold_admissions = (_hold_admission(held, digest="not-a-digest"),)
+    assert w.problems() == ["hold_disposition_digest_invalid"]
+
+
+# --- A3-2: the admit-holds route is pristine-only; an active held account is NAMED, never silent ---------------------
+
+
+def test_a3_2_a_held_account_with_activity_is_a_named_outcome_and_f7_keeps_refusing(monkeypatch, tmp_path):
+    s, log1, _r = _held_run(monkeypatch, tmp_path)
+    real = s._admit_hold
+
+    def selective(db, *, scope, command, authority):
+        if command.import_command.partition.source_account_key == "p07":
+            raise BillingRuleViolation("opening_hold_post_seal_activity", "held account has activity since the seal")
+        return real(db, scope=scope, command=command, authority=authority)
+
+    monkeypatch.setattr(opening_lane, "admit_held_opening_lane_partition", selective)
+    out = s.run_holds(tmp_path / "h1.progress", budget=pause.BudgetPolicy(36000, 2, 34.0), prior=[log1])
+    assert out["outcome"] == "hold_unresolvable" and pause.EXIT_CODES["hold_unresolvable"] == 9
+    assert [u["partition"] for u in out["unresolvable"]] == ["p07"] and out["unresolvable"][0][
+        "reason"
+    ] == "account_has_activity"
+    assert [h["partition"] for h in out["hold_admitted"]] == ["p12"]  # the pristine one is still admitted
+    assert s.f7_check() == ["held_unresolved:1"]  # F7 does not pass while the active account is unresolved
+    kinds = [r["kind"] for r in lines(tmp_path / "h1.progress")]
+    assert kinds.count("hold_unresolvable") == 1 and kinds.count("hold_admission") == 1
+
+
+def test_a3_2_a_target_that_moved_since_the_plan_is_unresolvable_without_calling_billing(monkeypatch, tmp_path):
+    import dotmac_billing
+
+    s, log1, _r = _held_run(monkeypatch, tmp_path)
+    monkeypatch.setattr(dotmac_billing, "opening_account_command_digest_v2", lambda command: "ee" * 32)
+    out = s.run_holds(tmp_path / "h1.progress", budget=pause.BudgetPolicy(36000, 2, 34.0), prior=[log1])
+    assert out["outcome"] == "hold_unresolvable" and not s.hold_calls and not s.hold_admitted
+    assert {u["reason"] for u in out["unresolvable"]} == {"target_changed_since_plan"}
+
+
+# --- A3-4: the approved plan receipt is for a resume or admit-holds only; each new import re-derives its digest -----
+
+
+def test_a3_4_each_new_import_must_reproduce_the_plans_command_digest(monkeypatch, tmp_path) -> None:
+    import dotmac_billing
+
+    s = Timed(monkeypatch)
+    # the keyed digest (what is stored) stays the plan's; the KEY-LESS one (what the plan bound) now differs
+    monkeypatch.setattr(
+        dotmac_billing, "opening_account_command_digest_v2", lambda c: "dd" * 32 if c.idempotency_key else "ee" * 32
+    )
+    with pytest.raises(cli.OperatorRefusal, match="partition_digest_differs_from_plan") as raised:
+        s.run(tmp_path / "r1.progress", budget=policy(36000))
+    assert not s.imports() and raised.value.receipt["admitted"] == []
+
+
+def _plan_pair():
+    approved = {
+        "plan_sha256": "aa" * 32,
+        "command_digests": {"a": "d1", "b": "d2"},
+        "manifest_fingerprint": FINGERPRINT,
+        "gl_attribution_sha256": "gg",
+        "params": {"cutoff": "2026-11-20"},
+        "variances": [],
+        "manifest_blockers": [],
+        "partition_blockers": [],
+        "preview_ok": True,
+        "dual_control": "off",
+        "budget": {"x": 1},
+    }
+    rebuilt = {**approved, "plan_sha256": "bb" * 32, "command_digests": {"a": "moved", "b": "d2"}, "budget": None}
+    return rebuilt, approved
+
+
+def test_a3_4_the_plan_file_is_only_for_a_resume_or_admit_holds() -> None:
+    rebuilt, approved = _plan_pair()
+    with pytest.raises(cli.OperatorRefusal, match="plan_file_only_for_a_resume"):  # a first apply: no window yet
+        cli._adopt_approved_plan(rebuilt, approved, command="apply", window_exists=False, committed_keys=set())
+    assert (
+        cli._adopt_approved_plan(rebuilt, approved, command="apply", window_exists=True, committed_keys={"a"})
+        is approved
+    )
+    assert cli._adopt_approved_plan(rebuilt, approved, command="admit-holds", window_exists=True, committed_keys=set())
+
+
+@pytest.mark.parametrize(
+    "field", ["gl_attribution_sha256", "params", "manifest_fingerprint", "dual_control", "variances"]
+)
+def test_a3_4_every_rebuilt_field_but_the_digests_must_equal_the_approved_plan(field) -> None:
+    rebuilt, approved = _plan_pair()
+    rebuilt[field] = "different" if field != "variances" else [["v"]]
+    with pytest.raises(cli.OperatorRefusal, match=rf"plan_drift:.*{field}"):
+        cli._adopt_approved_plan(rebuilt, approved, command="apply", window_exists=True, committed_keys={"a"})
+
+
+def test_a3_4_only_the_blockers_of_committed_partitions_are_forgiven() -> None:
+    rebuilt, approved = _plan_pair()
+    rebuilt["partition_blockers"] = [["a", "code", 1]]  # a committed partition's blocker (its target moved)
+    assert cli._adopt_approved_plan(rebuilt, approved, command="apply", window_exists=True, committed_keys={"a"})
+    with pytest.raises(
+        cli.OperatorRefusal, match="plan_drift:partition_blockers"
+    ):  # a NEW blocker on another partition
+        cli._adopt_approved_plan(rebuilt, approved, command="apply", window_exists=True, committed_keys={"z"})

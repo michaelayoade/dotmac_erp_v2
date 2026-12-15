@@ -20,6 +20,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import statistics
 from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass
@@ -46,9 +47,13 @@ EXIT_CODES = {
     # Sealed with the clean set; held partitions are still to be admitted post-seal (`admit-holds`). NOT complete.
     "sealed_holds_pending": 8,
     "holds_resolved": 0,  # `admit-holds`: every sealed hold admitted post-seal and the DB check passed
+    # `admit-holds` met a held account WITH ACTIVITY. Billing a17/a18 admit only a pristine account after the seal, so
+    # it cannot be resolved here and F7 will not pass for it (a new billing route is requested, not built).
+    "hold_unresolvable": 9,
 }
 UNCERTAIN_OUTCOMES = frozenset({"commit_uncertain", "seal_unverified"})
 LABELS = {
+    "hold_unresolvable": "HOLD CANNOT BE ADMITTED (account has activity): F7 will not pass",
     "sealed_holds_pending": "sealed, HOLDS PENDING: run admit-holds",
     "holds_resolved": "holds resolved",
     "seal_unverified": "SEALED but UNVERIFIED: run status",
@@ -469,6 +474,23 @@ def hold_state(db, *, scope) -> dict:
     return {"listed": listed, "admitted": admitted, "admissions": admissions}
 
 
+_DISPOSITION_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+
+
+def hold_request_identities(db, receipt_ids) -> dict[str, str]:
+    """The idempotency key (`request_identity`) each hold admission's import receipt was written under. Billing's
+    hold audit record does not carry it, so it is read from the receipt table the audit row points at."""
+
+    ids = [UUID(str(r)) for r in receipt_ids]
+    if not ids:
+        return {}
+    rows = db.execute(
+        sa.text("SELECT id, request_identity FROM mod_billing.opening_import_receipts WHERE id = ANY(:ids)"),
+        {"ids": ids},
+    )
+    return {str(r[0]): str(r[1]) for r in rows}
+
+
 def f7_problems(
     db,
     *,
@@ -548,6 +570,15 @@ def f7_problems(
         problems.append("hold_admission_not_on_hold_list")
     if any(a.window_id != window_id for a in held["admissions"]):
         problems.append("hold_admission_in_wrong_window")
+    # Each post-seal admission must be THIS plan's hold admission: its import receipt was written under the ERP hold key
+    # for (plan, account), and it carries a well-formed reviewed disposition digest.
+    identities = hold_request_identities(db, [a.receipt_id for a in held["admissions"]])
+    for a in held["admissions"]:
+        wanted = f"erp-ar-opening-hold:{plan_sha256[:16]}:{a.billing_account_id}"
+        if identities.get(str(a.receipt_id)) != wanted:
+            problems.append("hold_request_identity_differs")
+        if _DISPOSITION_DIGEST.fullmatch(str(a.disposition.disposition_digest)) is None:
+            problems.append("hold_disposition_digest_invalid")
     unresolved = listed - held["admitted"]
     if unresolved:
         problems.append(f"held_unresolved:{len(unresolved)}")

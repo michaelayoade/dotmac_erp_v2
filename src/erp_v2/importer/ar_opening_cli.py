@@ -56,7 +56,13 @@ from erp_v2.importer.billing_opening import HEADER_RATE_ROUNDING
 # A BillingError at import that is an OPERATIONAL HOLD (billing a17 `OPERATIONAL_HOLD_REASONS`): the partition is left
 # out of the seal, listed on the sealed hold list with its typed reason, and admitted after the seal (ruling L-5).
 # Closed mapping; every other BillingError still aborts the run for a re-plan.
-HOLD_CODES = {"opening_target_not_pristine": "target_not_pristine", "opening_target_changed": "import_refused"}
+# Keys are billing's REAL codes: `BillingError.code` is `billing.<code>` (a17 and a18 errors.py).
+HOLD_CODES = {
+    "billing.opening_target_not_pristine": "target_not_pristine",
+    "billing.opening_target_changed": "import_refused",
+}
+# What billing's post-seal hold admission raises for an account that has activity (a18 service.py, `admit`).
+HOLD_ACTIVITY_CODE = "billing.opening_hold_post_seal_activity"
 FUNCTIONAL_CURRENCY = "NGN"  # P-4/P-7: non-functional AR is refused until ruled on
 ADDRESS_NOT_RECORDED = "Not recorded in legacy ERP"
 # v1's table is `ar.customer` (model schema "ar"); the legacy reader's search_path does not include it.
@@ -671,6 +677,18 @@ def _apply_opening(
                     )
                     from dotmac_billing import opening_account_command_digest_v2
 
+                    # The plan bound each partition's command digest at approval (built WITHOUT an idempotency key).
+                    # Re-derive it now from the live target: a different digest means the partition (or its target)
+                    # moved since approval, so this import is not the approved one.
+                    plain = opening_account_command_digest_v2(
+                        assembly.command(
+                            partition,
+                            target=target,
+                            migration_authority_ref=authority.migration_authority_ref,
+                            occurred_at=occurred_at,
+                        )
+                    )
+                    _require(plan["command_digests"].get(account) == plain, "partition_digest_differs_from_plan")
                     digest = opening_account_command_digest_v2(command)
                     db.execute(sa.text(f"SET LOCAL ROLE {WRITER_ROLE}"))
                     result = import_opening_lane_partition(db, scope=scope, command=command, authority=authority)
@@ -716,7 +734,9 @@ def _apply_opening(
                     work_done = True
                 # The block exited cleanly: the transaction COMMITTED. Only now is the partition evidence.
             except BillingError as exc:
-                if not work_done and exc.code in HOLD_CODES:
+                # Only under dual_control "off" can a hold be admitted later (an "on" window needs an Approvals port the
+                # ERP does not have), so under "on" a hold is a refusal that aborts for a re-plan (A3-3).
+                if not work_done and exc.code in HOLD_CODES and wanted == "off":
                     # An operational hold: this partition's own transaction rolled back, nothing was admitted. It is
                     # recorded as HELD and the run continues; it seals OUT and is admitted after the seal (L-5).
                     held[account] = {
@@ -724,6 +744,12 @@ def _apply_opening(
                         "reason_code": HOLD_CODES[exc.code],
                         "code": exc.code,
                     }
+                    # Cap (A3-2): more holds than the approved H is a plan that no longer matches the approval. Abort
+                    # BEFORE the seal rather than seal out an unbounded set.
+                    if budget is not None and len(held) > budget.held_count:
+                        receipt["aborted"] = {"partition": partition.source_account_key, "code": exc.code}
+                        receipt["held_exceeds_approved"] = {"held": len(held), "approved": budget.held_count}
+                        raise OperatorRefusal("held_exceeds_approved_h") from exc
                     receipt["held"].append({"account_id": account, **held[account]})
                     receipt["in_flight"] = None
                     emit({"kind": "held", "account_id": account, **held[account]})
@@ -868,6 +894,10 @@ def _in_flight_failed(receipt: dict, work_done: bool, exc: BaseException) -> Non
 # --- admit-holds: the post-seal admission of the sealed hold list (ruling L-5) -------------------------------------
 
 
+class _HoldUnresolvable(Exception):
+    """The held account's target moved since the plan was approved: it has activity and is not admissible."""
+
+
 def admit_holds(engine, **kwargs) -> dict:
     """Admit every partition on the SEALED hold list through billing a17's post-seal hold path, one per transaction.
 
@@ -876,7 +906,7 @@ def admit_holds(engine, **kwargs) -> dict:
     DATABASE (Billing's hold admissions) is the truth for what is already admitted. Post-seal admissions are counted
     separately from the originals and never added to the sealed population."""
 
-    receipt: dict = {"kind": "ar-opening-admit-holds", "hold_admitted": [], "in_flight": None}
+    receipt: dict = {"kind": "ar-opening-admit-holds", "hold_admitted": [], "unresolvable": [], "in_flight": None}
     try:
         return _admit_holds(engine, receipt=receipt, **kwargs)
     except OperatorRefusal as exc:
@@ -1040,6 +1070,18 @@ def _admit_holds(
                         occurred_at=occurred_at,
                         idempotency_key=f"erp-ar-opening-hold:{approved_plan_sha256[:16]}:{partition.account_id}",
                     )
+                    from dotmac_billing import opening_account_command_digest_v2
+
+                    plain = opening_account_command_digest_v2(
+                        assembly.command(
+                            partition,
+                            target=target,
+                            migration_authority_ref=authority.migration_authority_ref,
+                            occurred_at=occurred_at,
+                        )
+                    )
+                    if plan["command_digests"].get(account) != plain:  # the target moved since approval: activity
+                        raise _HoldUnresolvable
                     disposition = dispositions[account]
                     command = AdmitHeldOpeningAccountV2(
                         scope=scope,
@@ -1056,10 +1098,22 @@ def _admit_holds(
                     result = admit_held_opening_lane_partition(db, scope=scope, command=command, authority=authority)
                     db.execute(sa.text("RESET ROLE"))
                     work_done = True
-            except BillingError as exc:
+            except (_HoldUnresolvable, BillingError) as exc:
+                code = getattr(exc, "code", None)
+                if isinstance(exc, _HoldUnresolvable) or (not work_done and code == HOLD_ACTIVITY_CODE):
+                    # Billing admits only a PRISTINE account after the seal; this one has activity, so it can NOT be
+                    # resolved on this route. Named, recorded, never silent; the others are still attempted.
+                    reason = (
+                        "target_changed_since_plan" if isinstance(exc, _HoldUnresolvable) else "account_has_activity"
+                    )
+                    entry = {"partition": partition.source_account_key, "account_id": account, "reason": reason}
+                    receipt["unresolvable"].append(entry)
+                    receipt["in_flight"] = None
+                    emit({"kind": "hold_unresolvable", **entry})
+                    continue
                 _in_flight_failed(receipt, work_done, exc)
-                receipt["aborted"] = {"partition": partition.source_account_key, "code": exc.code}
-                raise OperatorRefusal(f"hold_admission_refused:{exc.code}") from exc
+                receipt["aborted"] = {"partition": partition.source_account_key, "code": code}
+                raise OperatorRefusal(f"hold_admission_refused:{code}") from exc
             except Exception as exc:
                 _in_flight_failed(receipt, work_done, exc)
                 raise
@@ -1081,6 +1135,9 @@ def _admit_holds(
                     "duration_seconds": seconds,
                 }
             )
+    if receipt["unresolvable"]:  # a NAMED outcome: held accounts with activity cannot be admitted; F7 will not pass
+        receipt["outcome"] = "hold_unresolvable"
+        return receipt
     try:
         with Session(engine) as db, db.begin():
             _set_tenant(db, scope.tenant_id)
@@ -1374,7 +1431,24 @@ def _run_inner(args, progress, run_started: float) -> dict:
         if args.command in ("apply", "admit-holds") and args.plan_file is not None:
             # A plan REBUILT after partitions were imported carries moved cash targets, so its command digests (and
             # sha) differ from the approved ones. A resume and the post-seal step run the APPROVED plan receipt.
-            plan = _load_plan(args.plan_file, args.approved_plan_sha256)
+            approved_plan = _load_plan(args.plan_file, args.approved_plan_sha256)
+            window_id = pause.window_id_for(args.approved_plan_sha256)
+            by_account = {str(p.account_id): p.source_account_key for p in assembly.partitions()}
+            with Session(engine) as db, db.begin():
+                _set_tenant(db, tenant)
+                from dotmac_billing import get_opening_window
+
+                window_exists = get_opening_window(db, scope=scope) is not None
+                done_accounts = set(pause.admission_rows(db, tenant, window_id, args.approved_plan_sha256))
+                if window_exists:
+                    done_accounts |= pause.hold_state(db, scope=scope)["admitted"]
+            plan = _adopt_approved_plan(
+                plan,
+                approved_plan,
+                command=args.command,
+                window_exists=window_exists,
+                committed_keys={by_account[a] for a in done_accounts if a in by_account},
+            )
         if args.command == "plan":
             if args.budget_seconds is not None and args.held_count is not None and args.held_cost_seconds is not None:
                 plan["budget"] = _budget_policy(args, bound=False).receipt()  # the token Michael's go approves
@@ -1423,6 +1497,38 @@ def _run_inner(args, progress, run_started: float) -> dict:
         )
     finally:
         engine.dispose()
+
+
+# Fields of a rebuilt plan that legitimately differ once partitions were imported: the per-partition command digests
+# (their cash target moved) and everything derived from them, the blockers of those partitions, and the printed token.
+_PLAN_AFTER_IMPORT = frozenset({"command_digests", "plan_sha256", "partition_blockers", "preview_ok", "budget"})
+
+
+def _adopt_approved_plan(rebuilt: dict, approved: dict, *, command: str, window_exists: bool, committed_keys) -> dict:
+    """Use the APPROVED plan receipt for a resume or for `admit-holds`, and nothing else (A3-4).
+
+    Refused on a first apply (no window yet): there the rebuilt plan must reproduce the approved sha itself, which is
+    the live blocker preview and the "targets unchanged since approval" check. On a resume every rebuilt field must
+    equal the approved one, except the per-partition digests (their targets moved) and the blockers of committed
+    partitions; each NEW import then re-derives its own digest against the approved one."""
+
+    _require(command == "admit-holds" or window_exists, "plan_file_only_for_a_resume")
+
+    def norm(value):
+        return json.loads(json.dumps(value, sort_keys=True, default=str))
+
+    drift = sorted(
+        k for k in {*rebuilt, *approved} - _PLAN_AFTER_IMPORT if norm(rebuilt.get(k)) != norm(approved.get(k))
+    )
+
+    def open_blockers(plan: dict) -> list:
+        return [list(b) for b in norm(plan.get("partition_blockers", [])) if b[0] not in committed_keys]
+
+    if open_blockers(rebuilt) != open_blockers(approved):
+        drift.append("partition_blockers")
+    _require(not drift, "plan_drift:" + ",".join(sorted(drift)))
+    _require(not rebuilt.get("manifest_blockers") and not open_blockers(rebuilt), "plan_has_blockers")
+    return approved
 
 
 def _hold_dispositions(args) -> dict:
