@@ -16,12 +16,37 @@ legacy census and released module models. Same reading rules as mapping-wave2.md
 - residue (15): approval_status, collectability_assessment, consideration_payable, contract_name, currency_code, financing_rate, has_commercial_substance, is_enforceable, modification_history, noncash_consideration, organization_id, significant_financing, terms_and_conditions, total_contract_value, variable_consideration
 
 ## public.quote -> mod_sales.quotes
-- executable: True; mapped: 16; missing: none
-- residue (17): contact_email, contact_name, converted_at, converted_to_invoice_id, converted_to_so_id, customer_id, exchange_rate, internal_notes, payment_terms_id, quote_date, quote_number, reference, rejection_reason, sent_by, terms_and_conditions, updated_by, viewed_at
+- executable: True; mapped: 14; lookups: status (quote_status_by_legacy), lead_id, authored_by_label, tax_rate; constants: authored_by_kind, accepted_at (NULL)
+- residue (19): accepted_at, contact_email, contact_name, converted_at, converted_to_invoice_id, converted_to_so_id, customer_id, exchange_rate, internal_notes, payment_terms_id, quote_date, quote_number, reference, rejection_reason, sent_by, status, terms_and_conditions, updated_by, viewed_at
+- status (ruling 2026-12-15, "Open quotes move, closed kept as records"): closed total map `quote_status_by_legacy`
+  keyed on quote id (`importer/legacy_quotes.py`). Counts above are for the regenerated spec; regenerate this file
+  from the code when the destination models move.
+
+  | v1 status | outcome |
+  |---|---|
+  | DRAFT, SENT, REJECTED, EXPIRED | land as lowercase draft, sent, rejected, expired |
+  | VIEWED | lands as sent (`viewed_at` stays residue evidence) |
+  | ACCEPTED (no converted_to_invoice_id / converted_to_so_id) | named refusal `legacy_quote_accepted_unconverted_evidence_only` (the census of live accepted-but-unconverted quotes; re-quoting them is a later business step, not built here) |
+  | ACCEPTED (converted ids set) | named refusal `legacy_quote_accepted_converted_evidence_only` |
+  | CONVERTED | named refusal `legacy_quote_converted_evidence_only` |
+  | VOID | named refusal `legacy_quote_void_evidence_only` |
+  | anything else, or NULL | named refusal `legacy_quote_status_unknown` (never passed through) |
+
+  Refusals are `transform_queue:<reason>` exceptions, itemised by key in the existing exception evidence. No
+  accepted_at / accepted_by_* / accepted_event_id / snapshot / handoff value is ever written (accepted_at is a NULL
+  constant; the rest have no source). Reconciliation: rows read = rows written + named refusals
+  (`legacy_quotes.reconcile`). `complete` stays false while refusals exist, like the other by-design families.
+  `ar.sales_order` has no pairing; `converted_to_so_id` is evidence only (separate ruling needed).
 
 ## public.quote_line -> mod_sales.quote_lines
-- executable: True; mapped: 9; missing: none
+- executable: True; mapped: 9; rewrites: quote_id (quote_line_parent); computed: gross_amount
 - residue (7): cost_center_id, discount_percent, item_code, project_id, revenue_account_id, tax_code_id, unit_of_measure
+- Lines of refused quotes are named refusals `transform_queue:legacy_quote_line_of_<quote reason>` (via the
+  `quote_line_parent` rewrite map), so they never land as orphan foreign-key failures.
+
+> **Transform hash and plan change.** The quotes and quote_lines specs (lookups, constants, rewrites) and the enrolment map set
+> changed, so the transform hash and any generated import plan differ from before. Rehearsal plans made against
+> earlier revisions must be regenerated; do not reuse them.
 
 ## GENERATED / command-import destinations
 - mod_billing.settlement_earmarks: COMMAND-IMPORT: legacy invoice/invoice_line/customer_payment enter via opening-window commands (opening receivables/cash/discharges), never 

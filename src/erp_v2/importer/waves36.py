@@ -728,14 +728,21 @@ WAVE4_PAIRINGS: Final[tuple[Pairing, ...]] = (
             "notes": "customer_notes",
             "authored_by_opaque_id": "created_by",
         },
-        constants={"authored_by_kind": "user"},
+        # accepted_at is pinned NULL: no accepted_* field is ever written (closed quotes never land, open quotes
+        # carry no acceptance); the other accepted_* columns have no source and stay unmapped.
+        constants={"authored_by_kind": "user", "accepted_at": None},
         sub_customer_ref=SubCustomerRef("customer_id"),
         lookups={
+            # first, so a refused status is the named refusal (the executor stops at the first refusal)
+            "status": ("quote_status_by_legacy", "id", "status"),
             "lead_id": ("quote_lead", "id", "lead_id"),
             "authored_by_label": ("user_label", "authored_by_opaque_id", "label"),
             "tax_rate": ("quote_tax_rate", "id", "tax_rate"),
         },
-        note="lead_id resolves to the enrolment-minted per-customer lead; "
+        note="status: closed total map (importer/legacy_quotes.py, ruling 2026-12-15): DRAFT/SENT/REJECTED/EXPIRED "
+        "land lowercase, VIEWED lands sent; ACCEPTED/CONVERTED/VOID are named refusals kept as evidence, never "
+        "imported, no accepted_*/snapshot/handoff field synthesised; unknown status refused by name. "
+        "lead_id resolves to the enrolment-minted per-customer lead; "
         "authored_by_kind is the declared enrolment value for legacy user "
         "authors, label from the legacy credential username. tax_rate "
         "resolves only for single-rate quotes (legacy fraction x100 to "
@@ -745,10 +752,12 @@ WAVE4_PAIRINGS: Final[tuple[Pairing, ...]] = (
         "mod_sales.quote_lines",
         "public.quote_line",
         renames={"position": "line_number", "amount": "line_total"},
+        fk_rewrites={"quote_id": "quote_line_parent"},
         computed={"gross_amount": "mul:quantity:unit_price"},
         sub_customer_ref=SubCustomerRef("quote_id", via_table="quote", via_key="quote_id", via_customer="customer_id"),
         note="gross_amount computes as quantity x unit_price (exact "
-        "Decimal); rehearsal parity-checks amount+discount against it",
+        "Decimal); rehearsal parity-checks amount+discount against it. quote_id rewrites through "
+        "quote_line_parent: lines of refused quotes are named refusals (legacy_quote_line_of_*), not FK failures",
     ),
     *_generated(
         "mod_sales",
