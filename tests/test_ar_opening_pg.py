@@ -416,17 +416,33 @@ def test_removing_any_one_provision_grant_is_named_before_any_write(engine):
                     c.exec_driver_sql(_grant_sql(*grant, "GRANT"))
 
 
-def test_variances_are_listed_sha_bound_and_apply_proceeds_without_any_env_switch(engine):
+def test_p1_a_listed_variance_is_reported_unresolved_and_the_plan_is_not_ok(engine):
+    from erp_v2.importer.ar_opening_cli import classify_variances
+
+    w = _world(engine, variance=True)
+    plan, _oid = _plan(engine, w)
+    assert plan["preview_ok"] is True  # `preview_ok` keeps its meaning: blockers only
+    assert len(plan["variances"]) == 1 and plan["unresolved_variances"] == classify_variances(plan["variances"])
+    assert plan["unresolved_variances"][0]["kind"] in {"emits_v6", "memo_or_batch"}
+    assert plan["plan_ok"] is False
+    clean = _world(engine)
+    plan, _oid = _plan(engine, clean)
+    assert plan["variances"] == [] and plan["unresolved_variances"] == [] and plan["plan_ok"] is True
+
+
+def test_p2_a_listed_variance_refuses_apply_before_the_first_write(engine):
     w = _world(engine, variance=True)
     plan, oid = _plan(engine, w)
-    assert plan["preview_ok"]
-    receipt = _apply(engine, w, plan, oid)  # only ERP_AR_OPENING_APPLY: no allow-variances switch exists
-    assert receipt["sealed"] and receipt["variances"] == plan["variances"]
-    with Session(engine) as db:  # recorded by billing at the seal; recognised/confirmed post-flip, not in this run
-        count = db.execute(
-            sa.text("SELECT count(*) FROM mod_billing.opening_variances WHERE tenant_id = :t"), {"t": w.tenant}
-        ).scalar()
-        assert count == 1
+    assert plan["preview_ok"] and plan["variances"]
+    with pytest.raises(OperatorRefusal, match="opening_variances_unresolved") as refused:
+        _apply(engine, w, plan, oid)  # only ERP_AR_OPENING_APPLY: no allow-variances switch exists
+    assert refused.value.receipt["outcome"] == "refused" and refused.value.receipt["admitted"] == []
+    with Session(engine) as db, db.begin():  # no window, no admission, no variance, no V6: nothing was written
+        db.execute(sa.text("SELECT set_config('app.current_tenant', :t, true)"), {"t": str(w.tenant)})
+        assert get_opening_window(db, scope=w.scope) is None
+        for table in ("public.erp_ar_opening_admissions", "mod_billing.opening_variances"):
+            count_sql = f"SELECT count(*) FROM {table} WHERE tenant_id = :t"  # noqa: S608  (literal table names above)
+            assert db.scalar(sa.text(count_sql), {"t": w.tenant}) == 0
 
 
 def test_admission_receipts_are_immutable(engine):

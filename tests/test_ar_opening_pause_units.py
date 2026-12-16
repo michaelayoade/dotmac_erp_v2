@@ -1004,6 +1004,8 @@ class F7World:
         self.sealed = True
         self.holds: tuple = ()
         self.hold_admissions: tuple = ()
+        self.refused_v6: list[dict] = []  # the mapper's REFUSED V6 rows (C3/C4)
+        self.evidence_override: dict[str, dict] | None = None  # None = the honest evidence of the hold admissions
         self.seal_digest: str | None = None  # None = the honest digest of the live rows
         self.seal_count: int | None = None
         import dotmac_billing
@@ -1020,6 +1022,8 @@ class F7World:
         mp.setattr(owq, "get_opening_hold_list", lambda db, scope: self.holds)
         mp.setattr(owq, "get_opening_hold_admissions", lambda db, scope: self.hold_admissions)
         mp.setattr(pause, "admission_rows", lambda db, tenant, window, plan: dict(self.erp))
+        mp.setattr(pause, "refused_v6_rows", lambda db, tenant: list(self.refused_v6))
+        mp.setattr(pause, "held_evidence_rows", lambda db, tenant, window: self.evidence())
         self.hold_identity_override: dict[str, str] = {}
         mp.setattr(
             pause,
@@ -1032,6 +1036,12 @@ class F7World:
             },
         )
 
+    def evidence(self) -> dict[str, dict]:
+        """The ERP held-evidence rows: honest (one per Billing hold admission) unless a test stages its own."""
+        if self.evidence_override is not None:
+            return {a: dict(r) for a, r in self.evidence_override.items()}
+        return {str(a.billing_account_id): honest_evidence(a) for a in self.hold_admissions}
+
     def seal(self):
         if not self.sealed:
             return None
@@ -1042,7 +1052,9 @@ class F7World:
             command=SimpleNamespace(held_account_ids=self.holds),
         )
 
-    def problems(self, plan_accounts=None, receipt_digest=None):
+    def problems(self, plan_accounts=None, receipt_digest=None, **extra):
+        extra.setdefault("plan_variances", [])
+        extra.setdefault("plan_command_digests", {a: DIGEST for a in self.accounts})
         return pause.f7_problems(
             None,
             scope=TENANT_SCOPE,
@@ -1050,6 +1062,7 @@ class F7World:
             plan_accounts=self.accounts if plan_accounts is None else plan_accounts,
             manifest_fingerprint=FINGERPRINT,
             receipt_seal_digest=receipt_digest,
+            **extra,
         )
 
 
@@ -1125,11 +1138,34 @@ def _hold_world(monkeypatch):
     return w, held
 
 
+def honest_evidence(admission, **over) -> dict:
+    """The ERP evidence row `admit-holds` writes for a Billing hold admission (C5), field for field."""
+    row = {
+        "billing_account_id": str(admission.billing_account_id),
+        "billing_receipt_id": str(admission.receipt_id),
+        "posting_group_id": str(uuid5(NAMESPACE_URL, "hold-group:" + str(admission.billing_account_id))),
+        "window_id": str(WINDOW),
+        "plan_sha256": PLAN,
+        "census_sha256": "ee" * 32,
+        "snapshot_sha256": "11" * 32,
+        "manifest_fingerprint": FINGERPRINT,
+        "plan_command_digest": DIGEST,
+        "command_digest": "ff" * 32,
+        "disposition_digest": str(admission.disposition.disposition_digest),
+        "source_account_key": "held-key",
+        "currency": "NGN",
+        "receivable_minor": 1000,
+        "credit_minor": 10,
+    }
+    return {**row, **over}
+
+
 def _hold_admission(account, window=WINDOW, digest="sha256:" + "ab" * 32):
     return SimpleNamespace(
         billing_account_id=UUID(account),
         window_id=window,
         receipt_id=uuid5(NAMESPACE_URL, "hold-receipt:" + account),
+        import_command_digest="ff" * 32,
         disposition=SimpleNamespace(disposition_digest=digest),
     )
 
@@ -1174,7 +1210,13 @@ def _reconcile(monkeypatch, in_db, in_log, f7=("window_unsealed",)):
     monkeypatch.setattr(pause, "f7_problems", lambda *a, **k: list(f7))
     scope = type("S", (), {"tenant_id": None})()
     return pause.reconcile(
-        None, scope=scope, plan_sha256=PLAN, plan_accounts=[], log_entries=[{"account_id": a} for a in in_log]
+        None,
+        scope=scope,
+        plan_sha256=PLAN,
+        plan_accounts=[],
+        log_entries=[{"account_id": a} for a in in_log],
+        plan_variances=[],
+        plan_command_digests={},
     )
 
 
@@ -1272,7 +1314,8 @@ def test_status_maps_the_evidence_defect_and_the_f7_gate_to_their_exit_codes(mon
         ({"evidence_defect": False, "f7_ready": True}, ["--require-f7"], 0),
     ):
         monkeypatch.setenv("MIGRATION_DATABASE_URL", "postgresql://u@h.invalid/d")  # documentation host
-        monkeypatch.setattr(pause, "reconcile", lambda db, _r=report, **k: _r)
+        monkeypatch.setattr(pause, "reconcile", lambda db, _r=report, **k: dict(_r))
+        monkeypatch.setattr(pause, "refused_v6_rows", lambda db, tenant: [])
         assert cli.main([*base, *extra]) == want
     capsys.readouterr()
 

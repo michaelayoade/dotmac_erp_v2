@@ -490,7 +490,7 @@ def test_migration_revision_and_chain():
     from erp_v2.migrations.versions import e2_0028_migration_ledger as successor
 
     assert successor.down_revision == "e2_0027_held_draft_decisions"  # B-9 chains after this one
-    assert "e2_0039_ar_opening_writer_a17" in EXPECTED_HEADS  # current assembly head
+    assert "e2_0041_ar_hold_admissions" in EXPECTED_HEADS  # current assembly head
     assert "e2_0027_held_draft_decisions" not in EXPECTED_HEADS
     assert "e2_0028_migration_ledger" not in EXPECTED_HEADS
     assert "e2_0026_admission_reviews" not in EXPECTED_HEADS

@@ -158,23 +158,28 @@ class A13Billing:
     def account_positions(self, db: Session) -> Mapping[tuple[str, str], Position]:
         """Per (legacy customer key, currency): the CURRENT position of every admitted AR-opening account, read from
         billing (READ COMMITTED, read-write: ``get_current_receivable_position`` locks the account row; the caller
-        rolls back). The partitions are the ``ar_opening_admissions`` rows of the SEALED window; a row on another
-        window, a duplicate key, an incomplete position or a billing refusal refuses (never a zero)."""
+        rolls back). The partitions are the ``ar_opening_admissions`` rows of the SEALED window plus the disjoint
+        held-admission evidence rows (``ar_opening_hold_admissions``); a row on another window, a duplicate key, an
+        account in both populations, an incomplete position or a billing refusal refuses (never a zero)."""
         from dotmac_billing import GetCurrentReceivablePositionV1, get_current_receivable_position
         from dotmac_billing.errors import BillingError
         from dotmac_kernel.money import Currency
 
-        from erp_v2.importer.ar_opening_models import ArOpeningAdmission
+        from erp_v2.importer.ar_opening_models import ArOpeningAdmission, ArOpeningHoldAdmission
 
         scope = self._scope(db)
         window = self._window(db, scope, None)
-        rows = list(
-            db.scalars(
-                sa_select(ArOpeningAdmission)
-                .where(ArOpeningAdmission.tenant_id == scope.tenant_id)
-                .order_by(ArOpeningAdmission.source_account_key, ArOpeningAdmission.currency)
-            )
+        # TWO disjoint populations (C6): the originals and the held accounts Billing admitted after the seal (their
+        # ERP evidence rows). Both are read; an account or key in both is refused, never summed twice.
+        originals = list(
+            db.scalars(sa_select(ArOpeningAdmission).where(ArOpeningAdmission.tenant_id == scope.tenant_id))
         )
+        held = list(
+            db.scalars(sa_select(ArOpeningHoldAdmission).where(ArOpeningHoldAdmission.tenant_id == scope.tenant_id))
+        )
+        if {r.billing_account_id for r in originals} & {r.billing_account_id for r in held}:
+            return refuse("admission_in_both_populations")
+        rows = sorted([*originals, *held], key=lambda r: (r.source_account_key, r.currency))
         seen: set[tuple[str, str]] = set()
         for row in rows:  # structural refusals first, before any billing read
             if str(row.window_id) != str(window.window_id):
@@ -208,6 +213,19 @@ class A13Billing:
                 prepaid_funding_minor=_minor(position.prepaid_funding.amount),
             )
         return out
+
+    def held_account_ids(self, db: Session) -> frozenset[str]:
+        """The sealed hold list: the exported ``get_opening_window_seal(...).command.held_account_ids`` (empty before
+        the seal), the accounts that must each have an ERP held-admission evidence row (C6 ``held_unresolved``)."""
+        from dotmac_billing import get_opening_window_seal
+        from dotmac_billing.errors import BillingError
+
+        scope = self._scope(db)
+        try:
+            seal = get_opening_window_seal(db, scope=scope)
+        except BillingError as exc:
+            return refuse("billing_hold_list_unavailable", str(getattr(exc, "code", "billing_refused")))
+        return frozenset() if seal is None else frozenset(str(a) for a in seal.command.held_account_ids)
 
     def window_manifest_fingerprint(self, db: Session, window_id: str) -> str:
         """The sealed billing window's bound manifest fingerprint (a missing, different or unsealed window refuses)."""

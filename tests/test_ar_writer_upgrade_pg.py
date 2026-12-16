@@ -62,12 +62,12 @@ def test_upgrade_old_erp_head_adds_exactly_projection_select_insert(engine, old_
     assert ("table", "mod_billing.accounting_facts", "INSERT") in before
     assert not before & PROJECTION
 
-    command.upgrade(old_erp, "heads")
+    command.upgrade(old_erp, NEW_HEAD)  # e2_0039 itself; later heads (e2_0041) are a separate table-only step
 
     assert NEW_HEAD in _heads(engine)
     assert OLD_HEAD not in _heads(engine)
     assert _privileges(engine) == before | PROJECTION
-    # A repeated upgrade must not broaden anything further.
+    # A repeated upgrade, now through every later head, must not broaden anything further.
     command.upgrade(old_erp, "heads")
     assert _privileges(engine) == before | PROJECTION
 
@@ -88,7 +88,7 @@ def test_upgrade_never_regrants_a_closed_writer(engine, old_erp, all_inserts):
     closed = _privileges(engine)
     assert closed == before - revoked
 
-    command.upgrade(old_erp, "heads")
+    command.upgrade(old_erp, NEW_HEAD)
 
     assert NEW_HEAD in _heads(engine)
     assert _privileges(engine) == closed

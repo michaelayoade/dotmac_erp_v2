@@ -90,6 +90,8 @@ class FakeSession:
                 raise seams.hold_commit_error
             account, receipt = seams.hold_pending
             seams.hold_admitted[account] = receipt
+            if seams.hold_insert is not None:  # the evidence row commits WITH the admission, never alone
+                seams.hold_evidence[account] = seams.hold_insert
             return False
         if key == "__seal__":  # the seal's own transaction
             if seams.seal_commit_error is not None:
@@ -103,7 +105,9 @@ class FakeSession:
     def begin(self):
         return self
 
-    def execute(self, *args, **kwargs):
+    def execute(self, statement=None, params=None, *args, **kwargs):
+        if statement is not None and "erp_ar_opening_hold_admissions" in str(statement):
+            self.seams.hold_insert = dict(params or {})  # the ERP evidence row, in the hold admission's transaction
         return None
 
     def scalar(self, *args, **kwargs):
@@ -131,6 +135,10 @@ class Seams:
         self.hold_admitted: dict[str, str] = {}  # account -> receipt: the fake database's post-seal hold admissions
         self.hold_pending: tuple[str, str] | None = None
         self.hold_commit_error: BaseException | None = None
+        self.plan_extra: dict = {}
+        self.hold_insert: dict | None = None  # the ERP hold-evidence INSERT of the open hold transaction
+        self.hold_evidence: dict[str, dict] = {}  # account -> the evidence row the fake database COMMITTED
+        self.hold_evidence_override: dict[str, dict] = {}  # account -> a conflicting row an ON CONFLICT hit left
         self.hold_calls: list = []
         self.kill_on: str | None = None  # raise a BaseException (a kill) while importing this partition
         self.events: list = []
@@ -156,7 +164,16 @@ class Seams:
             scope=SimpleNamespace(tenant_id=TENANT),
             census=SimpleNamespace(sha256=CENSUS, snapshot_sha256="11" * 32),
             fingerprint=lambda: FINGERPRINT,
-            manifest=lambda: SimpleNamespace(),
+            manifest=lambda: SimpleNamespace(
+                controls=[
+                    SimpleNamespace(
+                        partition=SimpleNamespace(source_account_key=p.source_account_key, currency=p.currency),
+                        collectible_receivable_minor=1000 + i,
+                        available_cash_credit_minor=10 + i,
+                    )
+                    for i, p in enumerate(self.partitions)
+                ]
+            ),
             partitions=lambda: list(self.partitions),
             command=lambda partition, **kw: SimpleNamespace(
                 partition=partition, idempotency_key=kw.get("idempotency_key")
@@ -169,6 +186,7 @@ class Seams:
         mp.setattr(pause, "admission_rows", lambda db, tenant, window, plan: dict(self.persisted_rows(committed=True)))
         mp.setattr(pause, "count_admissions", lambda db, tenant, window, plan: len(self.committed))
         mp.setattr(pause, "persisted_admission", lambda db, tenant, account: self.persisted_for(account))
+        mp.setattr(pause, "persisted_hold_evidence", lambda db, tenant, account: self.persisted_hold_for(account))
         mp.setattr(pause, "f7_problems", self.f7_check)
         mp.setattr(dotmac_billing, "get_opening_window_seal", lambda db, scope: object() if self.seals else None)
         mp.setattr(role_guard, "preflight", lambda *a, **k: None)
@@ -212,6 +230,16 @@ class Seams:
 
     def persisted_rows(self, committed: bool):
         return {a: self.last[a] for a in self.committed if a in self.last}
+
+    def persisted_hold_for(self, account):
+        """What `persisted_hold_evidence` reads back: a conflicting row if one is staged, else this transaction's own
+        INSERT as the database would hold it (UUIDs as text)."""
+        if str(account) in self.hold_evidence_override:
+            return self.hold_evidence_override[str(account)]
+        row = self.hold_insert
+        if row is None or str(row.get("billing_account_id")) != str(account):
+            return None
+        return {k: (str(v) if isinstance(v, UUID) else v) for k, v in row.items() if k in pause.HOLD_EVIDENCE_COLUMNS}
 
     def persisted_for(self, account):
         key = self.committed.get(str(account)) or self.current
@@ -271,6 +299,7 @@ class Seams:
         imported = command.import_command
         key = imported.partition.source_account_key
         self.current = "__hold__"
+        self.hold_insert = None
         self.events.append(f"hold:{key}")
         self.hold_calls.append(command)
         account = str(imported.partition.account_id)
@@ -292,6 +321,7 @@ class Seams:
             "dual_control": self.dual,
             "command_digests": self.digests,
             "gl_attribution_sha256": "",
+            **self.plan_extra,  # a test's own plan fields (a listed variance, `plan_ok`)
         }
 
     def admit(self, dispositions=None, maker_ref="maker-1", **extra):
@@ -319,16 +349,7 @@ class Seams:
         return sorted(str(a) for a in self.sealed_command.held_account_ids) if self.sealed_command else []
 
     def apply(self, **extra):
-        plan = {
-            "plan_sha256": self.plan_hash,
-            "census_sha256": CENSUS,
-            "manifest_fingerprint": FINGERPRINT,
-            "preview_ok": True,
-            "variances": [],
-            "dual_control": self.dual,
-            "command_digests": self.digests,
-            "gl_attribution_sha256": "",
-        }
+        plan = self.plan()
         return cli.apply_opening(
             object(),
             assembly=self.assembly,

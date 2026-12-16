@@ -146,3 +146,24 @@ def test_b10_main_refuses_a_missing_or_offsetless_timestamp_before_any_receipt(t
     with pytest.raises(SystemExit):
         cli.main(naive)
     assert not (tmp_path / "r.json").exists()
+
+
+@pytest.mark.parametrize(
+    ("preview_ok", "unresolved", "want", "why"),
+    [(True, [], 0, None), (False, [], 3, None), (True, [{"kind": "memo_or_batch"}], 3, "opening_variances_unresolved")],
+    ids=["clean", "blockers", "unresolved-variance"],
+)
+def test_c1_plan_exits_3_when_plan_ok_is_false_and_says_why(
+    tmp_path, monkeypatch, capsys, preview_ok, unresolved, want, why
+) -> None:
+    plan = {
+        "preview_ok": preview_ok,
+        "unresolved_variances": unresolved,
+        "plan_ok": preview_ok and not unresolved,
+    }
+    monkeypatch.setattr(cli, "_run", lambda args: dict(plan))
+    argv = _argv("plan", tmp_path, "--migration-authority-ref", "ref", "--source-authority-ref", "ref")
+    assert cli.main(argv) == want
+    out = capsys.readouterr().out
+    assert ("unresolved variance" in out) == (why is not None)
+    assert json.loads((tmp_path / "r.json").read_text()).get("not_ok_because") == why

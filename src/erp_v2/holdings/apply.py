@@ -71,7 +71,13 @@ def run_plan(
         snap = planning.read_snapshot(db, spec, billing, owner_readers=owner_readers)
         planning.check_manifest_fresh(receipts, snap)  # the attribution receipts describe the ledger as produced
         if receipts.census is not None:
-            planning.anchor_census(db, spec.tenant_id, receipts.census, spec.window_id)  # F1
+            planning.anchor_census(  # F1
+                db,
+                spec.tenant_id,
+                receipts.census,
+                spec.window_id,
+                held_listed=planning.held_listed_from(billing, db),
+            )
             planning.check_held_in_register(  # F6
                 db,
                 spec.tenant_id,

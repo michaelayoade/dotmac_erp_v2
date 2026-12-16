@@ -22,14 +22,14 @@ import math
 import os
 import re
 import statistics
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 import sqlalchemy as sa
 
-from erp_v2.importer.ar_opening_models import TABLE
+from erp_v2.importer.ar_opening_models import HOLD_TABLE, TABLE
 
 GATE_PARTITIONS = 20  # the early-partition hold: N NEW committed partitions
 REPROJECT_EVERY = 100  # NEW commits between continuous re-projections
@@ -425,6 +425,107 @@ def persisted_admission(db, tenant_id: UUID, billing_account_id: UUID) -> dict |
     return None if row is None else _row(row)
 
 
+# C5: the held-balance evidence row (e2_0041), one per held account Billing admitted after the seal. SELECT only here;
+# the row is written by `admit-holds` in Billing's own admission transaction.
+HOLD_EVIDENCE_COLUMNS = (
+    "billing_account_id",
+    "billing_receipt_id",
+    "posting_group_id",
+    "window_id",
+    "plan_sha256",
+    "census_sha256",
+    "snapshot_sha256",
+    "manifest_fingerprint",
+    "plan_command_digest",
+    "command_digest",
+    "disposition_digest",
+    "source_account_key",
+    "currency",
+    "receivable_minor",
+    "credit_minor",
+)
+_HOLD_SQL = "SELECT " + ", ".join(HOLD_EVIDENCE_COLUMNS) + " FROM public.{t} WHERE tenant_id = :t AND {where}"  # noqa: S608
+
+
+def _hold_row(r) -> dict:
+    out = {name: r[i] for i, name in enumerate(HOLD_EVIDENCE_COLUMNS)}
+    for name in ("billing_account_id", "billing_receipt_id", "posting_group_id", "window_id"):
+        out[name] = str(out[name])
+    for name in HOLD_EVIDENCE_COLUMNS[4:11]:
+        out[name] = str(out[name])
+    out["receivable_minor"] = int(out["receivable_minor"])
+    out["credit_minor"] = int(out["credit_minor"])
+    return out
+
+
+def held_evidence_rows(db, tenant_id: UUID, window_id: UUID) -> dict[str, dict]:
+    """The held-balance evidence rows of (tenant, window), by billing account. The DATABASE is the source of truth."""
+
+    rows = db.execute(sa.text(_HOLD_SQL.format(t=HOLD_TABLE, where="window_id = :w")), {"t": tenant_id, "w": window_id})
+    return {d["billing_account_id"]: d for d in map(_hold_row, rows)}
+
+
+def persisted_hold_evidence(db, tenant_id: UUID, billing_account_id: UUID) -> dict | None:
+    """The row that really exists for (tenant, account): what an `ON CONFLICT DO NOTHING` hit left in place."""
+
+    row = db.execute(
+        sa.text(_HOLD_SQL.format(t=HOLD_TABLE, where="billing_account_id = :a")),
+        {"t": tenant_id, "a": billing_account_id},
+    ).first()
+    return None if row is None else _hold_row(row)
+
+
+_V6_SQL = (
+    "SELECT fact_id, billing_account_id, effect_kind, reason, first_seen_at FROM public.{t} "
+    "WHERE tenant_id = :t AND disposition = :d AND fact_version = 6 ORDER BY first_seen_at, fact_id"
+)
+
+
+_HOLD_INSERT_SQL = (
+    "INSERT INTO public.{t} (id, tenant_id, applied_by, {cols}) VALUES (:id, :t, :by, {vals}) "
+    "ON CONFLICT (tenant_id, billing_account_id) DO NOTHING"
+)
+
+
+def insert_hold_evidence(db, *, tenant_id: UUID, evidence: Mapping[str, object], applied_by: str) -> dict | None:
+    """C5: INSERT the held-evidence row (operator session, inside Billing's hold-admission transaction); returns the
+    row really persisted for the account. `ON CONFLICT DO NOTHING` also swallows a CONFLICTING row, so the caller
+    compares the returned row with `evidence` and refuses on any difference (an exact replay passes, no second row)."""
+
+    uuid_columns = {"billing_account_id", "billing_receipt_id", "posting_group_id", "window_id"}
+    columns = HOLD_EVIDENCE_COLUMNS
+    sql = _HOLD_INSERT_SQL.format(t=HOLD_TABLE, cols=", ".join(columns), vals=", ".join(f":{c}" for c in columns))
+    db.execute(
+        sa.text(sql),
+        {
+            "id": uuid5(NAMESPACE_URL, f"erp-ar-opening-hold-admission:{evidence['billing_receipt_id']}"),
+            "t": tenant_id,
+            "by": applied_by,
+            **{c: (UUID(str(evidence[c])) if c in uuid_columns else evidence[c]) for c in columns},
+        },
+    )
+    return persisted_hold_evidence(db, tenant_id, UUID(str(evidence["billing_account_id"])))
+
+
+def refused_v6_rows(db, tenant_id: UUID) -> list[dict]:
+    """C4: every REFUSED V6 mapper row, as ids and codes only (never amounts or party data). Read only: nothing here
+    updates, deletes or re-dispositions them (the e2_0031 trigger refuses that for any role)."""
+
+    from erp_v2.billing_gl.models import POSTINGS_TABLE, REFUSED
+
+    rows = db.execute(sa.text(_V6_SQL.format(t=POSTINGS_TABLE)), {"t": tenant_id, "d": REFUSED})
+    return [
+        {
+            "fact_id": str(r[0]),
+            "billing_account_id": str(r[1]),
+            "effect_kind": r[2],
+            "reason": r[3],
+            "first_seen_at": None if r[4] is None else r[4].isoformat(),
+        }
+        for r in rows
+    ]
+
+
 def admitted_accounts(db, tenant_id: UUID, window_id: UUID, plan_sha256: str) -> set[str]:
     return set(admission_rows(db, tenant_id, window_id, plan_sha256))
 
@@ -499,6 +600,8 @@ def f7_problems(
     plan_accounts: Iterable[str],
     manifest_fingerprint: str | None = None,
     receipt_seal_digest: str | None = None,
+    plan_variances: Sequence,
+    plan_command_digests: Mapping[str, str],
 ) -> list[str]:
     """The F7 entry check: DATABASE evidence only, never an exit code, the receipt or the local log. Empty = ready.
 
@@ -507,7 +610,15 @@ def f7_problems(
     rows and compared with the verified seal. Omissions, substitutions, extras, a wrong scope or window each refuse.
     HELD partitions (ruling L-5) are a separate population: each sealed-hold account must be admitted through
     Billing's post-seal hold admission (`get_opening_hold_admissions`) and is never counted as an original. F7 waits:
-    `held_unresolved:<n>` until every held item is resolved."""
+    `held_unresolved:<n>` until every held item is resolved.
+
+    C3 additions (DB and the sha-bound plan only; no new Billing read): `opening_variances_listed:<n>` from the plan's
+    variances (`plan_variances` and `plan_command_digests` are REQUIRED keyword-only: a caller that omits them
+    fails, never skips), `refused_v6_present:<n>` from the mapper table (REFUSED, version 6; never touched), and
+    held evidence (C5): `held_evidence_missing:<n>` for a Billing hold admission with no ERP evidence row,
+    `held_evidence_differs` when a row disagrees with the plan, with Billing's hold admission (account, receipt,
+    window, disposition digest) or sits on an account that is not an admitted hold. `holds_resolved`
+    is impossible while any of these holds."""
 
     from dotmac_billing import (
         get_opening_window,
@@ -582,7 +693,61 @@ def f7_problems(
     unresolved = listed - held["admitted"]
     if unresolved:
         problems.append(f"held_unresolved:{len(unresolved)}")
+    if plan_variances:
+        problems.append(f"opening_variances_listed:{len(plan_variances)}")
+    refused_v6 = refused_v6_rows(db, scope.tenant_id)
+    if refused_v6:
+        problems.append(f"refused_v6_present:{len(refused_v6)}")
+    evidence = held_evidence_rows(db, scope.tenant_id, window_id)
+    missing = held["admitted"] - set(evidence)
+    if missing:
+        problems.append(f"held_evidence_missing:{len(missing)}")
+    if _held_evidence_differs(
+        evidence,
+        {str(a.billing_account_id): a for a in held["admissions"]},
+        listed=listed,
+        originals=set(erp),
+        window_id=window_id,
+        plan_sha256=plan_sha256,
+        manifest_fingerprint=manifest_fingerprint,
+        plan_command_digests=plan_command_digests,
+    ):
+        problems.append("held_evidence_differs")
     return sorted(set(problems))
+
+
+def _held_evidence_differs(
+    evidence: Mapping[str, dict],
+    admissions: Mapping[str, object],
+    *,
+    listed: set[str],
+    originals: set[str],
+    window_id: UUID,
+    plan_sha256: str,
+    manifest_fingerprint: str | None,
+    plan_command_digests: Mapping[str, str],
+) -> bool:
+    """True when any evidence row is not exactly this plan's, this window's and Billing's own hold admission."""
+
+    for account, row in evidence.items():
+        admission = admissions.get(account)
+        if admission is None or account not in listed or account in originals:
+            return True  # evidence for an account that is not an admitted hold, or one that is also an original
+        if row["window_id"] != str(window_id) or row["plan_sha256"] != plan_sha256:
+            return True
+        if manifest_fingerprint is not None and row["manifest_fingerprint"] != manifest_fingerprint:
+            return True
+        if row["billing_receipt_id"] != str(admission.receipt_id) or str(admission.window_id) != str(window_id):
+            return True
+        if row["disposition_digest"] != str(admission.disposition.disposition_digest):
+            return True
+        if plan_command_digests.get(account) != row["plan_command_digest"]:
+            return True
+        # Required on Billing a18 (`OpeningHoldAdmissionV1.import_command_digest`): read directly, so a pin that drops
+        # it fails loudly (AttributeError) instead of silently skipping the comparison.
+        if str(admission.import_command_digest) != row["command_digest"]:
+            return True
+    return False
 
 
 def reconcile(
@@ -594,6 +759,8 @@ def reconcile(
     log_entries: list[dict],
     manifest_fingerprint: str | None = None,
     receipt_seal_digest: str | None = None,
+    plan_variances: Sequence,
+    plan_command_digests: Mapping[str, str],
 ) -> dict:
     """Read-only: the DB admissions for (window, plan) against the union of the progress logs, plus the F7 check."""
 
@@ -607,6 +774,8 @@ def reconcile(
         plan_accounts=plan_accounts,
         manifest_fingerprint=manifest_fingerprint,
         receipt_seal_digest=receipt_seal_digest,
+        plan_variances=plan_variances,
+        plan_command_digests=plan_command_digests,
     )
     state = decision_state(log_entries)
     holds = hold_state(db, scope=scope)

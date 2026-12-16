@@ -19,9 +19,11 @@ Flow (AS-IS migration replan, section 2):
             (operator `SET ROLE` membership is granted by Michael for the window only), then seal. Resumable.
             There is NO hold path: an operational hold or any refusal aborts the run for a re-plan. 0 GL.
 
-Variances (stored-balance differences, memo basis: no accounting fact, never suspense; billing a13 P-3) are
-recorded by billing at the seal. `apply` proceeds only when every variance is listed in the plan (and so
-sha-bound); each one becomes an E36b work item. Recognise and confirm are post-flip, as app_user, NOT in this run.
+Variances: billing records them only from the manifest. A ledger-lane PARTITION variance emits its V6 fact inside
+that partition's import transaction (so before the seal for an original, at hold admission for a held partition); a
+batch variance is recorded at the seal and a memo-basis one emits no fact. Every listed variance is therefore
+UNRESOLVED (fail closed): the plan reports it (`unresolved_variances`, `plan_ok` false) and `apply` and `admit-holds`
+refuse `opening_variances_unresolved` BEFORE their first write, so no V6 fact can be created by this CLI.
 
 Seams (not built here): T1 `ar_opening_credit` reclass journal and the holding reclass (B-14, e2_0030), the live
 mapper T2/T3 (B-15). `t1_credit_by_currency` gives B-14 the sealed-manifest amounts (T1 anchoring).
@@ -175,6 +177,47 @@ def manifest_variances(manifest) -> list[dict]:
     )
 
 
+def classify_variances(variances: list[dict]) -> list[dict]:
+    """Every listed variance with what it would create at Billing, for the plan (C1). `emits_v6`: a ledger-lane,
+    partition-level variance (Billing emits a V6 fact in the partition's import transaction). `memo_or_batch`: a memo
+    basis or a batch-level variance (no V6 fact; the design still stops on it by default, FQ3). The default is that
+    EVERY listed variance is unresolved: nothing here marks one resolved."""
+
+    return [
+        {
+            **v,
+            "kind": "emits_v6"
+            if v.get("basis") == "ledger_lane" and v.get("partition") is not None
+            else "memo_or_batch",
+        }
+        for v in variances
+    ]
+
+
+def require_no_unresolved_variances(plan: dict) -> None:
+    """C2: refuse `opening_variances_unresolved` before the first write. The sha-bound `variances` list is the truth;
+    `unresolved_variances` and `plan_ok` (C1) are checked as well when the plan carries them."""
+
+    _require(
+        not plan.get("variances") and not plan.get("unresolved_variances") and plan.get("plan_ok") is not False,
+        "opening_variances_unresolved",
+    )
+
+
+def partition_opening_amounts(manifest, partition) -> tuple[int, int]:
+    """(receivable_minor, credit_minor) of ONE partition from the manifest the window is bound to: the lane control's
+    collectible receivable and available cash credit. These are the opening amounts the census split carries, never a
+    live position and never native activity (C5 evidence; N1 ties the census to Billing's position separately)."""
+
+    matches = [
+        c
+        for c in manifest.controls
+        if c.partition.source_account_key == partition.source_account_key and c.partition.currency == partition.currency
+    ]
+    _require(len(matches) == 1, "hold_evidence_amounts_unavailable")
+    return int(matches[0].collectible_receivable_minor), int(matches[0].available_cash_credit_minor)
+
+
 def t1_credit_by_currency(manifest) -> dict[str, int]:
     """T1 seam: the Dr 1400 / Cr prepayment amount per currency = sum of cash-lot `residual_minor` of the admitted
     partitions, read from the manifest the window sealed (never from operator input). The B-14 `ar_opening_credit`
@@ -293,6 +336,8 @@ def build_plan(
     fingerprint = assembly.fingerprint()
     manifest = assembly.manifest()
     variances = manifest_variances(manifest)
+    unresolved = classify_variances(variances)
+    preview_ok = not manifest_blockers and not partition_blockers
     return {
         "kind": "ar-opening-plan",
         "params": params,
@@ -315,7 +360,10 @@ def build_plan(
         "t1_credit_by_currency": t1_credit_by_currency(manifest),
         "manifest_blockers": manifest_blockers,
         "partition_blockers": partition_blockers,
-        "preview_ok": not manifest_blockers and not partition_blockers,
+        "preview_ok": preview_ok,
+        # C1: a listed variance is unresolved by default (fail closed). `preview_ok` keeps its meaning (blockers only).
+        "unresolved_variances": unresolved,
+        "plan_ok": preview_ok and not unresolved,
     }
 
 
@@ -426,6 +474,8 @@ def _apply_opening(
     _require(plan["preview_ok"] is True, "plan_has_blockers")
     # Every variance must be listed in the plan (so sha-bound, plan_sha256 covers them) and equal the manifest's own.
     _require(plan["variances"] == manifest_variances(assembly.manifest()), "variances_not_listed_in_plan")
+    # C2: any listed variance is unresolved. Refused BEFORE provisioning (the first write): no V6 can be created.
+    require_no_unresolved_variances(plan)
     _require(
         plan["plan_sha256"]
         == plan_sha256(
@@ -862,6 +912,8 @@ def _apply_opening(
                 plan_accounts=plan_accounts,
                 manifest_fingerprint=assembly.fingerprint(),
                 receipt_seal_digest=seal.population_digest,
+                plan_variances=plan["variances"],
+                plan_command_digests=plan["command_digests"],
             )
     except Exception as exc:  # a lost connection or error here: the seal COMMITTED, so it is unverified, not refused
         receipt["outcome"] = "seal_unverified"
@@ -964,6 +1016,8 @@ def _admit_holds(
         ),
         "plan_sha_not_self_consistent",
     )
+    # C2: refused BEFORE any hold admission (a held partition's variance would emit its V6 at admission).
+    require_no_unresolved_variances(plan)
     _require(bool((maker_ref or "").strip()), "hold_maker_ref_required")
     started = clock() if run_started is None else run_started
     entries: list[dict] = pause.read_progress(prior_progress, approved_plan_sha256)
@@ -1097,6 +1151,34 @@ def _admit_holds(
                     db.execute(sa.text(f"SET LOCAL ROLE {WRITER_ROLE}"))
                     result = admit_held_opening_lane_partition(db, scope=scope, command=command, authority=authority)
                     db.execute(sa.text("RESET ROLE"))
+                    # C5: the ERP held-balance evidence row, in the SAME transaction as Billing's admission and as the
+                    # operator session (the restricted writer has NO grant on this table). Any failure below rolls
+                    # back Billing's admission and this row together.
+                    receivable_minor, credit_minor = partition_opening_amounts(assembly.manifest(), partition)
+                    evidence = {
+                        "billing_account_id": str(result.billing_account_id),
+                        "billing_receipt_id": str(result.receipt_id),
+                        "posting_group_id": str(result.posting_group_id),
+                        "window_id": str(window_id),
+                        "plan_sha256": approved_plan_sha256,
+                        "census_sha256": assembly.census.sha256,
+                        "snapshot_sha256": assembly.census.snapshot_sha256,
+                        "manifest_fingerprint": assembly.fingerprint(),
+                        "plan_command_digest": plain,
+                        "command_digest": opening_account_command_digest_v2(imported),
+                        "disposition_digest": disposition["disposition_digest"],
+                        "source_account_key": partition.source_account_key,
+                        "currency": partition.currency,
+                        "receivable_minor": receivable_minor,
+                        "credit_minor": credit_minor,
+                    }
+                    # DO NOTHING also swallows a CONFLICTING row: `insert_hold_evidence` returns what is persisted and
+                    # it must be exactly this admission (as for the originals' INSERT); an exact replay passes and
+                    # adds no second row, a mismatch refuses and rolls Billing's admission back with it.
+                    persisted = pause.insert_hold_evidence(
+                        db, tenant_id=scope.tenant_id, evidence=evidence, applied_by=maker_ref
+                    )
+                    _require(persisted == evidence, "hold_evidence_conflict")
                     work_done = True
             except (_HoldUnresolvable, BillingError) as exc:
                 code = getattr(exc, "code", None)
@@ -1148,6 +1230,8 @@ def _admit_holds(
                 plan_sha256=approved_plan_sha256,
                 plan_accounts=set(partitions),
                 manifest_fingerprint=assembly.fingerprint(),
+                plan_variances=plan["variances"],
+                plan_command_digests=plan["command_digests"],
             )
     except Exception as exc:
         receipt["outcome"] = "seal_unverified"
@@ -1501,7 +1585,9 @@ def _run_inner(args, progress, run_started: float) -> dict:
 
 # Fields of a rebuilt plan that legitimately differ once partitions were imported: the per-partition command digests
 # (their cash target moved) and everything derived from them, the blockers of those partitions, and the printed token.
-_PLAN_AFTER_IMPORT = frozenset({"command_digests", "plan_sha256", "partition_blockers", "preview_ok", "budget"})
+_PLAN_AFTER_IMPORT = frozenset(
+    {"command_digests", "plan_sha256", "partition_blockers", "preview_ok", "plan_ok", "budget"}
+)
 
 
 def _adopt_approved_plan(rebuilt: dict, approved: dict, *, command: str, window_exists: bool, committed_keys) -> dict:
@@ -1754,7 +1840,9 @@ def _load_plan(path: Path, approved: str) -> dict:
 def status_main(argv) -> int:
     """READ-ONLY reconcile: the DB admissions for (window, plan) against the union of the progress logs, plus the F7
     entry check as a DATABASE-ONLY check (one-to-one plan / ERP / live Billing rows, population digest recomputed from
-    the live rows against the verified seal; any hold refuses). Prints JSON (ids and counts only). Writes nothing.
+    the live rows against the verified seal; any hold refuses; also a listed variance, a REFUSED V6 row, or held
+    evidence that is missing or differs). Prints JSON (ids and counts only), including `refused_v6` rows by id. Writes
+    and modifies nothing.
 
     Exit 0 consistent (read `f7_ready`), 6 evidence defect (the log names a partition the DB lacks: STOP and
     escalate), 7 with --require-f7 when F7 is not ready, 2 refused. A process exit code 0 or a receipt is never F7
@@ -1766,6 +1854,7 @@ def status_main(argv) -> int:
         url = os.environ.pop("MIGRATION_DATABASE_URL", "")
         _require(bool(url), "operator_database_materials_required")
         accounts, fingerprint = _plan_accounts(args.plan, args.approved_plan_sha256)
+        approved = _load_plan(args.plan, args.approved_plan_sha256)  # sha-bound: its variances and digests are too
         from dotmac_kernel.cache import TenantScope
 
         from erp_v2.importer.identity_cli import _manifest as _read_manifest
@@ -1788,7 +1877,13 @@ def status_main(argv) -> int:
                     log_entries=entries,
                     manifest_fingerprint=fingerprint,
                     receipt_seal_digest=args.receipt_seal_digest,
+                    plan_variances=approved["variances"],
+                    plan_command_digests=approved["command_digests"],
                 )
+                # C4: REFUSED V6 rows are listed by id and never modified (the e2_0031 trigger refuses it anyway).
+                v6 = pause.refused_v6_rows(db, scope.tenant_id)
+                report["refused_v6"] = {"count": len(v6), "rows": v6}
+                report["opening_variances_listed"] = len(approved["variances"])
         finally:
             engine.dispose()
     except OperatorRefusal as exc:
@@ -1827,8 +1922,11 @@ def main(argv=None) -> int:
                 _require(bool(args.coupled_watermark), "coupled_watermark_required")
                 _budget_policy(args)  # refuse before any database is touched
             payload, code = _run(args), 0
-            if args.command == "plan" and not payload["preview_ok"]:
-                code = 3
+            if args.command == "plan" and not payload["plan_ok"]:
+                code = 3  # blockers (`preview_ok` false) or a listed variance: the plan cannot be applied
+                if payload["preview_ok"]:
+                    payload["not_ok_because"] = "opening_variances_unresolved"
+                    print(f"ar opening plan: NOT OK, {len(payload['unresolved_variances'])} unresolved variance(s)")
             if args.command in ("apply", "admit-holds"):  # exit 0 means `sealed` / `holds_resolved` and nothing else
                 outcome = payload.get("outcome")
                 code = pause.EXIT_CODES.get(outcome, pause.EXIT_REFUSED)
