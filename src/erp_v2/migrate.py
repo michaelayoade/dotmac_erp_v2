@@ -55,7 +55,7 @@ EXPECTED_HEADS: tuple[str, ...] = (
     "ap_0003_withdrawals",  # approvals 0.1.0a9
     "as_0001_assets",  # assets 0.1.0a1
     "ay_0001_analytics",  # analytics 0.1.0a1
-    "bi_0023_opening_parse_once",  # billing 0.1.0a17
+    "bi_0023_opening_parse_once",  # billing 0.1.0a18
     "bk_0001_banking",  # banking 0.1.0a1
     "cg_0002_approval_withdrawals",  # commercial-agreements 0.1.0a4
     "cl_0001_collections",  # collections 0.1.0a1
@@ -87,6 +87,8 @@ EXPECTED_HEADS: tuple[str, ...] = (
 _ABSORBED_HEADS: tuple[str, ...] = (
     "pe_0001_people_directory",
     "bk_0001_banking",  # e2_0013 depends on banking tables
+    # Every outbox_relay.v1 consumer depends on 0037 (binding moved in a112), so Alembic absorbs it.
+    "0037_definer_search_path_pg_temp",
 )
 EXPECTED_STAMPED_HEADS: tuple[str, ...] = tuple(h for h in EXPECTED_HEADS if h not in _ABSORBED_HEADS)
 

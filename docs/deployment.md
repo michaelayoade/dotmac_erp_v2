@@ -361,9 +361,11 @@ this does not authorize adjusting balances or switching traffic.
   which re-creates the outbox and relay SECURITY DEFINER functions with `SET search_path = pg_catalog, pg_temp`. The
   kernel head moves from `0036_typed_claim_grant` to `0037`, and the assembly `outbox_relay.v1` binding
   (`src/erp_v2/migration_bindings.py`) moves to `0037_definer_search_path_pg_temp`. A database at 0036 fails the
-  `outbox_relay.v1` verifier until 0037 is applied, so the pipeline migrates BEFORE the app starts. No ERP migration,
-  grant or setting changes. After any downgrade of a revision whose `depends_on` includes the kernel ledger (0018) while
-  at 0037, delete the strict-ancestor rows from `alembic_version` before upgrading again (kernel CHANGELOG a112).
+  `outbox_relay.v1` verifier until 0037 is applied. The operator migrates (never the deploy pipeline), before the app
+  starts. Because every relay consumer depends on 0037, a fresh genesis absorbs it from the stamped set (it is in
+  `_ABSORBED_HEADS`, like `pe_0001` and `bk_0001`). A database stamped at a111 is regenerated from genesis on the a112
+  image (Michael's ruling, 2026-12-16). Never delete `alembic_version` rows to work around an "overlaps" refusal: that
+  would skip the 0037 fix. No ERP migration, grant or setting changes.
 - Held-balance evidence (`docs/mapping-billing.md`, items C1-C6) adds the head `e2_0041_ar_hold_admissions` (after
   `e2_0039_ar_opening_writer_a17`; `e2_0040` stays reserved for the separate writer grant): one additive table
   `erp_ar_opening_hold_admissions` (FORCE RLS; `REVOKE ALL FROM PUBLIC, app_user, platform_api`; `GRANT SELECT TO app_user`;
