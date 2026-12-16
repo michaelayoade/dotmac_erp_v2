@@ -49,7 +49,7 @@ class MigrationConfigurationError(RuntimeError):
 # their stamps into the e2 lineage (verified live at Gate 4 genesis
 # on the dedicated test server, 2026-11-08: 31 stamped, 333 tables).
 EXPECTED_HEADS: tuple[str, ...] = (
-    "0036_typed_claim_grant",  # kernel 0.1.0a111
+    "0037_definer_search_path_pg_temp",  # kernel 0.1.0a112
     "ac_0004_account_maintenance",  # accounting 0.1.0a3
     "ao_0001_ai_operations",  # ai-operations 0.1.0a1
     "ap_0003_withdrawals",  # approvals 0.1.0a9

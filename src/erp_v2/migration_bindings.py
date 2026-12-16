@@ -55,11 +55,13 @@ ASSEMBLY_PREREQUISITE_BINDINGS: Final[tuple[PrerequisiteBinding, ...]] = (
         provider_revision="0003_party_identity",
         provider_owner="kernel",
     ),
-    # The outbox relay completes at 0012 (0008 table, 0011 lease/roles,
-    # 0012 platform peer; payments/approvals/billing/... require it).
+    # The outbox relay completes at 0037 (0008 table, 0011 lease/roles,
+    # 0012 platform peer, 0037 the SECURITY DEFINER search_path =
+    # pg_catalog, pg_temp the verifier now requires; payments/approvals/
+    # billing/... require it).
     PrerequisiteBinding(
         prerequisite=OUTBOX_RELAY_V1.name,
-        provider_revision="0012_platform_outbox",
+        provider_revision="0037_definer_search_path_pg_temp",
         provider_owner="kernel",
     ),
     # Append-only platform audit completes at 0026; tenant audit shape

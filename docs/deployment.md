@@ -357,6 +357,13 @@ this does not authorize adjusting balances or switching traffic.
   replication or any membership, and PostgreSQL below 15. The migration role needs CREATEROLE only if the role does
   not exist yet (migrations are run by an operator as `erp_owner`, never by the deploy pipeline); production and rehearsal use runbook R1 (a superuser pre-creates the role; `docs/mapping-billing.md`),
   because `app_admin` reaches `erp_owner`'s would-be ADMIN row. Membership is cluster-global: confirm the ERP cluster is not the CP cluster first.
+- Kernel 0.1.0a112 (CONTRACT CHANGE; wheel sha256 `7d909cf4...bf1d3`) adds kernel migration `0037_definer_search_path_pg_temp`,
+  which re-creates the outbox and relay SECURITY DEFINER functions with `SET search_path = pg_catalog, pg_temp`. The
+  kernel head moves from `0036_typed_claim_grant` to `0037`, and the assembly `outbox_relay.v1` binding
+  (`src/erp_v2/migration_bindings.py`) moves to `0037_definer_search_path_pg_temp`. A database at 0036 fails the
+  `outbox_relay.v1` verifier until 0037 is applied, so the pipeline migrates BEFORE the app starts. No ERP migration,
+  grant or setting changes. After any downgrade of a revision whose `depends_on` includes the kernel ledger (0018) while
+  at 0037, delete the strict-ancestor rows from `alembic_version` before upgrading again (kernel CHANGELOG a112).
 - Held-balance evidence (`docs/mapping-billing.md`, items C1-C6) adds the head `e2_0041_ar_hold_admissions` (after
   `e2_0039_ar_opening_writer_a17`; `e2_0040` stays reserved for the separate writer grant): one additive table
   `erp_ar_opening_hold_admissions` (FORCE RLS; `REVOKE ALL FROM PUBLIC, app_user, platform_api`; `GRANT SELECT TO app_user`;
