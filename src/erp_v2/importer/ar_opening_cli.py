@@ -21,9 +21,12 @@ Flow (AS-IS migration replan, section 2):
 
 Variances: billing records them only from the manifest. A ledger-lane PARTITION variance emits its V6 fact inside
 that partition's import transaction (so before the seal for an original, at hold admission for a held partition); a
-batch variance is recorded at the seal and a memo-basis one emits no fact. Every listed variance is therefore
-UNRESOLVED (fail closed): the plan reports it (`unresolved_variances`, `plan_ok` false) and `apply` and `admit-holds`
-refuse `opening_variances_unresolved` BEFORE their first write, so no V6 fact can be created by this CLI.
+batch variance is recorded at the seal and a memo-basis one emits no fact. FQ3 (Michael, 16 Dec): only a variance that
+would emit a V6 fact is UNRESOLVED (fail closed): the plan reports it (`unresolved_variances`, `plan_ok` false) and
+`apply` and `admit-holds` refuse `opening_variances_unresolved` BEFORE their first write, so no V6 fact can be created
+by this CLI. Memo-basis and batch variances do not block: they are listed as `exceptions_register_items` in the plan
+and the receipts, each an open exceptions-register item. FQ4: nothing marks a variance resolved or edits a plan; a
+variance leaves only through a source-side correction and a rebuilt plan from a fresh extract.
 
 Seams (not built here): T1 `ar_opening_credit` reclass journal and the holding reclass (B-14, e2_0030), the live
 mapper T2/T3 (B-15). `t1_credit_by_currency` gives B-14 the sealed-manifest amounts (T1 anchoring).
@@ -179,27 +182,36 @@ def manifest_variances(manifest) -> list[dict]:
 
 def classify_variances(variances: list[dict]) -> list[dict]:
     """Every listed variance with what it would create at Billing, for the plan (C1). `emits_v6`: a ledger-lane,
-    partition-level variance (Billing emits a V6 fact in the partition's import transaction). `memo_or_batch`: a memo
-    basis or a batch-level variance (no V6 fact; the design still stops on it by default, FQ3). The default is that
-    EVERY listed variance is unresolved: nothing here marks one resolved."""
+    partition-level variance (Billing emits a V6 fact in the partition's import transaction); it BLOCKS.
+    `memo_or_batch`: a memo basis or a batch-level variance (no V6 fact); per FQ3 (Michael, 16 Dec) it does NOT block
+    and is an open exceptions-register item. Nothing here marks a variance resolved: it leaves only through a rebuilt
+    plan from a fresh extract (FQ4)."""
 
-    return [
-        {
-            **v,
-            "kind": "emits_v6"
-            if v.get("basis") == "ledger_lane" and v.get("partition") is not None
-            else "memo_or_batch",
-        }
-        for v in variances
-    ]
+    return [{**v, "kind": "emits_v6" if pause.variance_emits_v6(v) else "memo_or_batch"} for v in variances]
+
+
+def blocking_variances(variances: list[dict]) -> list[dict]:
+    """The variances that would emit a V6 fact (FQ3): the only ones that stop `apply`, `admit-holds` and F7."""
+
+    return [v for v in classify_variances(variances) if v["kind"] == "emits_v6"]
+
+
+def exceptions_register_items(variances: list[dict]) -> list[dict]:
+    """The itemised non-blocking variances (FQ3): memo-basis and batch-level, each an open exceptions-register item.
+    Reported in the plan and in the apply / admit-holds receipts; never a gate."""
+
+    return [v for v in classify_variances(variances) if v["kind"] == "memo_or_batch"]
 
 
 def require_no_unresolved_variances(plan: dict) -> None:
-    """C2: refuse `opening_variances_unresolved` before the first write. The sha-bound `variances` list is the truth;
+    """C2: refuse `opening_variances_unresolved` before the first write, only for a variance that would emit a V6 fact
+    (FQ3). The sha-bound `variances` list is the truth and is re-classified here (a stored `kind` is never trusted);
     `unresolved_variances` and `plan_ok` (C1) are checked as well when the plan carries them."""
 
     _require(
-        not plan.get("variances") and not plan.get("unresolved_variances") and plan.get("plan_ok") is not False,
+        not blocking_variances(plan.get("variances") or [])
+        and not blocking_variances(plan.get("unresolved_variances") or [])
+        and plan.get("plan_ok") is not False,
         "opening_variances_unresolved",
     )
 
@@ -336,7 +348,8 @@ def build_plan(
     fingerprint = assembly.fingerprint()
     manifest = assembly.manifest()
     variances = manifest_variances(manifest)
-    unresolved = classify_variances(variances)
+    unresolved = blocking_variances(variances)
+    exceptions = exceptions_register_items(variances)
     preview_ok = not manifest_blockers and not partition_blockers
     return {
         "kind": "ar-opening-plan",
@@ -361,8 +374,10 @@ def build_plan(
         "manifest_blockers": manifest_blockers,
         "partition_blockers": partition_blockers,
         "preview_ok": preview_ok,
-        # C1: a listed variance is unresolved by default (fail closed). `preview_ok` keeps its meaning (blockers only).
+        # C1/FQ3: a variance that would emit a V6 fact is unresolved (blocks). Memo and batch variances are itemised
+        # exceptions-register items and do not block. `preview_ok` keeps its meaning (blockers only).
         "unresolved_variances": unresolved,
+        "exceptions_register_items": exceptions,
         "plan_ok": preview_ok and not unresolved,
     }
 
@@ -474,7 +489,7 @@ def _apply_opening(
     _require(plan["preview_ok"] is True, "plan_has_blockers")
     # Every variance must be listed in the plan (so sha-bound, plan_sha256 covers them) and equal the manifest's own.
     _require(plan["variances"] == manifest_variances(assembly.manifest()), "variances_not_listed_in_plan")
-    # C2: any listed variance is unresolved. Refused BEFORE provisioning (the first write): no V6 can be created.
+    # C2/FQ3: a variance that would emit a V6 fact is unresolved. Refused BEFORE provisioning (the first write).
     require_no_unresolved_variances(plan)
     _require(
         plan["plan_sha256"]
@@ -522,6 +537,7 @@ def _apply_opening(
         {
             "plan_sha256": approved_plan_sha256,
             "variances": plan["variances"],  # each is an E36b work item; recognise/confirm are post-flip (app_user)
+            "exceptions_register_items": exceptions_register_items(plan["variances"]),  # FQ3: open, non-blocking
             "t1_credit_by_currency": t1_credit_by_currency(manifest),
             "cash_lot_residual_by_account": _cash_lot_split(manifest),
             "budget": budget.receipt() if budget is not None else None,  # typed operator inputs, bound to the receipt
@@ -958,7 +974,12 @@ def admit_holds(engine, **kwargs) -> dict:
     DATABASE (Billing's hold admissions) is the truth for what is already admitted. Post-seal admissions are counted
     separately from the originals and never added to the sealed population."""
 
-    receipt: dict = {"kind": "ar-opening-admit-holds", "hold_admitted": [], "unresolvable": [], "in_flight": None}
+    receipt: dict = {
+        "kind": "ar-opening-admit-holds",
+        "hold_admitted": [],
+        "unresolvable": [],
+        "in_flight": None,
+    }
     try:
         return _admit_holds(engine, receipt=receipt, **kwargs)
     except OperatorRefusal as exc:
@@ -1018,6 +1039,7 @@ def _admit_holds(
     )
     # C2: refused BEFORE any hold admission (a held partition's variance would emit its V6 at admission).
     require_no_unresolved_variances(plan)
+    receipt["exceptions_register_items"] = exceptions_register_items(plan["variances"])  # FQ3: open, non-blocking
     _require(bool((maker_ref or "").strip()), "hold_maker_ref_required")
     started = clock() if run_started is None else run_started
     entries: list[dict] = pause.read_progress(prior_progress, approved_plan_sha256)
@@ -1188,7 +1210,16 @@ def _admit_holds(
                     reason = (
                         "target_changed_since_plan" if isinstance(exc, _HoldUnresolvable) else "account_has_activity"
                     )
-                    entry = {"partition": partition.source_account_key, "account_id": account, "reason": reason}
+                    # P2 (Michael, 16 Dec): nobody writes to a held account between cutoff and seal, so activity is a
+                    # FENCE BREACH. The account stays blocked (never admitted, never resolved in F7: `held_unresolved`)
+                    # and goes to manual exceptions review. The named outcome is `hold_unresolvable` (exit 9).
+                    entry = {
+                        "partition": partition.source_account_key,
+                        "account_id": account,
+                        "reason": reason,
+                        "fence_breach": True,
+                        "disposition": "manual_exceptions_review",
+                    }
                     receipt["unresolvable"].append(entry)
                     receipt["in_flight"] = None
                     emit({"kind": "hold_unresolvable", **entry})
@@ -1840,9 +1871,9 @@ def _load_plan(path: Path, approved: str) -> dict:
 def status_main(argv) -> int:
     """READ-ONLY reconcile: the DB admissions for (window, plan) against the union of the progress logs, plus the F7
     entry check as a DATABASE-ONLY check (one-to-one plan / ERP / live Billing rows, population digest recomputed from
-    the live rows against the verified seal; any hold refuses; also a listed variance, a REFUSED V6 row, or held
-    evidence that is missing or differs). Prints JSON (ids and counts only), including `refused_v6` rows by id. Writes
-    and modifies nothing.
+    the live rows against the verified seal; any hold refuses; also a V6-emitting variance (memo and batch ones do
+    not block), a REFUSED V6 row, or held evidence that is missing or differs). Prints JSON (ids and counts only),
+    including `refused_v6` rows by id. Writes and modifies nothing.
 
     Exit 0 consistent (read `f7_ready`), 6 evidence defect (the log names a partition the DB lacks: STOP and
     escalate), 7 with --require-f7 when F7 is not ready, 2 refused. A process exit code 0 or a receipt is never F7
@@ -1883,7 +1914,8 @@ def status_main(argv) -> int:
                 # C4: REFUSED V6 rows are listed by id and never modified (the e2_0031 trigger refuses it anyway).
                 v6 = pause.refused_v6_rows(db, scope.tenant_id)
                 report["refused_v6"] = {"count": len(v6), "rows": v6}
-                report["opening_variances_listed"] = len(approved["variances"])
+                report["opening_variances_blocking"] = len(blocking_variances(approved["variances"]))
+                report["exceptions_register_items"] = exceptions_register_items(approved["variances"])
         finally:
             engine.dispose()
     except OperatorRefusal as exc:
@@ -1922,6 +1954,10 @@ def main(argv=None) -> int:
                 _require(bool(args.coupled_watermark), "coupled_watermark_required")
                 _budget_policy(args)  # refuse before any database is touched
             payload, code = _run(args), 0
+            if args.command == "plan":  # FQ3: open, non-blocking items are always printed
+                print(
+                    f"ar opening plan: {len(payload.get('exceptions_register_items', []))} exceptions-register item(s)"
+                )
             if args.command == "plan" and not payload["plan_ok"]:
                 code = 3  # blockers (`preview_ok` false) or a listed variance: the plan cannot be applied
                 if payload["preview_ok"]:

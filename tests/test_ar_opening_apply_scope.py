@@ -118,7 +118,8 @@ class FakeSession:
 
 
 class Seams:
-    def __init__(self, monkeypatch, fail_on: str | None = None, real_scope=None, keys=KEYS, dual="on"):
+    def __init__(self, monkeypatch, fail_on: str | None = None, real_scope=None, keys=KEYS, dual="on", variances=None):
+        self.variances = list(variances or [])  # sha-bound: feeds BOTH the plan sha and `plan()`
         self.keys = tuple(keys)
         self.dual = dual  # the window's dual_control: holds can only be sealed out under "off"
         self.current: str | None = None  # the partition whose transaction is open
@@ -153,7 +154,7 @@ class Seams:
         ]
         self.accounts = {p.source_account_key: p.account_id for p in self.partitions}
         self.digests = {str(p.account_id): "dd" * 32 for p in self.partitions}
-        self.plan_hash = cli.plan_sha256(FINGERPRINT, self.digests, [], self.dual, "")
+        self.plan_hash = cli.plan_sha256(FINGERPRINT, self.digests, self.variances, self.dual, "")
         self.window = SimpleNamespace(
             window_id=uuid5(NAMESPACE_URL, f"erp-ar-opening-window:{self.plan_hash}"),
             manifest_fingerprint=FINGERPRINT,
@@ -317,7 +318,7 @@ class Seams:
             "census_sha256": CENSUS,
             "manifest_fingerprint": FINGERPRINT,
             "preview_ok": True,
-            "variances": [],
+            "variances": list(self.variances),
             "dual_control": self.dual,
             "command_digests": self.digests,
             "gl_attribution_sha256": "",

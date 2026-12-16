@@ -592,6 +592,20 @@ def hold_request_identities(db, receipt_ids) -> dict[str, str]:
     return {str(r[0]): str(r[1]) for r in rows}
 
 
+MEMO_VARIANCE_BASES = frozenset({"document_residual", "stored_balance", "rebuild"})  # Billing a18 memo bases: no V6
+
+
+def variance_emits_v6(variance) -> bool:
+    """FQ3 (Michael, 16 Dec), fail closed. A batch-level variance (no partition) emits no V6 fact (a18: V6 needs
+    scope_level `partition`). At partition level only the named memo bases (`document_residual`, `stored_balance`,
+    `rebuild`) emit nothing; `ledger_lane` AND ANY UNKNOWN basis are treated as emitting, so they block. Decided from
+    the variance's own basis and partition, never from a stored `kind`."""
+
+    if variance.get("partition") is None:
+        return False
+    return variance.get("basis") not in MEMO_VARIANCE_BASES
+
+
 def f7_problems(
     db,
     *,
@@ -612,9 +626,10 @@ def f7_problems(
     Billing's post-seal hold admission (`get_opening_hold_admissions`) and is never counted as an original. F7 waits:
     `held_unresolved:<n>` until every held item is resolved.
 
-    C3 additions (DB and the sha-bound plan only; no new Billing read): `opening_variances_listed:<n>` from the plan's
-    variances (`plan_variances` and `plan_command_digests` are REQUIRED keyword-only: a caller that omits them
-    fails, never skips), `refused_v6_present:<n>` from the mapper table (REFUSED, version 6; never touched), and
+    C3 additions (DB and the sha-bound plan only; no new Billing read): `opening_variances_blocking:<n>` from the
+    plan's V6-emitting variances (memo and batch ones are exceptions-register items and never block; FQ3).
+    `plan_variances` and `plan_command_digests` are REQUIRED keyword-only: a caller that omits them fails, never
+    skips. Also `refused_v6_present:<n>` from the mapper table (REFUSED, version 6; never touched), and
     held evidence (C5): `held_evidence_missing:<n>` for a Billing hold admission with no ERP evidence row,
     `held_evidence_differs` when a row disagrees with the plan, with Billing's hold admission (account, receipt,
     window, disposition digest) or sits on an account that is not an admitted hold. `holds_resolved`
@@ -693,8 +708,10 @@ def f7_problems(
     unresolved = listed - held["admitted"]
     if unresolved:
         problems.append(f"held_unresolved:{len(unresolved)}")
-    if plan_variances:
-        problems.append(f"opening_variances_listed:{len(plan_variances)}")
+    # FQ3: only a variance that emits a V6 fact blocks F7; memo and batch ones are exceptions-register items.
+    blocking = [v for v in plan_variances if variance_emits_v6(v)]
+    if blocking:
+        problems.append(f"opening_variances_blocking:{len(blocking)}")
     refused_v6 = refused_v6_rows(db, scope.tenant_id)
     if refused_v6:
         problems.append(f"refused_v6_present:{len(refused_v6)}")

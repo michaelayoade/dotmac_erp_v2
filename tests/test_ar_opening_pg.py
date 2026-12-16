@@ -34,6 +34,7 @@ from erp_v2.importer.ar_opening_cli import (
     build_plan,
     existing_account_ids,
     mint_billing_accounts,
+    require_no_unresolved_variances,
     role_oid,
 )
 from erp_v2.importer.ar_opening_role import PROVISION_GRANTS
@@ -416,24 +417,59 @@ def test_removing_any_one_provision_grant_is_named_before_any_write(engine):
                     c.exec_driver_sql(_grant_sql(*grant, "GRANT"))
 
 
-def test_p1_a_listed_variance_is_reported_unresolved_and_the_plan_is_not_ok(engine):
-    from erp_v2.importer.ar_opening_cli import classify_variances
+def test_p1_the_fixture_variance_is_memo_basis_so_it_is_itemised_and_does_not_block(engine):
+    """The 70.00 `balance_due` fixture is a `stored_balance_difference`: Billing's bi_0014 pairs that reason with basis
+    `stored_balance` (partition level, memo: no V6 fact). ERP's translator emits no other variance kind. FQ3: it is an
+    exceptions-register item, never a blocker."""
 
     w = _world(engine, variance=True)
     plan, _oid = _plan(engine, w)
     assert plan["preview_ok"] is True  # `preview_ok` keeps its meaning: blockers only
-    assert len(plan["variances"]) == 1 and plan["unresolved_variances"] == classify_variances(plan["variances"])
-    assert plan["unresolved_variances"][0]["kind"] in {"emits_v6", "memo_or_batch"}
-    assert plan["plan_ok"] is False
+    assert [(v["basis"], v["reason"]) for v in plan["variances"]] == [("stored_balance", "stored_balance_difference")]
+    assert plan["unresolved_variances"] == []
+    assert [i["kind"] for i in plan["exceptions_register_items"]] == ["memo_or_batch"]
+    assert plan["plan_ok"] is True
+    require_no_unresolved_variances(plan)  # a memo-only plan is not refused by the variance stop
     clean = _world(engine)
     plan, _oid = _plan(engine, clean)
-    assert plan["variances"] == [] and plan["unresolved_variances"] == [] and plan["plan_ok"] is True
+    assert plan["variances"] == [] and plan["unresolved_variances"] == []
+    assert plan["exceptions_register_items"] == [] and plan["plan_ok"] is True
 
 
-def test_p2_a_listed_variance_refuses_apply_before_the_first_write(engine):
-    w = _world(engine, variance=True)
+def _with_v6_variance(monkeypatch):
+    """ERP's translator only produces memo (`stored_balance`) variances, so a V6-emitting one (ledger-lane, partition
+    level, as Billing's own translation would list) is injected into the manifest variance list the plan and apply both
+    read. The refusal happens before any write, so Billing never has to accept this synthetic manifest."""
+
+    from erp_v2.importer import ar_opening_cli as cli
+
+    real = cli.manifest_variances
+    v6 = {
+        "partition": "synthetic-partition",
+        "currency": "NGN",
+        "reason": "lane_document_difference",
+        "basis": "ledger_lane",
+        "amount_minor": 100,
+        "source_key": "synthetic-inv",
+    }
+    monkeypatch.setattr(cli, "manifest_variances", lambda manifest: sorted([*real(manifest), v6], key=repr))
+    return v6
+
+
+def test_p1_a_v6_emitting_variance_is_unresolved_and_the_plan_is_not_ok(engine, monkeypatch):
+    w = _world(engine)
+    v6 = _with_v6_variance(monkeypatch)
+    plan, _oid = _plan(engine, w)
+    assert [v["kind"] for v in plan["unresolved_variances"]] == ["emits_v6"]
+    assert plan["unresolved_variances"][0]["source_key"] == v6["source_key"]
+    assert plan["exceptions_register_items"] == [] and plan["plan_ok"] is False
+
+
+def test_p2_a_v6_emitting_variance_refuses_apply_before_the_first_write(engine, monkeypatch):
+    w = _world(engine)
+    _with_v6_variance(monkeypatch)
     plan, oid = _plan(engine, w)
-    assert plan["preview_ok"] and plan["variances"]
+    assert plan["preview_ok"] and plan["unresolved_variances"]
     with pytest.raises(OperatorRefusal, match="opening_variances_unresolved") as refused:
         _apply(engine, w, plan, oid)  # only ERP_AR_OPENING_APPLY: no allow-variances switch exists
     assert refused.value.receipt["outcome"] == "refused" and refused.value.receipt["admitted"] == []
