@@ -261,7 +261,7 @@ app_admin, import every partition and seal as the restricted NOLOGIN `erp_billin
     V6 rows (`erp_billing_fact_postings`, version 6; read only). `status` prints `refused_v6: {count, rows:[fact_id,
     billing_account_id, effect_kind, reason, first_seen_at]}` (ids and codes only). Nothing here updates, deletes or
     re-dispositions them; the e2_0031 trigger refuses it for any role. Existing REFUSED V6 rows are only counted and listed.
-  - **C5: held evidence row.** `e2_0041_ar_opening_hold_admissions` (after `e2_0039`; `e2_0040` stays reserved for the
+  - **C5: held evidence row.** `e2_0041_ar_hold_admissions` (after `e2_0039`; `e2_0040` stays reserved for the
     separate writer grant) adds `erp_ar_opening_hold_admissions`: one immutable row per held account Billing admitted after
     the seal (unique per account and per receipt; trigger refuses UPDATE and DELETE; `app_user` SELECT only; **no grant of
     any kind to `erp_billing_opening_writer`**). `admit-holds` writes it in the SAME transaction as

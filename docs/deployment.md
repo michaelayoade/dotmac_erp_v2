@@ -357,7 +357,7 @@ this does not authorize adjusting balances or switching traffic.
   replication or any membership, and PostgreSQL below 15. The migration role needs CREATEROLE only if the role does
   not exist yet (migrations are run by an operator as `erp_owner`, never by the deploy pipeline); production and rehearsal use runbook R1 (a superuser pre-creates the role; `docs/mapping-billing.md`),
   because `app_admin` reaches `erp_owner`'s would-be ADMIN row. Membership is cluster-global: confirm the ERP cluster is not the CP cluster first.
-- Held-balance evidence (`docs/mapping-billing.md`, items C1-C6) adds the head `e2_0041_ar_opening_hold_admissions` (after
+- Held-balance evidence (`docs/mapping-billing.md`, items C1-C6) adds the head `e2_0041_ar_hold_admissions` (after
   `e2_0039_ar_opening_writer_a17`; `e2_0040` stays reserved for the separate writer grant): one additive table
   `erp_ar_opening_hold_admissions` (FORCE RLS; `REVOKE ALL FROM PUBLIC, app_user, platform_api`; `GRANT SELECT TO app_user`;
   trigger refuses UPDATE and DELETE for every role; the downgrade refuses while any row exists). It grants NOTHING to

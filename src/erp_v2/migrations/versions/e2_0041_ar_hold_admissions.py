@@ -26,7 +26,7 @@ from alembic import op
 
 from erp_v2.importer.ar_opening_models import HOLD_TABLE
 
-revision = "e2_0041_ar_opening_hold_admissions"
+revision = "e2_0041_ar_hold_admissions"
 down_revision = "e2_0039_ar_opening_writer_a17"
 branch_labels = None
 depends_on = None

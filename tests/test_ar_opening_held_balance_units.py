@@ -96,6 +96,8 @@ def test_p3_admit_holds_refuses_a_listed_variance_before_any_admission(monkeypat
     s, log1, _receipt = _held_run(monkeypatch, tmp_path)
     s.window.dual_control = "off"
     s.plan_extra = {"variances": [LEDGER_LANE], "unresolved_variances": cli.classify_variances([LEDGER_LANE])}
+    # a self-consistent plan (the sha binds its variances), so the variance stop is what refuses, not the sha check
+    s.plan_extra["plan_sha256"] = cli.plan_sha256(FINGERPRINT, s.digests, [LEDGER_LANE], s.dual, "")
     _no_write(monkeypatch)
     before = list(s.events)
     with pytest.raises(cli.OperatorRefusal, match="opening_variances_unresolved") as raised:
