@@ -489,7 +489,7 @@ def _apply_opening(
     _require(plan["preview_ok"] is True, "plan_has_blockers")
     # Every variance must be listed in the plan (so sha-bound, plan_sha256 covers them) and equal the manifest's own.
     _require(plan["variances"] == manifest_variances(assembly.manifest()), "variances_not_listed_in_plan")
-    # C2: any listed variance is unresolved. Refused BEFORE provisioning (the first write): no V6 can be created.
+    # C2/FQ3: a variance that would emit a V6 fact is unresolved. Refused BEFORE provisioning (the first write).
     require_no_unresolved_variances(plan)
     _require(
         plan["plan_sha256"]
@@ -1871,9 +1871,9 @@ def _load_plan(path: Path, approved: str) -> dict:
 def status_main(argv) -> int:
     """READ-ONLY reconcile: the DB admissions for (window, plan) against the union of the progress logs, plus the F7
     entry check as a DATABASE-ONLY check (one-to-one plan / ERP / live Billing rows, population digest recomputed from
-    the live rows against the verified seal; any hold refuses; also a listed variance, a REFUSED V6 row, or held
-    evidence that is missing or differs). Prints JSON (ids and counts only), including `refused_v6` rows by id. Writes
-    and modifies nothing.
+    the live rows against the verified seal; any hold refuses; also a V6-emitting variance (memo and batch ones do
+    not block), a REFUSED V6 row, or held evidence that is missing or differs). Prints JSON (ids and counts only),
+    including `refused_v6` rows by id. Writes and modifies nothing.
 
     Exit 0 consistent (read `f7_ready`), 6 evidence defect (the log names a partition the DB lacks: STOP and
     escalate), 7 with --require-f7 when F7 is not ready, 2 refused. A process exit code 0 or a receipt is never F7
@@ -1914,7 +1914,7 @@ def status_main(argv) -> int:
                 # C4: REFUSED V6 rows are listed by id and never modified (the e2_0031 trigger refuses it anyway).
                 v6 = pause.refused_v6_rows(db, scope.tenant_id)
                 report["refused_v6"] = {"count": len(v6), "rows": v6}
-                report["opening_variances_listed"] = len(blocking_variances(approved["variances"]))
+                report["opening_variances_blocking"] = len(blocking_variances(approved["variances"]))
                 report["exceptions_register_items"] = exceptions_register_items(approved["variances"])
         finally:
             engine.dispose()
@@ -1954,6 +1954,10 @@ def main(argv=None) -> int:
                 _require(bool(args.coupled_watermark), "coupled_watermark_required")
                 _budget_policy(args)  # refuse before any database is touched
             payload, code = _run(args), 0
+            if args.command == "plan":  # FQ3: open, non-blocking items are always printed
+                print(
+                    f"ar opening plan: {len(payload.get('exceptions_register_items', []))} exceptions-register item(s)"
+                )
             if args.command == "plan" and not payload["plan_ok"]:
                 code = 3  # blockers (`preview_ok` false) or a listed variance: the plan cannot be applied
                 if payload["preview_ok"]:

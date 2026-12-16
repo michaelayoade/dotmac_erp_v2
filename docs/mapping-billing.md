@@ -247,7 +247,7 @@ app_admin, import every partition and seal as the restricted NOLOGIN `erp_billin
   post-seal admissions are counted separately and never as originals; each must also carry this plan's hold key
   (`erp-ar-opening-hold:<plan16>:<account>`) as its import receipt's request identity and a well-formed reviewed
   disposition digest. An exit code, a receipt or the local log is never F7 evidence. Held-balance additions (below): F7
-  also refuses `opening_variances_listed:<n>`, `refused_v6_present:<n>`, `held_evidence_missing:<n>` and
+  also refuses `opening_variances_blocking:<n>`, `refused_v6_present:<n>`, `held_evidence_missing:<n>` and
   `held_evidence_differs`.
 - **Held-balance evidence, variance stop and V6 visibility (design `c0-held-balance-design.md`, items C1-C6).**
   - **C1/C2: variance stop (aligned to Michael's 16-Dec rulings FQ3/FQ4/P2, register v3169).** `plan` lists in

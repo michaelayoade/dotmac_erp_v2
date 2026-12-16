@@ -89,12 +89,42 @@ def test_p2_apply_refuses_a_listed_variance_before_provisioning_anything(monkeyp
 
 @pytest.mark.parametrize("variance", [MEMO, BATCH], ids=["memo", "batch"])
 def test_fq3_memo_and_batch_variances_do_not_block_apply_and_are_itemised_in_the_receipt(monkeypatch, variance) -> None:
-    s = Seams(monkeypatch, dual="on")
+    s = Seams(monkeypatch, dual="on", variances=[variance])  # the sha binds the variance; the sha check is not loosened
     monkeypatch.setattr(cli, "manifest_variances", lambda manifest: [variance])
-    s.plan_extra = {"variances": [variance], "unresolved_variances": [], "plan_ok": True}
+    s.plan_extra = {"unresolved_variances": [], "plan_ok": True}
     receipt = s.apply()
     assert receipt["sealed"] is True and s.seals == 1
     assert receipt["exceptions_register_items"] == [{**variance, "kind": "memo_or_batch"}]
+
+
+@pytest.mark.parametrize(
+    ("variance", "blocks"),
+    [
+        (LEDGER_LANE, True),  # a18: ledger_lane at partition level emits V6
+        ({**LEDGER_LANE, "basis": "some_future_basis"}, True),  # unknown basis at partition level: fail closed
+        ({**LEDGER_LANE, "basis": ""}, True),
+        ({**LEDGER_LANE, "basis": None}, True),
+        ({**LEDGER_LANE, "basis": "document_residual"}, False),
+        ({**LEDGER_LANE, "basis": "stored_balance"}, False),
+        ({**LEDGER_LANE, "basis": "rebuild"}, False),
+        (BATCH, False),  # batch level (no partition) emits no V6
+        ({**BATCH, "basis": "some_future_basis"}, False),
+    ],
+    ids=[
+        "ledger-lane",
+        "unknown",
+        "empty",
+        "none",
+        "document-residual",
+        "stored-balance",
+        "rebuild",
+        "batch",
+        "batch-unknown",
+    ],
+)
+def test_l1_variance_emits_v6_pins_the_a18_rule_and_fails_closed(variance, blocks) -> None:
+    assert pause.variance_emits_v6(variance) is blocks
+    assert [v["kind"] for v in cli.classify_variances([variance])] == ["emits_v6" if blocks else "memo_or_batch"]
 
 
 def test_fq3_a_stored_kind_is_never_trusted_a_v6_variance_relabelled_memo_still_blocks() -> None:
@@ -164,11 +194,13 @@ def test_f1_f7_stops_on_each_new_problem_alone_and_together(monkeypatch) -> None
     w = F7World(monkeypatch)
     assert w.problems() == []
     assert w.problems(plan_variances=[]) == []
-    assert w.problems(plan_variances=[LEDGER_LANE, MEMO]) == ["opening_variances_listed:1"]  # FQ3: memo does not count
+    assert w.problems(plan_variances=[LEDGER_LANE, MEMO]) == [
+        "opening_variances_blocking:1"
+    ]  # FQ3: memo does not count
     assert w.problems(plan_variances=[MEMO, BATCH]) == []  # FQ3: exceptions-register items never block F7
     w.refused_v6 = [{"fact_id": "f1"}, {"fact_id": "f2"}, {"fact_id": "f3"}]
     assert w.problems() == ["refused_v6_present:3"]
-    assert w.problems(plan_variances=[LEDGER_LANE]) == ["opening_variances_listed:1", "refused_v6_present:3"]
+    assert w.problems(plan_variances=[LEDGER_LANE]) == ["opening_variances_blocking:1", "refused_v6_present:3"]
 
 
 def _admitted_hold(monkeypatch):
@@ -218,7 +250,7 @@ def test_f1_a_listed_hold_that_is_unresolved_is_held_unresolved_not_evidence_mis
     assert w.problems() == ["held_unresolved:1"]
 
 
-@pytest.mark.parametrize("problem", ["opening_variances_listed:1", "refused_v6_present:1", "held_evidence_missing:1"])
+@pytest.mark.parametrize("problem", ["opening_variances_blocking:1", "refused_v6_present:1", "held_evidence_missing:1"])
 def test_f1_holds_resolved_is_impossible_while_any_of_them_holds(monkeypatch, tmp_path, problem) -> None:
     s, log1, _r = _held_run(monkeypatch, tmp_path)
     s.window.dual_control = "off"
@@ -280,7 +312,7 @@ def test_v1_status_lists_refused_v6_rows_by_id_and_stops_require_f7(monkeypatch,
     assert cli.main([*base, "--require-f7"]) == 7
     out = json.loads(capsys.readouterr().out)
     assert out["refused_v6"] == {"count": 1, "rows": rows}  # ids and codes only
-    assert out["opening_variances_listed"] == 0
+    assert out["opening_variances_blocking"] == 0
     assert seen["plan_variances"] == [] and set(seen["plan_command_digests"]) == set(
         json.loads(plan.read_text())["command_digests"]
     )
