@@ -150,7 +150,7 @@ def test_b10_main_refuses_a_missing_or_offsetless_timestamp_before_any_receipt(t
 
 @pytest.mark.parametrize(
     ("preview_ok", "unresolved", "want", "why"),
-    [(True, [], 0, None), (False, [], 3, None), (True, [{"kind": "memo_or_batch"}], 3, "opening_variances_unresolved")],
+    [(True, [], 0, None), (False, [], 3, None), (True, [{"kind": "emits_v6"}], 3, "opening_variances_unresolved")],
     ids=["clean", "blockers", "unresolved-variance"],
 )
 def test_c1_plan_exits_3_when_plan_ok_is_false_and_says_why(
