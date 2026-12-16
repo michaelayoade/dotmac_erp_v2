@@ -453,7 +453,7 @@ requires-dist = [
     { name = "dotmac-imports", specifier = "==0.2.0a1", index = "https://registry.dotmac.io/api/packages/dotmac/pypi/simple/" },
     { name = "dotmac-inbox", specifier = "==0.1.0a3", index = "https://registry.dotmac.io/api/packages/dotmac/pypi/simple/" },
     { name = "dotmac-inventory", specifier = "==0.2.0a1", index = "https://registry.dotmac.io/api/packages/dotmac/pypi/simple/" },
-    { name = "dotmac-kernel", specifier = "==0.1.0a111", index = "https://registry.dotmac.io/api/packages/dotmac/pypi/simple/" },
+    { name = "dotmac-kernel", specifier = "==0.1.0a112", index = "https://registry.dotmac.io/api/packages/dotmac/pypi/simple/" },
     { name = "dotmac-numbering", specifier = "==0.1.0a3", index = "https://registry.dotmac.io/api/packages/dotmac/pypi/simple/" },
     { name = "dotmac-party", specifier = "==0.1.0a1", index = "https://registry.dotmac.io/api/packages/dotmac/pypi/simple/" },
     { name = "dotmac-payables", specifier = "==0.1.0a7", index = "https://registry.dotmac.io/api/packages/dotmac/pypi/simple/" },
@@ -569,7 +569,7 @@ wheels = [
 
 [[package]]
 name = "dotmac-kernel"
-version = "0.1.0a111"
+version = "0.1.0a112"
 source = { registry = "https://registry.dotmac.io/api/packages/dotmac/pypi/simple/" }
 dependencies = [
     { name = "argon2-cffi" },
@@ -579,9 +579,9 @@ dependencies = [
     { name = "pydantic-settings" },
     { name = "sqlalchemy" },
 ]
-sdist = { url = "https://registry.dotmac.io/api/packages/dotmac/pypi/files/dotmac-kernel/0.1.0a111/dotmac_kernel-0.1.0a111.tar.gz", hash = "sha256:6ac2055e096d09c6cde510926d4b1eb13ba57c33e3f428d48422013828722180" }
+sdist = { url = "https://registry.dotmac.io/api/packages/dotmac/pypi/files/dotmac-kernel/0.1.0a112/dotmac_kernel-0.1.0a112.tar.gz", hash = "sha256:42b8ff769042a4606ef10dd70881a49449e7337aac4f24a9c099a1329b1f816e" }
 wheels = [
-    { url = "https://registry.dotmac.io/api/packages/dotmac/pypi/files/dotmac-kernel/0.1.0a111/dotmac_kernel-0.1.0a111-py3-none-any.whl", hash = "sha256:ebd31f98384ca9c2b2964a3d9f94cf076baa45e4c8ed7dc27d178f0e12ceedc2" },
+    { url = "https://registry.dotmac.io/api/packages/dotmac/pypi/files/dotmac-kernel/0.1.0a112/dotmac_kernel-0.1.0a112-py3-none-any.whl", hash = "sha256:7d909cf4047edbb06b549e0e68628ca5efe7012615e0325377a0168b67fbf1d3" },
 ]
 
 [[package]]
