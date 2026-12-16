@@ -44,11 +44,15 @@ BATCH = {**LEDGER_LANE, "partition": None, "basis": "ledger_lane"}
 # --- C1: the plan reports every listed variance --------------------------------------------------------------------
 
 
-def test_p1_every_listed_variance_is_unresolved_and_classified_by_what_billing_would_create() -> None:
+def test_p1_every_listed_variance_is_classified_by_what_billing_would_create() -> None:
     got = cli.classify_variances([LEDGER_LANE, MEMO, BATCH])
     assert [v["kind"] for v in got] == ["emits_v6", "memo_or_batch", "memo_or_batch"]
     assert [{k: v for k, v in g.items() if k != "kind"} for g in got] == [LEDGER_LANE, MEMO, BATCH]  # nothing dropped
     assert cli.classify_variances([]) == []
+    # FQ3: only the V6-emitting one blocks; memo and batch are itemised exceptions-register items.
+    assert cli.blocking_variances([LEDGER_LANE, MEMO, BATCH]) == [{**LEDGER_LANE, "kind": "emits_v6"}]
+    assert [v["source_key"] for v in cli.exceptions_register_items([LEDGER_LANE, MEMO, BATCH])] == ["inv-1", "inv-1"]
+    assert {v["kind"] for v in cli.exceptions_register_items([LEDGER_LANE, MEMO, BATCH])} == {"memo_or_batch"}
 
 
 # --- C2: refused before the first write -----------------------------------------------------------------------------
@@ -67,12 +71,10 @@ def _no_write(monkeypatch) -> None:
     "extra",
     [
         {"variances": [LEDGER_LANE], "unresolved_variances": cli.classify_variances([LEDGER_LANE])},
-        {"variances": [MEMO], "unresolved_variances": cli.classify_variances([MEMO])},
-        {"variances": [BATCH], "unresolved_variances": cli.classify_variances([BATCH])},
         {"plan_ok": False},  # a plan that says it is not ok is never applied, whatever else it carries
         {"unresolved_variances": cli.classify_variances([LEDGER_LANE])},
     ],
-    ids=["ledger-lane-partition", "memo", "batch", "plan-ok-false", "unresolved-only"],
+    ids=["ledger-lane-partition", "plan-ok-false", "unresolved-only"],
 )
 def test_p2_apply_refuses_a_listed_variance_before_provisioning_anything(monkeypatch, extra) -> None:
     s = Seams(monkeypatch, dual="on")
@@ -83,6 +85,42 @@ def test_p2_apply_refuses_a_listed_variance_before_provisioning_anything(monkeyp
         s.apply()
     assert raised.value.receipt["outcome"] == "refused" and raised.value.receipt["admitted"] == []
     assert s.events == [] and s.calls == [] and s.committed == {} and s.seals == 0  # nothing imported, nothing sealed
+
+
+@pytest.mark.parametrize("variance", [MEMO, BATCH], ids=["memo", "batch"])
+def test_fq3_memo_and_batch_variances_do_not_block_apply_and_are_itemised_in_the_receipt(monkeypatch, variance) -> None:
+    s = Seams(monkeypatch, dual="on")
+    monkeypatch.setattr(cli, "manifest_variances", lambda manifest: [variance])
+    s.plan_extra = {"variances": [variance], "unresolved_variances": [], "plan_ok": True}
+    receipt = s.apply()
+    assert receipt["sealed"] is True and s.seals == 1
+    assert receipt["exceptions_register_items"] == [{**variance, "kind": "memo_or_batch"}]
+
+
+def test_fq3_a_stored_kind_is_never_trusted_a_v6_variance_relabelled_memo_still_blocks() -> None:
+    relabelled = {**LEDGER_LANE, "kind": "memo_or_batch"}
+    with pytest.raises(cli.OperatorRefusal, match="opening_variances_unresolved"):
+        cli.require_no_unresolved_variances({"variances": [relabelled], "unresolved_variances": [relabelled]})
+    cli.require_no_unresolved_variances({"variances": [MEMO, BATCH], "unresolved_variances": [], "plan_ok": True})
+
+
+def test_fq4_nothing_resolves_or_edits_a_variance_only_a_rebuilt_plan_does(monkeypatch) -> None:
+    # (a) no operator surface: the CLI has no option that waives, accepts, resolves or edits a variance or a plan
+    source = (ROOT / "importer" / "ar_opening_cli.py").read_text()
+    flags = set(re.findall(r'add_argument\(\s*"(--[a-z0-9-]+)"', source))
+    assert flags, "flag scan found nothing: the test would pass vacuously"
+    assert not {f for f in flags if re.search(r"resolv|waive|accept|allow-variance|ignore-variance|edit-plan", f)}, (
+        flags
+    )
+    # (b) an edited plan (variances dropped to look clean) is refused: the plan must equal the manifest's own variances
+    s = Seams(monkeypatch, dual="on")
+    monkeypatch.setattr(cli, "manifest_variances", lambda manifest: [LEDGER_LANE])
+    s.plan_extra = {"variances": [], "unresolved_variances": [], "plan_ok": True}
+    _no_write(monkeypatch)
+    with pytest.raises(cli.OperatorRefusal) as raised:
+        s.apply()
+    assert raised.value.reason in {"variances_not_listed_in_plan", "plan_sha_not_self_consistent"}
+    assert s.events == [] and s.calls == [] and s.seals == 0
 
 
 def test_p2_a_clean_plan_still_applies(monkeypatch) -> None:
@@ -126,10 +164,11 @@ def test_f1_f7_stops_on_each_new_problem_alone_and_together(monkeypatch) -> None
     w = F7World(monkeypatch)
     assert w.problems() == []
     assert w.problems(plan_variances=[]) == []
-    assert w.problems(plan_variances=[LEDGER_LANE, MEMO]) == ["opening_variances_listed:2"]
+    assert w.problems(plan_variances=[LEDGER_LANE, MEMO]) == ["opening_variances_listed:1"]  # FQ3: memo does not count
+    assert w.problems(plan_variances=[MEMO, BATCH]) == []  # FQ3: exceptions-register items never block F7
     w.refused_v6 = [{"fact_id": "f1"}, {"fact_id": "f2"}, {"fact_id": "f3"}]
     assert w.problems() == ["refused_v6_present:3"]
-    assert w.problems(plan_variances=[BATCH]) == ["opening_variances_listed:1", "refused_v6_present:3"]
+    assert w.problems(plan_variances=[LEDGER_LANE]) == ["opening_variances_listed:1", "refused_v6_present:3"]
 
 
 def _admitted_hold(monkeypatch):
@@ -357,3 +396,28 @@ def test_c0_the_ledger_ruling_nothing_here_posts_or_maps_a_held_release() -> Non
     for name in ("ar_opening_cli.py", "ar_opening_pause.py"):
         body = (ROOT / "importer" / name).read_text()
         assert "post_consequence" not in body and "JournalEntry" not in body
+
+
+# --- P2: a write to a held account between cutoff and seal is a fence breach; the account stays blocked -------------------
+
+
+def test_p2_fence_breached_held_account_is_never_admitted_and_never_resolved_in_f7(monkeypatch, tmp_path) -> None:
+    from dotmac_billing import opening_lane
+    from dotmac_billing.errors import BillingRuleViolation
+
+    s, log1, _r = _held_run(monkeypatch, tmp_path)
+    real = s._admit_hold
+
+    def selective(db, *, scope, command, authority):
+        if command.import_command.partition.source_account_key == "p07":
+            raise BillingRuleViolation("opening_hold_post_seal_activity", "write after cutoff")
+        return real(db, scope=scope, command=command, authority=authority)
+
+    monkeypatch.setattr(opening_lane, "admit_held_opening_lane_partition", selective)
+    out = s.run_holds(tmp_path / "h1.progress", budget=pause.BudgetPolicy(36000, 2, 34.0), prior=[log1])
+    breach = out["unresolvable"]
+    assert out["outcome"] == "hold_unresolvable" and out["outcome"] != "holds_resolved"
+    assert [b["partition"] for b in breach] == ["p07"]
+    assert breach[0]["fence_breach"] is True and breach[0]["disposition"] == "manual_exceptions_review"
+    assert "p07" not in [h["partition"] for h in out["hold_admitted"]]  # never admitted
+    assert s.f7_check() == ["held_unresolved:1"]  # never resolved: F7 keeps refusing

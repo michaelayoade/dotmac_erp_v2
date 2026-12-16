@@ -592,6 +592,14 @@ def hold_request_identities(db, receipt_ids) -> dict[str, str]:
     return {str(r[0]): str(r[1]) for r in rows}
 
 
+def variance_emits_v6(variance) -> bool:
+    """FQ3 (Michael, 16 Dec): True only for a ledger-lane PARTITION variance, the one kind Billing turns into a V6 fact.
+    A memo-basis or batch-level variance emits no V6 fact: it does not block, it is an exceptions-register item.
+    Decided from the variance's own basis and partition, never from a stored `kind`."""
+
+    return variance.get("basis") == "ledger_lane" and variance.get("partition") is not None
+
+
 def f7_problems(
     db,
     *,
@@ -693,8 +701,10 @@ def f7_problems(
     unresolved = listed - held["admitted"]
     if unresolved:
         problems.append(f"held_unresolved:{len(unresolved)}")
-    if plan_variances:
-        problems.append(f"opening_variances_listed:{len(plan_variances)}")
+    # FQ3: only a variance that emits a V6 fact blocks F7; memo and batch ones are exceptions-register items.
+    blocking = [v for v in plan_variances if variance_emits_v6(v)]
+    if blocking:
+        problems.append(f"opening_variances_listed:{len(blocking)}")
     refused_v6 = refused_v6_rows(db, scope.tenant_id)
     if refused_v6:
         problems.append(f"refused_v6_present:{len(refused_v6)}")

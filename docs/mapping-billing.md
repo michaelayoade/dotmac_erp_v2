@@ -250,14 +250,22 @@ app_admin, import every partition and seal as the restricted NOLOGIN `erp_billin
   also refuses `opening_variances_listed:<n>`, `refused_v6_present:<n>`, `held_evidence_missing:<n>` and
   `held_evidence_differs`.
 - **Held-balance evidence, variance stop and V6 visibility (design `c0-held-balance-design.md`, items C1-C6).**
-  - **C1/C2: variance stop.** `plan` lists every listed variance in `unresolved_variances` (each classified `emits_v6`
-    for a ledger-lane partition-level variance, `memo_or_batch` otherwise) and reports `plan_ok = preview_ok and no
-    listed variance`. By default EVERY listed variance is unresolved (fail closed; `preview_ok` keeps its meaning).
-    `apply` and `admit-holds` refuse `opening_variances_unresolved` BEFORE their first write (before provisioning /
-    before any hold admission), so this CLI can never create a V6 fact: Billing emits one inside the partition's own
-    import transaction (an original before the seal, a held partition at hold admission). An approved plan made before
-    this change has no `unresolved_variances` key and is `plan_drift` on resume (intended).
-  - **C3/C4: F7 and visibility.** `status --require-f7` stops on listed variances (from the sha-bound plan) and on REFUSED
+  - **C1/C2: variance stop (aligned to Michael's 16-Dec rulings FQ3/FQ4/P2, register v3169).** `plan` lists in
+    `unresolved_variances` only a variance that would emit a V6 fact (`emits_v6`: a ledger-lane partition-level
+    variance) and reports `plan_ok = preview_ok and no such variance` (`preview_ok` keeps its meaning). Memo-basis
+    (`document_residual`, `stored_balance`, `rebuild`) and batch-level variances emit no V6 fact: they do NOT block
+    and are listed as `exceptions_register_items` (an open exceptions-register item each) in the plan and in the
+    `apply` / `admit-holds` receipts. `apply` and `admit-holds` refuse `opening_variances_unresolved` BEFORE their
+    first write (before provisioning / before any hold admission) for an `emits_v6` variance, so this CLI can never
+    create a V6 fact. The check re-classifies the sha-bound `variances`; a stored `kind` is never trusted. **FQ4:**
+    nothing marks a variance resolved or edits a plan; it leaves only through a source-side correction (manual
+    correction tool) and a rebuilt plan from a fresh extract. **FQ2:** the opening business date is the economic
+    cutoff for every opening (census cutoff = opening TB `as_of`); the command instant, seal and posting date are
+    audit stamps only. **P2:** nobody writes to held accounts between cutoff and seal; any write is a fence breach,
+    the account is never admitted (`admit-holds` records it `hold_unresolvable`, `fence_breach: true`, disposition
+    `manual_exceptions_review`) and F7 keeps refusing `held_unresolved:<n>`. An approved plan made before this change
+    has no `exceptions_register_items` key and is `plan_drift` on resume (intended).
+  - **C3/C4: F7 and visibility.** `status --require-f7` stops on listed `emits_v6` variances only (from the sha-bound plan) and on REFUSED
     V6 rows (`erp_billing_fact_postings`, version 6; read only). `status` prints `refused_v6: {count, rows:[fact_id,
     billing_account_id, effect_kind, reason, first_seen_at]}` (ids and codes only). Nothing here updates, deletes or
     re-dispositions them; the e2_0031 trigger refuses it for any role. Existing REFUSED V6 rows are only counted and listed.
