@@ -176,6 +176,7 @@ def test_the_evidence_table_is_append_only_unique_and_constrained(engine):
         for statement in (
             f"UPDATE public.{HOLD_TABLE} SET applied_by = 'x' WHERE tenant_id = :t",
             f"DELETE FROM public.{HOLD_TABLE} WHERE tenant_id = :t",
+            f"TRUNCATE public.{HOLD_TABLE}",  # the append-only rule holds against TRUNCATE too
         ):
             with pytest.raises(sa.exc.DBAPIError, match="immutable"), conn.begin():
                 _set(conn, tenant)
@@ -349,3 +350,63 @@ def test_h4_an_account_or_key_in_both_populations_or_a_held_row_on_another_windo
         with pytest.raises(HoldingRefused) as raised:
             _positions(engine, tenant, monkeypatch, amounts)
         assert raised.value.code == code, code
+
+
+# --- C5: the CLI's own INSERT and read-back (`pause.insert_hold_evidence`) against the real table ---------------------
+
+
+def _evidence(**over) -> dict:
+    row = {
+        "billing_account_id": str(uuid4()),
+        "billing_receipt_id": str(uuid4()),
+        "posting_group_id": str(uuid4()),
+        "window_id": str(WINDOW),
+        "plan_sha256": PLAN,
+        "census_sha256": CENSUS_DIGEST,
+        "snapshot_sha256": SNAPSHOT,
+        "manifest_fingerprint": MANIFEST,
+        "plan_command_digest": "e" * 64,
+        "command_digest": "f" * 64,
+        "disposition_digest": DISPOSITION,
+        "source_account_key": "held-key",
+        "currency": "NGN",
+        "receivable_minor": 1000,
+        "credit_minor": 10,
+    }
+    return {**row, **over}
+
+
+def _insert(engine, tenant, evidence):
+    from erp_v2.importer import ar_opening_pause as pause
+
+    with Session(engine) as db, db.begin():
+        db.execute(sa.text("SELECT set_config('app.current_tenant', :t, true)"), {"t": str(tenant)})
+        return pause.insert_hold_evidence(db, tenant_id=tenant, evidence=evidence, applied_by="maker-1")
+
+
+def _count(engine, tenant) -> int:
+    with engine.connect() as conn:
+        return conn.scalar(sa.text(f"SELECT count(*) FROM public.{HOLD_TABLE} WHERE tenant_id = :t"), {"t": tenant})
+
+
+def test_c5_insert_hold_evidence_inserts_reads_back_replays_and_exposes_a_conflict(engine):
+    tenant = _tenant(engine)
+    first = _evidence()
+    assert _insert(engine, tenant, first) == first  # inserted, and the read-back is exactly the evidence
+    assert _count(engine, tenant) == 1
+    assert _insert(engine, tenant, first) == first  # an exact replay adds no second row
+    assert _count(engine, tenant) == 1
+    other = _evidence(billing_account_id=first["billing_account_id"], billing_receipt_id=str(uuid4()))
+    assert _insert(engine, tenant, other) != other  # ON CONFLICT DO NOTHING: the persisted row is the first one,
+    assert _insert(engine, tenant, other) == first  # so the CLI's `persisted == evidence` check refuses it
+    assert _count(engine, tenant) == 1
+
+
+def test_z_the_downgrade_refuses_while_evidence_rows_exist(engine):
+    tenant = _tenant(engine)
+    _insert(engine, tenant, _evidence())
+    cfg = build_config(engine.url.render_as_string(hide_password=False))
+    with pytest.raises(RuntimeError, match="refusing to drop"):
+        command.downgrade(cfg, PREVIOUS_HEAD)
+    with engine.connect() as conn:  # nothing was dropped
+        assert conn.scalar(sa.text("SELECT to_regclass(:t) IS NOT NULL"), {"t": f"public.{HOLD_TABLE}"})

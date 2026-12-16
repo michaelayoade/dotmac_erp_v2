@@ -215,16 +215,17 @@ class A13Billing:
         return out
 
     def held_account_ids(self, db: Session) -> frozenset[str]:
-        """The sealed hold list (billing a17 ``get_opening_hold_list``): the accounts that must each have an ERP
-        held-admission evidence row (C6 ``held_unresolved``). Read only; a billing refusal refuses."""
+        """The sealed hold list: the exported ``get_opening_window_seal(...).command.held_account_ids`` (empty before
+        the seal), the accounts that must each have an ERP held-admission evidence row (C6 ``held_unresolved``)."""
+        from dotmac_billing import get_opening_window_seal
         from dotmac_billing.errors import BillingError
-        from dotmac_billing.opening_window_queries import get_opening_hold_list
 
         scope = self._scope(db)
         try:
-            return frozenset(str(a) for a in get_opening_hold_list(db, scope=scope))
+            seal = get_opening_window_seal(db, scope=scope)
         except BillingError as exc:
             return refuse("billing_hold_list_unavailable", str(getattr(exc, "code", "billing_refused")))
+        return frozenset() if seal is None else frozenset(str(a) for a in seal.command.held_account_ids)
 
     def window_manifest_fingerprint(self, db: Session, window_id: str) -> str:
         """The sealed billing window's bound manifest fingerprint (a missing, different or unsealed window refuses)."""

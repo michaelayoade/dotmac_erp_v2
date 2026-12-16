@@ -481,6 +481,32 @@ _V6_SQL = (
 )
 
 
+_HOLD_INSERT_SQL = (
+    "INSERT INTO public.{t} (id, tenant_id, applied_by, {cols}) VALUES (:id, :t, :by, {vals}) "
+    "ON CONFLICT (tenant_id, billing_account_id) DO NOTHING"
+)
+
+
+def insert_hold_evidence(db, *, tenant_id: UUID, evidence: Mapping[str, object], applied_by: str) -> dict | None:
+    """C5: INSERT the held-evidence row (operator session, inside Billing's hold-admission transaction); returns the
+    row really persisted for the account. `ON CONFLICT DO NOTHING` also swallows a CONFLICTING row, so the caller
+    compares the returned row with `evidence` and refuses on any difference (an exact replay passes, no second row)."""
+
+    uuid_columns = {"billing_account_id", "billing_receipt_id", "posting_group_id", "window_id"}
+    columns = HOLD_EVIDENCE_COLUMNS
+    sql = _HOLD_INSERT_SQL.format(t=HOLD_TABLE, cols=", ".join(columns), vals=", ".join(f":{c}" for c in columns))
+    db.execute(
+        sa.text(sql),
+        {
+            "id": uuid5(NAMESPACE_URL, f"erp-ar-opening-hold-admission:{evidence['billing_receipt_id']}"),
+            "t": tenant_id,
+            "by": applied_by,
+            **{c: (UUID(str(evidence[c])) if c in uuid_columns else evidence[c]) for c in columns},
+        },
+    )
+    return persisted_hold_evidence(db, tenant_id, UUID(str(evidence["billing_account_id"])))
+
+
 def refused_v6_rows(db, tenant_id: UUID) -> list[dict]:
     """C4: every REFUSED V6 mapper row, as ids and codes only (never amounts or party data). Read only: nothing here
     updates, deletes or re-dispositions them (the e2_0031 trigger refuses that for any role)."""
@@ -717,10 +743,9 @@ def _held_evidence_differs(
             return True
         if plan_command_digests.get(account) != row["plan_command_digest"]:
             return True
-        keyed = getattr(
-            admission, "import_command_digest", None
-        )  # not exposed by every Billing pin: closed by C8 (a19 reader)
-        if keyed is not None and str(keyed) != row["command_digest"]:
+        # Required on Billing a18 (`OpeningHoldAdmissionV1.import_command_digest`): read directly, so a pin that drops
+        # it fails loudly (AttributeError) instead of silently skipping the comparison.
+        if str(admission.import_command_digest) != row["command_digest"]:
             return True
     return False
 

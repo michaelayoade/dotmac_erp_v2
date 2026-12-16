@@ -6,7 +6,7 @@ second population, disjoint from `erp_ar_opening_admissions`; the holdings ancho
 Posture, mirroring e2_0029 (and the e2_0038 grant lines):
 - `REVOKE ALL FROM PUBLIC, app_user, platform_api`, then `GRANT SELECT TO app_user` (the mapper reads it); the runtime
   role gets no write.
-- A trigger refuses UPDATE and DELETE even for the owner role (append-only).
+- Triggers refuse UPDATE, DELETE and TRUNCATE even for the owner role (append-only).
 - INSERT is by the operator/migration session after `RESET ROLE`, in the same transaction as Billing's hold admission
   (`admit-holds`), exactly as for the originals. NOTHING is granted to the restricted opening writer
   `erp_billing_opening_writer`: this migration does not touch that role, its privileges or any membership. The
@@ -91,6 +91,16 @@ def upgrade() -> None:
         f"CREATE TRIGGER {t}_guard BEFORE UPDATE OR DELETE ON public.{t} "
         f"FOR EACH ROW EXECUTE FUNCTION public.{t}_guard()"
     )
+    # The append-only rule also holds against TRUNCATE (as e2_0030); an emptied table would pass the downgrade guard.
+    op.execute(
+        f"CREATE FUNCTION public.{t}_no_truncate() RETURNS trigger LANGUAGE plpgsql AS $$ "
+        "BEGIN RAISE EXCEPTION 'AR opening hold admission evidence is immutable' "
+        "USING ERRCODE = 'integrity_constraint_violation'; END $$"
+    )
+    op.execute(
+        f"CREATE TRIGGER {t}_no_truncate BEFORE TRUNCATE ON public.{t} "
+        f"FOR EACH STATEMENT EXECUTE FUNCTION public.{t}_no_truncate()"
+    )
     op.execute(f"REVOKE ALL ON public.{t} FROM PUBLIC, app_user, platform_api")
     op.execute(f"GRANT SELECT ON public.{t} TO app_user")
 
@@ -102,3 +112,4 @@ def downgrade() -> None:
         raise RuntimeError(f"refusing to drop {t}: AR opening hold admission evidence exists")
     op.drop_table(t)
     op.execute(f"DROP FUNCTION IF EXISTS public.{t}_guard()")
+    op.execute(f"DROP FUNCTION IF EXISTS public.{t}_no_truncate()")

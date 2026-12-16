@@ -1165,6 +1165,7 @@ def _hold_admission(account, window=WINDOW, digest="sha256:" + "ab" * 32):
         billing_account_id=UUID(account),
         window_id=window,
         receipt_id=uuid5(NAMESPACE_URL, "hold-receipt:" + account),
+        import_command_digest="ff" * 32,
         disposition=SimpleNamespace(disposition_digest=digest),
     )
 

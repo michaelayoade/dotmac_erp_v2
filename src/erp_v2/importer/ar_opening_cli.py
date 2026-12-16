@@ -52,7 +52,7 @@ from sqlalchemy.orm import Session
 from erp_v2.importer import ar_opening_pause as pause
 from erp_v2.importer import ar_opening_role as role_guard
 from erp_v2.importer.ar_census import CensusError, CurrencyRelabelError, parse_relabel_keys
-from erp_v2.importer.ar_opening_models import HOLD_TABLE, TABLE, WRITER_ROLE
+from erp_v2.importer.ar_opening_models import TABLE, WRITER_ROLE
 from erp_v2.importer.billing_opening import HEADER_RATE_ROUNDING
 
 # A BillingError at import that is an OPERATIONAL HOLD (billing a17 `OPERATIONAL_HOLD_REASONS`): the partition is left
@@ -974,9 +974,6 @@ def admit_holds(engine, **kwargs) -> dict:
         raise OperatorRefusal(f"{prefix}:{type(exc).__name__}", receipt) from exc
 
 
-_HOLD_UUID_COLUMNS = frozenset({"billing_account_id", "billing_receipt_id", "posting_group_id", "window_id"})
-
-
 def _admit_holds(
     engine,
     *,
@@ -1175,29 +1172,12 @@ def _admit_holds(
                         "receivable_minor": receivable_minor,
                         "credit_minor": credit_minor,
                     }
-                    db.execute(
-                        sa.text(
-                            f"INSERT INTO public.{HOLD_TABLE} (id, tenant_id, source_account_key, currency, "
-                            "billing_account_id, billing_receipt_id, posting_group_id, window_id, plan_sha256, "
-                            "census_sha256, snapshot_sha256, manifest_fingerprint, plan_command_digest, "
-                            "command_digest, disposition_digest, receivable_minor, credit_minor, applied_by) VALUES "
-                            "(:id, :t, :source_account_key, :currency, :billing_account_id, :billing_receipt_id, "
-                            ":posting_group_id, :window_id, :plan_sha256, :census_sha256, :snapshot_sha256, "
-                            ":manifest_fingerprint, :plan_command_digest, :command_digest, :disposition_digest, "
-                            ":receivable_minor, :credit_minor, :by) "
-                            "ON CONFLICT (tenant_id, billing_account_id) DO NOTHING"
-                        ),
-                        {
-                            "id": uuid5(NAMESPACE_URL, f"erp-ar-opening-hold-admission:{result.receipt_id}"),
-                            "t": scope.tenant_id,
-                            "by": maker_ref,
-                            **{k: (UUID(v) if k in _HOLD_UUID_COLUMNS else v) for k, v in evidence.items()},
-                        },
+                    # DO NOTHING also swallows a CONFLICTING row: `insert_hold_evidence` returns what is persisted and
+                    # it must be exactly this admission (as for the originals' INSERT); an exact replay passes and
+                    # adds no second row, a mismatch refuses and rolls Billing's admission back with it.
+                    persisted = pause.insert_hold_evidence(
+                        db, tenant_id=scope.tenant_id, evidence=evidence, applied_by=maker_ref
                     )
-                    # DO NOTHING also swallows a CONFLICTING row. Read back what is persisted and require it to be
-                    # exactly this admission (the same pattern as the originals' INSERT); an exact replay passes and
-                    # added no second row, a mismatch refuses and rolls Billing's admission back with it.
-                    persisted = pause.persisted_hold_evidence(db, scope.tenant_id, result.billing_account_id)
                     _require(persisted == evidence, "hold_evidence_conflict")
                     work_done = True
             except (_HoldUnresolvable, BillingError) as exc:

@@ -324,7 +324,7 @@ def test_h1_the_writer_is_not_asked_for_the_evidence_table() -> None:
 
     body = (ROOT / "importer" / "ar_opening_cli.py").read_text()
     admit = body[body.index("def _admit_holds(") : body.index("def opening_queries_scope")]
-    assert admit.index('sa.text("RESET ROLE")') < admit.index("INSERT INTO public.{HOLD_TABLE}")
+    assert admit.index('sa.text("RESET ROLE")') < admit.index("pause.insert_hold_evidence(")
     assert "erp_ar_opening_hold_admissions" not in " ".join(role.grant_lines())
     assert not any("erp_ar_opening_hold_admissions" in t[1] for t in role.expected_privileges(include_projection=True))
     assert not any("erp_ar_opening_hold_admissions" in t[1] for t in role.HOLD_ADMISSION_PRIVILEGES)
