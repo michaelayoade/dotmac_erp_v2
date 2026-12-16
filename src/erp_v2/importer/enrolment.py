@@ -40,6 +40,7 @@ from typing import Any, Final
 
 import sqlalchemy as sa
 
+from erp_v2.importer import legacy_quotes
 from erp_v2.importer.minting import MAP_MINTS, MintContext, MintResult, run_mint_step
 from erp_v2.importer.payroll_formula import convert_rule
 from erp_v2.importer.spec import TransformSpec
@@ -862,6 +863,35 @@ def _quote_lead(source: sa.Connection, dest: sa.Connection) -> dict[Any, dict[st
     return mapping
 
 
+def _quote_status_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, dict[str, Any]]:
+    """Closed total map keyed on quote id: open status, or a named ``_refusal`` (importer/legacy_quotes.py)."""
+
+    mapping: dict[Any, dict[str, Any]] = {}
+    for quote_id, status, invoice_id, so_id in source.execute(
+        sa.text("SELECT quote_id, CAST(status AS TEXT), converted_to_invoice_id, converted_to_so_id FROM quote")
+    ):
+        _put(mapping, "quote_status_by_legacy", quote_id, legacy_quotes.classify(status, invoice_id, so_id))
+    return mapping
+
+
+def _quote_line_parent(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    """quote_line.quote_id rewrite: the quote id for an open parent, else the parent's refusal named for lines."""
+
+    mapping: dict[Any, Any] = {}
+    for quote_id, status, invoice_id, so_id in source.execute(
+        sa.text("SELECT quote_id, CAST(status AS TEXT), converted_to_invoice_id, converted_to_so_id FROM quote")
+    ):
+        verdict = legacy_quotes.classify(status, invoice_id, so_id)
+        reason = verdict.get(legacy_quotes.REFUSAL_KEY)
+        _put(
+            mapping,
+            "quote_line_parent",
+            quote_id,
+            quote_id if reason is None else {legacy_quotes.REFUSAL_KEY: legacy_quotes.line_reason(reason)},
+        )
+    return mapping
+
+
 def _user_label(source: sa.Connection, dest: sa.Connection) -> dict[Any, dict[str, Any]]:
     rows = source.execute(sa.text("SELECT id AS key, username AS label FROM user_credentials")).mappings()
     return _lookup(rows, "user_label", ("label",))
@@ -1126,6 +1156,8 @@ MAP_BUILDERS: Final[Mapping[str, Any]] = {
     "payroll_rule_conversion": _payroll_rule_conversion,
     "project_template_task": _project_template_task,
     "quote_lead": _quote_lead,
+    "quote_line_parent": _quote_line_parent,
+    "quote_status_by_legacy": _quote_status_by_legacy,
     "quote_tax_rate": _quote_tax_rate,
     "receipt_lines": _receipt_lines,
     "sourcing_line_by_requisition_line": _sourcing_line_by_requisition_line,
