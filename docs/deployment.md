@@ -519,3 +519,79 @@ item is reduced to confirming four surviving names (any change
 is a post-flip rename). Still owed: payroll `2040`
 confirmation, staff login on `sha-41173a3`, flip go/no-go +
 window.
+
+## First tenant and first admin: `erp_v2.bootstrap_cli` (slice A)
+
+A fresh ERP v2 database has no tenant and no login. This one-off command creates exactly one tenant, its `admin` and
+`staff` roles, one person, one `admin` grant and one credential, through the kernel's offline bootstrap
+(`dotmac_kernel.identity_provisioning`). It is deployment plumbing: no table, migration, grant, role, permission or
+setting is added. Design: `c0-bootstrap-design.md`.
+
+### Rule H4: never on a flip or import destination
+
+The Dotmac production tenant arrives from the importer (`mint_kernel_tenants`, UUID-preserving). The import
+`destination_guard` counts business rows, not tenants, so a bootstrap run before the import would leave **two**
+tenants. After an import the command refuses (`tenant_exists`, exit 3) and writes nothing. Therefore:
+
+- run it only on a database that is meant to start empty: a local review instance, a throwaway rehearsal, a new
+  non-imported deployment;
+- never on the flip candidate, the import target or production Dotmac;
+- run `check` first when unsure. It is read-only, needs no password, and prints the tenant count and slugs.
+
+This does not make the command part of the Dotmac flip: the imported tenant's first admin and the host mapping are
+separate follow-ups (staff enrolment grants only `staff`; `access_cli` refuses `admin`; nothing writes
+`tenant_domains` yet).
+
+### What the first admin can do
+
+The grant is `admin` and nothing else. Runtime authorization is each permission's `default_roles`, and the kernel
+default is `("admin",)`, so `admin` also holds every composed Starter permission that names it. That list is pinned
+in `tests/test_bootstrap_admin_census.py` (`ADMIN_HELD_PERMISSIONS`); a module bump that widens it fails CI and is
+reviewed. No finance approve, post, treasury or payroll-finalize power comes with `admin`; those stay with the named
+roles `access_cli` grants.
+
+### Materials and refusals
+
+- The database login is `erp_v2_platform` (a member of `platform_api`, NOBYPASSRLS). The DSN goes in one variable,
+  `ERP_BOOTSTRAP_DATABASE_URL`, in a mode-600 env file that holds only that name. The command pops it on read.
+- The process must not carry `DATABASE_URL`, `PLATFORM_DATABASE_URL`, `MIGRATION_DATABASE_URL` or
+  `LEGACY_DATABASE_URL`; it refuses if any is present. So it never runs inside the serving container.
+- The password is never argv and never env: `--password-file` (a regular file you own, mode 600 or tighter, not a
+  symlink, at most 1 KiB, one line) or `--password-stdin` (prompted twice on a terminal). Length 12 to 256.
+- Refused with exit 2: bad input, bad materials, a database role that can bypass RLS (BYPASSRLS, superuser, CREATEROLE,
+  REPLICATION or a member of such a role: the kernel itself does not check BYPASSRLS), a kernel census failure.
+  Exit 3: a tenant already exists (`already_bootstrapped` for the same slug, `tenant_exists` otherwise); nothing is
+  written. Exit 4: the failure came after the kernel returned, at commit; run `check` to learn the truth.
+- The receipt (mode 600, created exclusively before any database work) holds ids and codes only: never the email,
+  password, hash or DSN. `created` is recorded and printed only after the transaction has committed.
+
+### Run it locally (Docker on a Mac, UI review)
+
+Local Postgres 16 with the nine-role closure (`deploy/erp-v2-db/role-closure.sql`) including `erp_v2_platform`, and
+genesis already at heads, are preconditions. Then, with the image pinned by digest:
+
+```sh
+umask 077
+mkdir -p ~/erp-v2-local && cd ~/erp-v2-local
+# bootstrap.env holds ONLY the name ERP_BOOTSTRAP_DATABASE_URL (the erp_v2_platform DSN); type the value yourself.
+docker run --rm -it --network <db-network> --env-file ./bootstrap.env \
+  -v "$PWD/out:/out" <image@digest> \
+  python -m erp_v2.bootstrap_cli tenant --slug dotmac --name "Dotmac Technologies" \
+    --admin-email you@example.test --admin-first-name Ada --admin-last-name Admin \
+    --password-stdin --receipt /out/bootstrap-receipt.json --operator-ref <who>
+```
+
+`-it` gives the command a terminal so the password is prompted twice and never echoed. Afterwards:
+
+```sh
+docker run --rm --network <db-network> --env-file ./bootstrap.env -v "$PWD/out:/out" <image@digest> \
+  python -m erp_v2.bootstrap_cli check --receipt /out/bootstrap-receipt.json   # status=already_bootstrapped
+```
+
+Open `http://dotmac.localhost:8088/login` (with `PLATFORM_ROOT_DOMAIN=localhost`; and `dotmac.localhost` in
+`TRUSTED_HOSTS` if that is set). `127.0.0.1` and plain `localhost` give 404 by design: the tenant resolver maps a
+host to a tenant by custom domain or `<slug>.<PLATFORM_ROOT_DOMAIN>` only. Chrome, Firefox and curl resolve
+`*.localhost`; for Safari add an `/etc/hosts` line yourself. To start over locally, drop the local database.
+
+To use `--password-file` instead of the prompt, create the file with `umask 077`, mount it read-only, and run the
+container with `--user "$(id -u)"` so the owner check passes. Hosted or shared runs need their own go and run packet.

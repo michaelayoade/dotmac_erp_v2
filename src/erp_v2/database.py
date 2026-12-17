@@ -105,43 +105,54 @@ def runtime_role_violations(*, bypasses_rls: bool, superuser: bool) -> list[str]
     return problems
 
 
+def connection_role_posture_problems(connection: sa.Connection) -> list[str]:
+    """Prove, on THIS connection, that its own role cannot bypass RLS.
+
+    The one place the posture SQL lives: the startup check (``verify_runtime_role_posture``) and the
+    bootstrap product port (``erp_v2.bootstrap``) both call it. Raises ``SQLAlchemyError`` on a database
+    error; callers decide whether that refuses or is reported.
+    """
+
+    row = connection.execute(
+        sa.text(
+            "SELECT rolbypassrls, rolsuper, rolcreaterole, rolreplication "
+            "FROM pg_catalog.pg_roles WHERE rolname = current_user"
+        )
+    ).one_or_none()
+    if row is None:
+        return ["runtime database role not found in pg_roles"]
+    problems = runtime_role_violations(bypasses_rls=bool(row[0]), superuser=bool(row[1]))
+    if row[2]:
+        problems.append("runtime database role has CREATEROLE")
+    if row[3]:
+        problems.append("runtime database role has REPLICATION")
+    # A member of a BYPASSRLS/superuser role can SET ROLE into it;
+    # the pair check alone would call that posture safe.
+    inherited = connection.execute(
+        sa.text(
+            "WITH RECURSIVE membership(roleid) AS ("
+            " SELECT roleid FROM pg_catalog.pg_auth_members"
+            " WHERE member = (SELECT oid FROM pg_catalog.pg_roles"
+            "                 WHERE rolname = current_user)"
+            " UNION"
+            " SELECT am.roleid FROM pg_catalog.pg_auth_members am"
+            " JOIN membership m ON am.member = m.roleid)"
+            " SELECT count(*) FROM pg_catalog.pg_roles r"
+            " JOIN membership m ON r.oid = m.roleid"
+            " WHERE r.rolbypassrls OR r.rolsuper"
+        )
+    ).scalar()
+    if inherited:
+        problems.append("runtime database role inherits BYPASSRLS/superuser through role membership")
+    return problems
+
+
 def verify_runtime_role_posture(engine: sa.Engine) -> list[str]:
     """Connect once and prove the DSN's own role cannot bypass RLS."""
 
     try:
         with engine.connect() as connection:
-            row = connection.execute(
-                sa.text(
-                    "SELECT rolbypassrls, rolsuper, rolcreaterole, rolreplication "
-                    "FROM pg_catalog.pg_roles WHERE rolname = current_user"
-                )
-            ).one_or_none()
-            if row is None:
-                return ["runtime database role not found in pg_roles"]
-            problems = runtime_role_violations(bypasses_rls=bool(row[0]), superuser=bool(row[1]))
-            if row[2]:
-                problems.append("runtime database role has CREATEROLE")
-            if row[3]:
-                problems.append("runtime database role has REPLICATION")
-            # A member of a BYPASSRLS/superuser role can SET ROLE into it;
-            # the pair check alone would call that posture safe.
-            inherited = connection.execute(
-                sa.text(
-                    "WITH RECURSIVE membership(roleid) AS ("
-                    " SELECT roleid FROM pg_catalog.pg_auth_members"
-                    " WHERE member = (SELECT oid FROM pg_catalog.pg_roles"
-                    "                 WHERE rolname = current_user)"
-                    " UNION"
-                    " SELECT am.roleid FROM pg_catalog.pg_auth_members am"
-                    " JOIN membership m ON am.member = m.roleid)"
-                    " SELECT count(*) FROM pg_catalog.pg_roles r"
-                    " JOIN membership m ON r.oid = m.roleid"
-                    " WHERE r.rolbypassrls OR r.rolsuper"
-                )
-            ).scalar()
-            if inherited:
-                problems.append("runtime database role inherits BYPASSRLS/superuser through role membership")
-            return problems
+            return connection_role_posture_problems(connection)
     except sa.exc.SQLAlchemyError as exc:
         return [f"runtime database posture could not be verified: {type(exc).__name__}"]
 
@@ -183,6 +194,7 @@ __all__ = [
     "APPLICATION_NAME",
     "DatabaseBindingError",
     "build_database_runtime",
+    "connection_role_posture_problems",
     "database_startup_checks",
     "enforce_runtime_posture",
     "runtime_role_violations",
