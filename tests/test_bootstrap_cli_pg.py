@@ -38,8 +38,10 @@ def _child(argv, env, login, barrier, queue):
         os.environ.pop(name, None)
     os.environ.update(env)
     out, err = io.StringIO(), io.StringIO()
-    from erp_v2 import bootstrap_cli
+    from erp_v2 import bootstrap, bootstrap_cli
 
+    # Test seam: the production 10s lock timeout would expire while the second spawned run is still importing.
+    bootstrap.LOCK_TIMEOUT = "300s"
     if login is not None:
         bootstrap_cli.REQUIRED_LOGIN = login  # test seam: aim the command at a wrong identity
     if barrier is not None:
@@ -322,15 +324,43 @@ def test_preseeded_import_destination_tenant_refuses(scene):
 
 
 def test_two_concurrent_bootstraps_create_exactly_one_tenant(scene):
-    ctx = multiprocessing.get_context("spawn")
-    barrier = ctx.Barrier(2)
-    first_argv, _ = scene.argv(slug="alpha", name="ra")
-    first = scene.spawn(first_argv, barrier=barrier)
-    second_argv, _ = scene.argv(slug="beta", name="rb")
-    second = scene.spawn(second_argv, barrier=barrier)
-    codes = sorted([scene.finish(*first)[0], scene.finish(*second)[0]])
+    """Deterministic: an admin holds the tenants lock while BOTH runs queue on it, then releases it.
+
+    Both prechecks only read, so both reach the lock. With the LOCK removed nobody ever queues and this test fails at
+    the wait below, so it cannot pass on the unlocked precheck alone.
+    """
+    import time
+
+    waiting_sql = sa.text(
+        "SELECT count(*) FROM pg_catalog.pg_locks l JOIN pg_catalog.pg_stat_activity a ON a.pid = l.pid "
+        "WHERE l.locktype = 'relation' AND NOT l.granted AND l.relation = 'public.tenants'::regclass "
+        "AND a.application_name = 'dotmac-erp-v2-bootstrap'"
+    )
+    receipts = []
+    runs = []
+    holder = scene.admin_engine.connect()
+    try:
+        holder.exec_driver_sql("LOCK TABLE public.tenants IN SHARE ROW EXCLUSIVE MODE")
+        for slug in ("alpha", "beta"):
+            argv, _ = scene.argv(slug=slug, name=f"r-{slug}-")
+            receipts.append(scene.receipt)
+            runs.append(scene.spawn(argv))
+        deadline = time.monotonic() + 240
+        queued = 0
+        with scene.admin_engine.connect() as watcher:
+            while queued < 2 and time.monotonic() < deadline:
+                queued = watcher.scalar(waiting_sql)
+                if queued < 2:
+                    time.sleep(0.5)
+        assert queued == 2, "both runs must queue on the tenants lock"
+    finally:
+        holder.rollback()  # release the lock (also on failure)
+        holder.close()
+    codes = sorted(scene.finish(*run)[0] for run in runs)
     assert codes == [0, 3]
     assert scene.count("tenants") == 1 and scene.count("user_credentials") == 1
+    outcomes = sorted(json.loads(path.read_text())["refusal_code"] or "created" for path in receipts)
+    assert outcomes == ["created", "tenant_exists"]
 
 
 def test_wrong_database_identities_are_refused_with_zero_writes(scene):

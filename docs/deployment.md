@@ -581,6 +581,10 @@ docker run --rm -it --network <db-network> --env-file ./bootstrap.env \
     --password-stdin --receipt /out/bootstrap-receipt.json --operator-ref <who>
 ```
 
+Delete `bootstrap.env` as soon as the run ends and never pass it to the serving container: the DSN stays visible
+in the container's initial environment (`/proc/1/environ`, `docker inspect`) for as long as the container lives, and
+`--rm` bounds that.
+
 `-it` gives the command a terminal so the password is prompted twice and never echoed. Afterwards:
 
 ```sh

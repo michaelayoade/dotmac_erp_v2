@@ -55,6 +55,7 @@ POLICY: Final = BootstrapPolicyV1(
 )
 
 _LOCK_MODE: Final = "ShareRowExclusiveLock"
+LOCK_TIMEOUT: Final = "10s"  # a long writer on tenants (an importer mint) must not hang the command
 
 
 class BootstrapRefusal(Exception):
@@ -108,7 +109,14 @@ class ErpBootstrapProductPort:
         # Serialises concurrent bootstraps and any concurrent tenant insert (for example the importer's tenant mint)
         # until root commit or rollback; plain reads (the tenant resolver) continue. platform_api holds UPDATE on
         # tenants, which is enough for this lock mode.
-        connection.execute(sa.text("LOCK TABLE public.tenants IN SHARE ROW EXCLUSIVE MODE"))
+        try:
+            connection.execute(sa.text(f"SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'"))
+            connection.execute(sa.text("LOCK TABLE public.tenants IN SHARE ROW EXCLUSIVE MODE"))
+            connection.execute(sa.text("SET LOCAL lock_timeout = 0"))
+        except sa.exc.OperationalError as exc:
+            if "lock timeout" in str(exc).lower() or "55P03" in str(getattr(exc.orig, "sqlstate", "")):
+                raise BootstrapRefusal("tenant_lock_timeout") from None
+            raise
         count, same_slug = _tenant_census(connection, command.slug)
         if count:
             raise BootstrapRefusal("already_bootstrapped" if same_slug else "tenant_exists", exit_code=3)

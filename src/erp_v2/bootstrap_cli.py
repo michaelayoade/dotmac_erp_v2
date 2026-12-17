@@ -157,7 +157,7 @@ def _normalize_password(text: str) -> str:
 
 def read_password_file(path: Path) -> str:
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)  # a FIFO must not block the open
     except OSError:
         raise BootstrapRefusal("password_file_refused") from None
     try:
@@ -191,7 +191,7 @@ def read_password_stdin() -> str:
 # --------------------------------------------------------------------------- database steps
 
 
-def _precheck(url: str, slug: str) -> None:
+def _precheck(url: str, slug: str) -> tuple[str, str] | None:
     """Read-only: refuse (before any password is read) when the database is not an empty tenant table."""
 
     import sqlalchemy as sa
@@ -203,7 +203,7 @@ def _precheck(url: str, slug: str) -> None:
         try:
             with engine.connect() as connection:
                 connection.execute(sa.text("SET TRANSACTION READ ONLY"))
-                _posture(connection)
+                identity = _posture(connection)
                 count, same_slug = _tenant_census(connection, slug)
         except sa.exc.SQLAlchemyError:
             raise BootstrapRefusal("database_unavailable") from None
@@ -211,6 +211,7 @@ def _precheck(url: str, slug: str) -> None:
         engine.dispose()
     if count:
         raise BootstrapRefusal("already_bootstrapped" if same_slug else "tenant_exists", exit_code=EXIT_EXISTS)
+    return identity
 
 
 def _recheck(url: str, slug: str) -> BootstrapRefusal | None:
@@ -349,16 +350,16 @@ def _tenant(args: argparse.Namespace) -> int:
         "operator_ref": args.operator_ref
         if isinstance(args.operator_ref, str) and len(args.operator_ref) <= 120
         else None,
-        "database_role": REQUIRED_LOGIN,
+        "database_role": None,  # the observed current_user, set once the precheck has seen it
         "started_at": _now(),
-        "erp_v2_revision": os.environ.get("ERP_V2_REVISION") or None,
     }
     code = EXIT_REFUSED
     password: str | None = None
     try:
         command = validate_command(args)
         url = read_materials()
-        _precheck(url, command.slug)
+        identity = _precheck(url, command.slug)
+        receipt["database_role"] = identity[1] if identity else None
         password = read_password_file(args.password_file) if args.password_file else read_password_stdin()
         created = _create(url, command, password)
         receipt.update(created)

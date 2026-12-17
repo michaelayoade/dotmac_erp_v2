@@ -131,7 +131,8 @@ def test_password_file_refuses_symlink_directory_and_oversize(tmp_path):
 
 def test_password_file_refuses_foreign_owner(tmp_path, monkeypatch):
     path = write_password(tmp_path)
-    monkeypatch.setattr(cli.os, "geteuid", lambda: os.geteuid() + 1)
+    real_euid = os.geteuid()
+    monkeypatch.setattr(cli.os, "geteuid", lambda: real_euid + 1)
     with pytest.raises(bootstrap.BootstrapRefusal):
         cli.read_password_file(path)
 
@@ -239,7 +240,7 @@ def test_name_boundaries_and_operator_ref():
 
 def stub_success(monkeypatch):
     monkeypatch.setattr(cli, "read_materials", lambda: DSN)
-    monkeypatch.setattr(cli, "_precheck", lambda url, slug: None)
+    monkeypatch.setattr(cli, "_precheck", lambda url, slug: ("erp_v2_platform", "erp_v2_platform"))
     created = {
         "tenant_id": str(uuid4()),
         "slug": "dotmac",
