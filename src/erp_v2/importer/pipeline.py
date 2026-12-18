@@ -26,6 +26,7 @@ from erp_v2.importer.enrolment import EnrolmentMaps, destination_dependencies
 from erp_v2.importer.executor import RowException, TransformReport, execute_transform
 from erp_v2.importer.minting import MintResult
 from erp_v2.importer.spec import TransformSpec
+from erp_v2.importer.unique_winner import check_rank_labels
 from erp_v2.migrate import EXPECTED_HEADS
 
 
@@ -181,6 +182,11 @@ def run_import(
 
     explicit = dict(id_maps or {})
     reports: list[TransformReport] = []
+    # Fail closed before ANY write: a unique-winner rank that cannot decide every row stops the whole run, not just
+    # the spec that declares it (earlier specs would already be committed under commit_per_spec).
+    for spec in specs:
+        if spec.unique_winner is not None and spec.source_row_refusal is None:
+            check_rank_labels(source_connection, spec)
     for spec in specs:
         spec_maps = enrolment.for_spec(spec) if enrolment is not None and spec.source_row_refusal is None else {}
         reports.append(

@@ -42,7 +42,8 @@ LEGACY_DDL = (
     "CREATE TABLE supplier_invoice (invoice_id uuid, organization_id uuid, supplier_id uuid, invoice_number text, "
     "supplier_invoice_number text, invoice_date date, received_date date, due_date date, currency_code text, "
     "exchange_rate numeric, ap_control_account_id uuid, subtotal numeric, tax_amount numeric, total_amount numeric, "
-    "status text, journal_entry_id uuid, submitted_by_user_id uuid, approved_by_user_id uuid)",
+    "status text, journal_entry_id uuid, submitted_by_user_id uuid, approved_by_user_id uuid, "
+    "created_at timestamptz)",
     "CREATE TABLE supplier_invoice_line (line_id uuid, invoice_id uuid, organization_id uuid, line_number integer, "
     "description text, quantity numeric, unit_price numeric, line_amount numeric, tax_amount numeric, "
     "expense_account_id uuid, tax_code_id uuid, item_id uuid, cost_center_id uuid, project_id uuid, "
@@ -138,7 +139,7 @@ def legacy_factory():
             c.execute(
                 sa.text(
                     "INSERT INTO supplier_invoice VALUES (:i, :o, :s, 'INV-1', 'SUP-1', '2026-01-10', '2026-01-11', "
-                    "'2026-02-10', 'NGN', 1, :ap, 30, 0, 30, 'DRAFT', NULL, NULL, NULL)"
+                    "'2026-02-10', 'NGN', 1, :ap, 30, 0, 30, 'DRAFT', NULL, NULL, NULL, '2026-01-01T00:00:00+00')"
                 ),
                 dict(i=invoice, o=tenant, s=supplier, ap=str(uuid4())),
             )

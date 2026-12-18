@@ -62,7 +62,8 @@ E2_PAIRINGS: Final[tuple[Pairing, ...]] = (
     Pairing(
         "hr_attendance_requests",
         "public.attendance_request",
-        fk_rewrites={"status": "legacy_lowercase_status"},
+        fk_rewrites={"status": "attendance_request_status_by_legacy"},
+        note="PENDING maps to submitted (v2 has no pending); closed total map in importer/status_maps.py",
     ),
     # appraisals slice
     Pairing(
@@ -103,8 +104,9 @@ E2_PAIRINGS: Final[tuple[Pairing, ...]] = (
         "hr_disciplinary_cases",
         "public.disciplinary_case",
         renames={"number": "case_number"},
-        fk_rewrites={"severity": "legacy_lowercase_status"},
-        note="MODERATE/CRITICAL severities have no e2 equivalent - named exceptions",
+        fk_rewrites={"status": "case_status_by_legacy", "severity": "case_severity_by_legacy"},
+        note="closed total maps (importer/status_maps.py): CRITICAL lands as gross; MODERATE has no v2 value until "
+        "the severity check is widened (decision M1, PR 3) and stays a named refusal",
     ),
     Pairing("hr_case_responses", "public.case_response"),
     Pairing("hr_case_witnesses", "public.case_witness"),
@@ -132,13 +134,21 @@ E2_PAIRINGS: Final[tuple[Pairing, ...]] = (
     Pairing(
         "hr_job_applicants",
         "public.job_applicant",
+        fk_rewrites={"status": "applicant_status_by_legacy"},
         note="verification_token/resume_url are discarded for file-id + fresh verification at flip",
     ),
-    Pairing("hr_interviews", "public.interview"),
+    Pairing(
+        "hr_interviews",
+        "public.interview",
+        fk_rewrites={"status": "interview_status_by_legacy"},
+        lookups={"round": ("interview_round", "id", "round")},
+        note="v1 round is an enum label (residue); v2 round is the 1-based sequence of the applicant's interviews",
+    ),
     Pairing(
         "hr_job_offers",
         "public.job_offer",
         renames={"number": "offer_number"},
+        fk_rewrites={"status": "offer_status_by_legacy"},
         note="candidate_access_token discarded; fresh self-service token issued post-flip",
     ),
     # lifecycle slice
@@ -240,7 +250,12 @@ FLEET_PAIRINGS: Final[tuple[Pairing, ...]] = (
     Pairing("fleet_fuel_logs", "public.fuel_log_entry", renames={"profile_id": "vehicle_id"}),
     Pairing("fleet_reservations", "public.vehicle_reservation", renames={"profile_id": "vehicle_id"}),
     Pairing("fleet_incidents", "public.vehicle_incident", renames={"profile_id": "vehicle_id"}),
-    Pairing("fleet_maintenance_records", "public.maintenance_record", renames={"profile_id": "vehicle_id"}),
+    Pairing(
+        "fleet_maintenance_records",
+        "public.maintenance_record",
+        renames={"profile_id": "vehicle_id"},
+        fk_rewrites={"status": "maintenance_status_by_legacy"},
+    ),
     Pairing(
         "fleet_vehicle_documents",
         "public.vehicle_document",

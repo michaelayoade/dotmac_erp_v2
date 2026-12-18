@@ -40,7 +40,7 @@ from typing import Any, Final
 
 import sqlalchemy as sa
 
-from erp_v2.importer import legacy_quotes
+from erp_v2.importer import legacy_quotes, status_maps
 from erp_v2.importer.minting import MAP_MINTS, MintContext, MintResult, run_mint_step
 from erp_v2.importer.payroll_formula import convert_rule
 from erp_v2.importer.spec import TransformSpec
@@ -160,6 +160,58 @@ def _legacy_lowercase_status(source: sa.Connection, dest: sa.Connection) -> dict
     for token in tokens:
         mapping[token] = token.lower()
         mapping[token.lower()] = token.lower()
+    return mapping
+
+
+def _applicant_status_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map("applicant_status_by_legacy")
+
+
+def _interview_status_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map("interview_status_by_legacy")
+
+
+def _offer_status_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map("offer_status_by_legacy")
+
+
+def _case_status_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map("case_status_by_legacy")
+
+
+def _case_severity_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map("case_severity_by_legacy")
+
+
+def _requisition_status_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map("requisition_status_by_legacy")
+
+
+def _requisition_urgency_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map("requisition_urgency_by_legacy")
+
+
+def _maintenance_status_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map("maintenance_status_by_legacy")
+
+
+def _attendance_request_status_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map("attendance_request_status_by_legacy")
+
+
+def _interview_round(source: sa.Connection, dest: sa.Connection) -> dict[Any, dict[str, Any]]:
+    """v2 ``round`` is an integer; v1's is an enum label (kept as residue, not used: a stage's enum position would
+    record a first interview as "round 5"). The round is the 1-based sequence of the applicant's interviews by
+    (scheduled_from, interview_id); every v1 interview is numbered, whatever its status."""
+
+    mapping: dict[Any, dict[str, Any]] = {}
+    for interview_id, number in source.execute(
+        sa.text(
+            "SELECT interview_id, ROW_NUMBER() OVER (PARTITION BY applicant_id ORDER BY scheduled_from, interview_id) "
+            "FROM interview"
+        )
+    ):
+        _put(mapping, "interview_round", interview_id, {"round": int(number)})
     return mapping
 
 
@@ -1130,7 +1182,17 @@ MAP_BUILDERS: Final[Mapping[str, Any]] = {
     "bid_scores": _bid_scores,
     "account_class_by_legacy": _account_class_by_legacy,
     "account_posting_allowed": _account_posting_allowed,
+    "applicant_status_by_legacy": _applicant_status_by_legacy,
+    "attendance_request_status_by_legacy": _attendance_request_status_by_legacy,
     "attendance_status_by_legacy": _attendance_status_by_legacy,
+    "case_severity_by_legacy": _case_severity_by_legacy,
+    "case_status_by_legacy": _case_status_by_legacy,
+    "interview_round": _interview_round,
+    "interview_status_by_legacy": _interview_status_by_legacy,
+    "maintenance_status_by_legacy": _maintenance_status_by_legacy,
+    "offer_status_by_legacy": _offer_status_by_legacy,
+    "requisition_status_by_legacy": _requisition_status_by_legacy,
+    "requisition_urgency_by_legacy": _requisition_urgency_by_legacy,
     "form_version_status_by_legacy": _form_version_status_by_legacy,
     "legacy_lowercase_status": _legacy_lowercase_status,
     "payroll_run_status_by_legacy": _payroll_run_status_by_legacy,
@@ -1201,9 +1263,12 @@ def required_maps(specs: Sequence[TransformSpec]) -> frozenset[str]:
 
 
 def destination_dependencies(specs: Sequence[TransformSpec]) -> frozenset[str]:
-    """Destination tables read by declared maps; source refusals consume none."""
+    """Destination tables read by declared maps or soft-parent guards; source refusals consume none."""
 
-    return frozenset(table for name in required_maps(specs) for table in MAP_DESTINATION_DEPENDENCIES.get(name, ()))
+    maps = frozenset(table for name in required_maps(specs) for table in MAP_DESTINATION_DEPENDENCIES.get(name, ()))
+    # A soft parent (opaque reference with no foreign key) must land before its child is guarded against it.
+    soft = frozenset(table for spec in specs if spec.source_row_refusal is None for table in spec.soft_parents.values())
+    return maps | soft
 
 
 def unbuilt_maps(specs: Sequence[TransformSpec]) -> frozenset[str]:

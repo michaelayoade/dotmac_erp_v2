@@ -50,6 +50,7 @@ from erp_v2.importer.enrolment import (
     required_maps,
     unbuilt_maps,
 )
+from erp_v2.importer.executor import SoftParentUnavailable
 from erp_v2.importer.history_cutoff import (
     CLASS_STRADDLE,
     CLASS_SUBKOBO,
@@ -92,6 +93,7 @@ from erp_v2.importer.transforms import (
     read_destination_chart,
 )
 from erp_v2.importer.transitions import VoidGovernance, run_transitions
+from erp_v2.importer.unique_winner import UniqueWinnerRefused
 from erp_v2.importer.wave1 import WAVE1_MAPPINGS
 from erp_v2.importer.wave2 import WAVE2_PAIRINGS, Pairing
 from erp_v2.importer.waves import SOURCE_TABLES
@@ -664,7 +666,7 @@ def _plan_destination_guard(
         receipt["destination_guard"] = {"checked": False, "reason": "no destination DSN env set"}
         return True
     tenant = _uuid.UUID(str(manifest.tenant_extent[0])).hex if len(manifest.tenant_extent) == 1 else None
-    engine = sa.create_engine(dsn)
+    engine = sa.create_engine(dsn, hide_parameters=True)
     try:
         with engine.connect() as connection:
             report = inspect_destination(connection, specs, _destination_tables(), tenant)
@@ -704,7 +706,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
         ok = _plan_destination_guard(args, manifest, receipt, _pairing_stand_ins(_ALL_PAIRINGS))
         _write_receipt(Path(args.receipt), receipt)
         return 0 if ok else 3
-    engine = sa.create_engine(dsn)
+    engine = sa.create_engine(dsn, hide_parameters=True)
     with engine.connect() as connection:
         connection.execute(sa.text("SELECT 1"))
     present, source_columns, resolution, _schemas = _resolve_sources(engine, _ALL_PAIRINGS)
@@ -1065,9 +1067,10 @@ def cmd_execute(args: argparse.Namespace) -> int:
         raise CliRefusal("execute requires source and destination DSN env vars")
     if args.apply and os.environ.get("ERP_IMPORT_APPLY_OK") != "1":
         raise CliRefusal("--apply additionally requires ERP_IMPORT_APPLY_OK=1")
-    source_engine = sa.create_engine(source_dsn)
+    # hide_parameters: an uncaught database error must never print row values into the run's output file.
+    source_engine = sa.create_engine(source_dsn, hide_parameters=True)
     # NullPool: the importer's session-level advisory lock dies with the connection, never lingering in a pool.
-    dest_engine = sa.create_engine(dest_dsn, poolclass=NullPool)
+    dest_engine = sa.create_engine(dest_dsn, poolclass=NullPool, hide_parameters=True)
     present, source_columns, resolution, source_schemas = _resolve_sources(source_engine, _ALL_PAIRINGS)
     dest_tables = _destination_tables()
     specs, _generated = build_specs(present, source_columns, dest_tables)
@@ -1168,6 +1171,17 @@ def cmd_execute(args: argparse.Namespace) -> int:
                 else "dry run, rolled back; nothing written"
             )
             raise CliRefusal(f"{exc.code}: {PARAMS_HINT}; {where}") from exc
+        except UniqueWinnerRefused as exc:
+            # Raised by run_import's pre-flight, before any spec ran: nothing was written.
+            raise CliRefusal(f"unique_winner_rank_refused: {exc}") from exc
+        except SoftParentUnavailable as exc:
+            # No database foreign key backs a soft parent, so an unreadable parent table stops the run (fail closed).
+            where = (
+                "earlier specs may already be committed; partly populated destination: start a new run from F0"
+                if args.apply
+                else "dry run, rolled back; nothing written"
+            )
+            raise CliRefusal(f"soft_parent_unreadable: {exc}; {where}") from exc
         tax_account_classes = enrolment.tax_account_classes()
         # T-ACCOUNT-NONPOSTING evidence: only when this run lands the accounts spec. Counts and codes only.
         account_posting_section = (
