@@ -285,6 +285,9 @@ class TransformReport:
     written: int = 0
     exceptions: list[RowException] = field(default_factory=list)
     source_error: str | None = None
+    # Census (PR 2): a separate count(*) on the snapshot, taken BEFORE the first row is read; None only when the
+    # count could not be taken (then source_error is set) or the report is for a run that never reached the source.
+    source_total: int | None = None
     # Sub-origin exclusion (F1); None unless the spec declares `exclude`
     sub_origin_source: int | None = None  # all source rows, filtered or not
     sub_origin_excluded: int = 0
@@ -449,12 +452,13 @@ def execute_transform(
             # snapshot transaction remains usable for the remaining diagnostics.
             # No outer transaction commit/rollback is performed here.
             with source_connection.begin_nested():
+                # Establish the complete frozen source count before streaming:
+                # a partial read must never masquerade as a complete census.
+                report.source_total = source_connection.execute(
+                    sa.text(f"SELECT count(*) FROM {spec.source_table}")  # noqa: S608
+                ).scalar_one()
                 if exclude_sub:
-                    # Establish the complete frozen source count before streaming:
-                    # a partial read must never masquerade as a complete census.
-                    report.sub_origin_source = source_connection.execute(
-                        sa.text(f"SELECT count(*) FROM {spec.source_table}")  # noqa: S608
-                    ).scalar_one()
+                    report.sub_origin_source = report.source_total
                 rows = source_connection.execute(
                     sa.text(f"SELECT {select_columns} FROM {spec.source_table}"),  # noqa: S608
                     execution_options={"stream_results": True, "yield_per": 1000},
@@ -492,6 +496,10 @@ def execute_transform(
         )
     id_maps = id_maps or {}
     report = TransformReport(source_table=spec.source_table, destination_table=spec.destination_table)
+    # Census: counted on its own, before any row is read, so no read or write can make it prove itself.
+    report.source_total = int(
+        source_connection.execute(sa.text(f"SELECT count(*) FROM {spec.source_table}")).scalar() or 0  # noqa: S608
+    )
     source_columns = list(dict.fromkeys(spec.column_map.values()))
     exclude_sub = spec.sub_origin is SubOriginPolicy.EXCLUDE
     conditions: list[str] = []

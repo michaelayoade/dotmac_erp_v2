@@ -519,3 +519,31 @@ Dest6 (same snapshot, image `sha-41173a3`):
   (200 tenant host / 400 unknown), sessions 0.
 - HR ask is now only the four surviving department names;
   finance ask only payroll `2040` (evidence pack on hosts).
+
+## Per-table census and the allowed-rejections gate (importer fixes 2/4)
+
+`execute` receipts now carry `table_census`, `rejection_gate` and `accepted`; every exception carries `landed` and
+`destination_table`. Counts, table names, stable reason codes and key digests only; never a row value.
+
+- **`table_census`.** One entry per (source table, destination table) pair that ran, one per spec that was skipped
+  (`non_executable`, `unsupplied_run_constants` or `parent_not_imported`, with its snapshot row count and
+  `reason_code` `spec_skipped:<reason>`), and one per snapshot table with no spec (`unpaired_tables`: `retired`,
+  `named:<module>`, `empty_unnamed`, or `undispositioned` when a non-empty table is in no list). CHECK 1 per pair:
+  `source_rows = imported + sum(excluded) + distinct refused rows` (`source_rows` is its own `count(*)` before the
+  first row is read; `excluded` = sub_origin, history_cutoff, straddle, unbalanced_unit). CHECK 2 per destination
+  table: `rows after = rows before + imported + minted` (counted by separate queries; mint steps report their own
+  per-table rows). `proven` is true only on an apply where every check holds, no count was unreadable and every
+  non-empty snapshot table has a disposition. A dry run is never proven.
+- **Allowed rejections.** `--allowed-rejections FILE --allowed-rejections-sha256 SHA` (both or neither; the go quotes
+  the sha). The file is JSON `{version: 1, mode, snapshot_sha256, candidate_revision, families: [...]}`; a family is
+  `{source_table, destination_table, column ("*" = any), code, rule, count, keys_sha256, ruling}`. Rule `exact`:
+  distinct row count and sha256 of the sorted keys must equal the entry. Rule `all_source_rows`: for a policy refusal
+  or a skipped spec, the count must equal every source row of the table (no digest). Anything unlisted is allowed 0;
+  an entry without a `ruling` is refused when the list is loaded. The list is checked against the manifest (snapshot,
+  revision) and the run mode BEFORE any write. It lives in the run packet, never in the repository.
+- **`accepted`** = census `proven` and gate `passed` and `ledger_complete` and no unreadable source. Without a list it
+  is false. `complete` and `ledger_complete` keep their meaning. With a list, a gate failure exits 4 (the receipt's
+  `rejection_gate.violations` names kind, family, listed and actual counts).
+- Every run writes `<receipt>.allowed-rejections.candidate.json` (mode 600, rulings blank, so it cannot be used as is) for
+  review. Production sequence: final extract into a scratch database first, compare with the last approved list,
+  approve differences and the list's sha256, then the real apply must match exactly.

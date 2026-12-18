@@ -10,7 +10,8 @@ Commands:
            DSN env; dry-run unless --apply is also passed.
 
 Every command writes a JSON receipt; nothing prints row data.
-Exit codes: 0 ok, 2 refusal (named on stderr), 3 incomplete receipt.
+Exit codes: 0 ok, 2 refusal (named on stderr), 3 incomplete receipt, 4 the allowed-rejections gate failed (only when
+--allowed-rejections was supplied; the receipt's `rejection_gate.violations` names why).
 """
 
 from __future__ import annotations
@@ -31,7 +32,9 @@ from types import SimpleNamespace
 import sqlalchemy as sa
 from sqlalchemy.pool import NullPool
 
+from erp_v2.importer import census as table_census
 from erp_v2.importer import legacy_quotes
+from erp_v2.importer import rejection_gate as gate
 from erp_v2.importer.destination_guard import (
     INCOMPLETE_CODE,
     GuardReport,
@@ -73,7 +76,7 @@ from erp_v2.importer.ledger_complete import (
     ledger_complete,
     ledger_transition_exceptions_remaining,
 )
-from erp_v2.importer.minting import MintContext, MintResult
+from erp_v2.importer.minting import MINT_TARGET_TABLES, MintContext, MintResult
 from erp_v2.importer.pipeline import order_specs, partition_parent_blocked, run_import
 from erp_v2.importer.snapshot import ManifestError, SnapshotManifest
 from erp_v2.importer.spec import TransformSpec
@@ -1057,6 +1060,45 @@ def _guard_destination(
     return report
 
 
+def _load_allowed_rejections(args: argparse.Namespace, manifest: SnapshotManifest) -> gate.AllowList | None:
+    """Load and bind the reviewed allowed-rejections list BEFORE any write; None when none was supplied."""
+
+    path, digest = args.allowed_rejections, args.allowed_rejections_sha256
+    if not path and not digest:
+        return None
+    if not path or not digest:
+        raise CliRefusal("--allowed-rejections and --allowed-rejections-sha256 are required together; nothing written")
+    mode = "apply" if args.apply else "dry_run"
+    try:
+        allow = gate.load_allow_list(Path(path), expected_sha256=digest)
+        gate.check_binding(
+            allow,
+            mode=mode,
+            snapshot_sha256=manifest.snapshot_sha256,
+            candidate_revision=manifest.candidate_revision,
+        )
+    except gate.AllowListError as exc:
+        raise CliRefusal(f"allowed_rejections_refused: {exc}; nothing written") from exc
+    return allow
+
+
+def _census_destination_names(
+    executable: Sequence[TransformSpec], dest_tables: Mapping[str, object]
+) -> tuple[list[str], list[str]]:
+    """Destination table keys the census counts before and after: every landed spec destination plus every table a
+    mint step writes. The second list is the mint tables no metadata table answers to (the census then cannot prove)."""
+
+    names = {s.destination_table for s in executable if s.source_row_refusal is None}
+    unresolved: list[str] = []
+    for name in MINT_TARGET_TABLES:
+        key = table_census.resolve_destination_name(name, dest_tables)
+        if key is None:
+            unresolved.append(name)
+        else:
+            names.add(key)
+    return sorted(names), sorted(unresolved)
+
+
 def cmd_execute(args: argparse.Namespace) -> int:
     manifest = _load_manifest(args)
     if os.environ.get("ERP_IMPORT_APPROVED") != "1":
@@ -1067,13 +1109,14 @@ def cmd_execute(args: argparse.Namespace) -> int:
         raise CliRefusal("execute requires source and destination DSN env vars")
     if args.apply and os.environ.get("ERP_IMPORT_APPLY_OK") != "1":
         raise CliRefusal("--apply additionally requires ERP_IMPORT_APPLY_OK=1")
+    allow_list = _load_allowed_rejections(args, manifest)
     # hide_parameters: an uncaught database error must never print row values into the run's output file.
     source_engine = sa.create_engine(source_dsn, hide_parameters=True)
     # NullPool: the importer's session-level advisory lock dies with the connection, never lingering in a pool.
     dest_engine = sa.create_engine(dest_dsn, poolclass=NullPool, hide_parameters=True)
     present, source_columns, resolution, source_schemas = _resolve_sources(source_engine, _ALL_PAIRINGS)
     dest_tables = _destination_tables()
-    specs, _generated = build_specs(present, source_columns, dest_tables)
+    specs, generated = build_specs(present, source_columns, dest_tables)
     run_constants: dict[str, object] = _execute_run_constants(args, manifest)
     supplied = tuple(
         s
@@ -1115,11 +1158,16 @@ def cmd_execute(args: argparse.Namespace) -> int:
     # rollback on dry-run.
     with source_engine.connect() as source_conn, dest_engine.connect() as dest_conn:
         _set_search_path(source_conn, source_schemas)
+        # Census: count every snapshot table on its own before the first row is read.
+        snapshot = table_census.snapshot_counts(source_conn)
         # F23: lock, then refuse a non-empty destination BEFORE any write (same transaction as the pre-mints and the
         # first spec; apply commits per spec afterwards). Dry-run reports the same finding without refusing.
         destination_guard = _guard_destination(
             dest_conn, executable, dest_tables, run_constants.get("tenant_id"), enforce=bool(args.apply)
         )
+        census_tenant = str(run_constants["tenant_id"]) if run_constants.get("tenant_id") else None
+        census_names, unresolved_static_mints = _census_destination_names(executable, dest_tables)
+        destination_before = table_census.destination_counts(dest_conn, dest_tables, census_names, census_tenant)
         enrolment = EnrolmentMaps(
             source_conn,
             dest_conn,
@@ -1194,6 +1242,9 @@ def cmd_execute(args: argparse.Namespace) -> int:
             # row they reference is imported (same caller transaction;
             # dry-run rollback below covers them).
             post_mints = tuple(enrolment.mint(step) for step in EXECUTE_POST_MINTS)
+        # Census CHECK 2: the destination counted again after every spec and mint, before the lifecycle transitions
+        # (which update statuses of rows already counted).
+        destination_after = table_census.destination_counts(dest_conn, dest_tables, census_names, census_tenant)
         # Lifecycle staging: fiscal periods / journals / payables
         # documents were inserted at their module-mandated initial
         # status; walk them to legacy final states now that every
@@ -1256,6 +1307,53 @@ def cmd_execute(args: argparse.Namespace) -> int:
     )
     ledger_ok: bool = ledger_complete(checks)
     _refusing, allowlisted = ledger_transition_exceptions_remaining(transitions, proven_no_posted_lines)
+    # Per-table census, then the allowed-rejections gate over the same attributed exceptions (design section 5).
+    attributed = table_census.attribute_exceptions(result.reports, transitions)
+    minted, unresolved_dynamic_mints = table_census.mint_tables((*result.mints, *post_mints), dest_tables)
+    census_section = table_census.build_table_census(
+        apply=bool(args.apply),
+        snapshot=snapshot,
+        reports=result.reports,
+        skipped=table_census.classify_skipped(specs, executable, parent_blocked),
+        generated_destinations=[p.destination for p in generated],
+        ambiguous_sources=[a.rpartition(".")[2] for a in resolution.get("ambiguous", ())],
+        destination_before=destination_before,
+        destination_after=destination_after,
+        minted=minted,
+        unresolved_mint_tables=[*unresolved_static_mints, *unresolved_dynamic_mints],
+    )
+    run_mode = "apply" if args.apply else "dry_run"
+    gate_families = gate.collect_families(attributed, census_section)
+    gate_section = gate.evaluate(
+        allow_list,
+        gate_families,
+        census_section,
+        mode=run_mode,
+        snapshot_sha256=manifest.snapshot_sha256,
+        candidate_revision=manifest.candidate_revision,
+    )
+    candidate_error: str | None = None
+    candidate_sha: str | None = None
+    try:
+        candidate_sha = write_private_json(
+            Path(args.receipt).with_name(Path(args.receipt).name + ".allowed-rejections.candidate.json"),
+            gate.candidate_list(
+                gate_families,
+                mode=run_mode,
+                snapshot_sha256=manifest.snapshot_sha256,
+                candidate_revision=manifest.candidate_revision,
+            ),
+        )
+    except OSError as exc:
+        candidate_error = type(exc).__name__
+    gate_section["candidate_list_sha256"] = candidate_sha
+    gate_section["candidate_list_error"] = candidate_error
+    source_unreadable = bool(resolution.get("refusal_sources_incomplete")) or any(
+        r.source_error is not None for r in result.reports
+    )
+    # `accepted` is stricter than `complete`: the census is proven on an apply, the reviewed list matches exactly, the
+    # ledger is complete and no source was unreadable. `complete` and `ledger_complete` keep their meaning.
+    accepted = bool(census_section["proven"]) and bool(gate_section["passed"]) and ledger_ok and not source_unreadable
     exceptions_sha = exceptions_sha256(
         (*result.exceptions, *transition_exceptions),
         non_executable=non_executable,
@@ -1271,6 +1369,9 @@ def cmd_execute(args: argparse.Namespace) -> int:
         "written": result.written,
         "complete": complete,
         "ledger_complete": ledger_ok,
+        "accepted": accepted,
+        "table_census": census_section,
+        "rejection_gate": gate_section,
         "ledger_checks": checks,
         "ledger_allowlisted_transition_exceptions": allowlisted,
         "exceptions_sha256": exceptions_sha,
@@ -1280,8 +1381,12 @@ def cmd_execute(args: argparse.Namespace) -> int:
                 "source_key": e.source_key,
                 "column": e.column,
                 "reason": e.reason,
+                # True when the row itself reached the destination (a lost deferred link, or a transition on a landed
+                # row); false when it was refused. The census needs the difference.
+                "landed": e.landed,
+                "destination_table": e.destination_table,
             }
-            for e in (*result.exceptions, *transition_exceptions)
+            for e in attributed
         ],
         "sub_origin": sub_origin,
         "legacy_quotes": legacy_quotes.receipt_section(result.reports, dry_run=not args.apply),
@@ -1360,6 +1465,8 @@ def cmd_execute(args: argparse.Namespace) -> int:
         ],
     }
     _write_receipt(Path(args.receipt), payload)
+    if allow_list is not None and not gate_section["passed"]:
+        return 4
     return 0 if complete else 3
 
 
@@ -1402,6 +1509,16 @@ def build_parser() -> argparse.ArgumentParser:
                 "--dest-url-env", default="MIGRATION_DATABASE_URL", help="env var holding the destination DSN"
             )
             cmd.add_argument("--apply", action="store_true", help="write (default dry-run)")
+            cmd.add_argument(
+                "--allowed-rejections",
+                help="reviewed allowed-rejections list (JSON): exact counts and key digests of the row families the "
+                "run may refuse, each tied to a ruling. Bound to the snapshot, revision and mode. Without it the "
+                "receipt's `accepted` is false",
+            )
+            cmd.add_argument(
+                "--allowed-rejections-sha256",
+                help="sha256 of the allowed-rejections file, as quoted in the go (required with --allowed-rejections)",
+            )
             cmd.add_argument(
                 "--history-cutoff",
                 help="ISO date (e.g. 2025-12-31): legacy journals, lines and posted ledger lines dated on or before it "
