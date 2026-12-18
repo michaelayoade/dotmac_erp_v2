@@ -196,3 +196,56 @@ def test_the_payroll_pairings_declare_the_soft_parent() -> None:
     for destination in ("mod_payroll.employee_pay_assignments", "mod_payroll.payroll_calculations"):
         pairing = next(p for p in WAVE2_PAIRINGS if p.destination == destination)
         assert dict(pairing.soft_parents) == {"employee_ref": EMPLOYEES}
+
+
+def test_a_missing_parent_is_named_before_the_lookup_that_follows_from_it() -> None:
+    # Calculations of a refused assignment have no lookup entry either; they must still be named for the parent.
+    conn = _conn([HEX_A])
+    conn.execute(sa.text("ALTER TABLE calc_out ADD COLUMN assignment_id TEXT"))
+    src = _source({"calc": [("c1", HEX_A), ("c2", HEX_GHOST), ("c3", HEX_A)]})
+    spec = _spec(
+        "calc",
+        "calc_out",
+        destination_columns=(
+            DestinationColumn("id", nullable=False, has_default=False),
+            DestinationColumn("employee_ref", nullable=True, has_default=False),
+            DestinationColumn("assignment_id", nullable=True, has_default=False),
+        ),
+        lookups={"assignment_id": ("payroll_calculation", "id", "assignment_id")},
+    )
+    maps = {"payroll_calculation": {"c1": {"assignment_id": "as1"}}}  # c2 and c3 have no entry
+    with src.connect() as s_:
+        report = execute_transform(s_, conn, spec, id_maps=maps)
+    reasons = {e.source_key: e.reason for e in report.exceptions}
+    assert reasons["c2"] == f"foreign key parent absent in destination {EMPLOYEES} (soft_parent:employee_ref)"
+    assert reasons["c3"].startswith("no payroll_calculation lookup entry")  # parent present: the lookup is the cause
+    assert _landed(conn, "calc_out") == ["c1"]
+
+
+def test_every_real_pairing_builds_a_spec_that_carries_its_declarations() -> None:
+    """Regression for the TransformSpec / build_spec field mismatch: build EVERY real pairing through build_spec."""
+
+    from erp_v2.importer.cli import _ALL_PAIRINGS, _destination_tables
+    from erp_v2.importer.spec import TransformSpec
+    from erp_v2.importer.waves36 import build_specs
+
+    tables = _destination_tables()
+    built = 0
+    for pairing in _ALL_PAIRINGS:
+        if pairing.source is None or pairing.destination not in tables:
+            continue
+        columns = {c.name for c in tables[pairing.destination].columns}
+        columns |= set(pairing.renames.values())
+        columns |= {entry.partition(":")[0] for entry in pairing.source_order}
+        if pairing.unique_winner is not None:
+            columns |= set(pairing.unique_winner.keys) | {"created_at", "is_active"}
+            columns |= {entry.partition(":")[0] for entry in pairing.unique_winner.order}
+            if pairing.unique_winner.rank is not None:
+                columns.add(pairing.unique_winner.rank[0])
+        specs, _generated = build_specs((pairing,), {pairing.source: tuple(sorted(columns))}, tables)
+        (spec,) = specs
+        assert isinstance(spec, TransformSpec)
+        assert spec.unique_winner == pairing.unique_winner, pairing.destination
+        assert dict(spec.soft_parents) == dict(pairing.soft_parents), pairing.destination
+        built += 1
+    assert built > 50

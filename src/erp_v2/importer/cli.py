@@ -666,7 +666,7 @@ def _plan_destination_guard(
         receipt["destination_guard"] = {"checked": False, "reason": "no destination DSN env set"}
         return True
     tenant = _uuid.UUID(str(manifest.tenant_extent[0])).hex if len(manifest.tenant_extent) == 1 else None
-    engine = sa.create_engine(dsn)
+    engine = sa.create_engine(dsn, hide_parameters=True)
     try:
         with engine.connect() as connection:
             report = inspect_destination(connection, specs, _destination_tables(), tenant)
@@ -706,7 +706,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
         ok = _plan_destination_guard(args, manifest, receipt, _pairing_stand_ins(_ALL_PAIRINGS))
         _write_receipt(Path(args.receipt), receipt)
         return 0 if ok else 3
-    engine = sa.create_engine(dsn)
+    engine = sa.create_engine(dsn, hide_parameters=True)
     with engine.connect() as connection:
         connection.execute(sa.text("SELECT 1"))
     present, source_columns, resolution, _schemas = _resolve_sources(engine, _ALL_PAIRINGS)
@@ -1067,9 +1067,10 @@ def cmd_execute(args: argparse.Namespace) -> int:
         raise CliRefusal("execute requires source and destination DSN env vars")
     if args.apply and os.environ.get("ERP_IMPORT_APPLY_OK") != "1":
         raise CliRefusal("--apply additionally requires ERP_IMPORT_APPLY_OK=1")
-    source_engine = sa.create_engine(source_dsn)
+    # hide_parameters: an uncaught database error must never print row values into the run's output file.
+    source_engine = sa.create_engine(source_dsn, hide_parameters=True)
     # NullPool: the importer's session-level advisory lock dies with the connection, never lingering in a pool.
-    dest_engine = sa.create_engine(dest_dsn, poolclass=NullPool)
+    dest_engine = sa.create_engine(dest_dsn, poolclass=NullPool, hide_parameters=True)
     present, source_columns, resolution, source_schemas = _resolve_sources(source_engine, _ALL_PAIRINGS)
     dest_tables = _destination_tables()
     specs, _generated = build_specs(present, source_columns, dest_tables)

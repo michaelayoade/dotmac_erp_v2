@@ -53,6 +53,7 @@ from erp_v2.importer.history_cutoff import REFUSAL_REQUIRED, HistoryCutoffRefuse
 from erp_v2.importer.ledger_complete import NO_MODULE_STATUS_REASON
 from erp_v2.importer.receipt_detail import safe_detail
 from erp_v2.importer.spec import TransformSpec
+from erp_v2.importer.unique_winner import superseded_keys
 
 _BATCH = 500
 
@@ -398,7 +399,12 @@ def _run_family(
         else sa.text(f"SELECT {id_source}, status FROM {spec.source_table}")  # noqa: S608
     )
     by_status: dict[str, list[Any]] = {}
+    # A loser of a declared unique winner was refused at the executor ("duplicate_key_superseded:..."): it was never
+    # imported, so it has no status to walk and must not get a second, false "row imported" exception.
+    superseded = superseded_keys(source, spec, id_source) if spec.unique_winner is not None else frozenset()
     for row in source.execute(select_sql).mappings():
+        if superseded and str(row[id_source]) in superseded:
+            continue
         by_status.setdefault(str(row["status"]), []).append(row[id_source])
 
     # Journal REVERSED rows: the module trigger only accepts the

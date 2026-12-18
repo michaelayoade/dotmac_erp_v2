@@ -557,9 +557,8 @@ def execute_transform(
     # Identify a stable source key for exception records: the column
     # feeding the destination `id`, else the first mapped column.
     guards = _fk_guards(destination_connection, spec, dest_columns) if not dry_run else ()
-    if spec.soft_parents and not dry_run:
-        # A dry run lands no parents, so it could only refuse everything; the apply is where the guard bites.
-        guards = (*guards, *_soft_parent_guards(destination_connection, spec))
+    # A dry run lands no parents, so a soft guard could only refuse everything; the apply is where it bites.
+    soft_guards = _soft_parent_guards(destination_connection, spec) if spec.soft_parents and not dry_run else ()
     key_source = spec.column_map.get("id", source_columns[0])
     excluded_journal_keys: set[str] = set()
     if cutoff_exclusion is not None and history_cutoff is not None:
@@ -677,6 +676,11 @@ def execute_transform(
     # Unique-key winners are decided in the source, once, before the stream (dry run and apply name the same keys).
     superseded: frozenset[str] = frozenset()
     superseded_by = spec.unique_winner
+    # Name the destination column (as the other exceptions do), falling back to the source column
+    superseded_column = ""
+    if superseded_by is not None:
+        last_key = superseded_by.keys[-1]
+        superseded_column = next((d for d, s_ in spec.column_map.items() if s_ == last_key), last_key)
     if spec.unique_winner is not None:
         superseded = superseded_keys(source_connection, spec, key_source)
     batch: list[tuple[str, dict[str, Any]]] = []
@@ -707,7 +711,7 @@ def execute_transform(
                 RowException(
                     source_table=spec.source_table,
                     source_key=str(row[key_source]),
-                    column=superseded_by.keys[-1],
+                    column=superseded_column,
                     reason=superseded_reason(superseded_by.constraint),
                 )
             )
@@ -765,6 +769,22 @@ def execute_transform(
         for dest_col, strategy in spec.null_fallbacks.items():
             if strategy.startswith("column:") and values.get(dest_col) is None:
                 values[dest_col] = values.get(strategy.removeprefix("column:"))
+        # Soft parents (opaque refs with no foreign key) are judged BEFORE the lookups: a child whose parent never
+        # landed has no lookup entry either (e.g. calculations of a refused assignment), and must be named for the
+        # missing parent, not for the lookup that follows from it.
+        soft_exceptions = [
+            RowException(
+                source_table=spec.source_table,
+                source_key=str(row[key_source]),
+                column=guard.local_columns[-1],
+                reason=f"foreign key parent absent in destination {guard.referred_table} ({guard.constraint})",
+            )
+            for guard in soft_guards
+            if (soft_key := _guard_key(values, guard.local_columns)) is not None and soft_key not in guard.parents
+        ]
+        if soft_exceptions:
+            report.exceptions.extend(soft_exceptions)
+            continue
         # Lookup columns read from caller-supplied maps keyed by a
         # mapped destination value (post-rewrite). No entry, or an
         # entry without the ruled field, is an exception.

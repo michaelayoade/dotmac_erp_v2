@@ -202,6 +202,13 @@ class TransformSpec:
     # (departments: legacy duplicate codes — the active/oldest row
     # must land first so employee FKs resolve to it; later
     # duplicates still exception by name, never silently dropped).
+    unique_winner: UniqueWinner | None = None
+    # Declared winner of a destination unique key, decided in the source (UniqueWinner): the losers are named
+    # refusals before any rewrite or lookup, in a dry run as well as an apply.
+    soft_parents: Mapping[str, str] = field(default_factory=dict)
+    # destination column -> schema-qualified destination table whose `id` the column references WITHOUT a database
+    # foreign key (opaque refs such as employee_ref). The executor checks the value against that table on apply, like
+    # a foreign-key guard, but fails closed: an unreadable parent table stops the run, there is no database backstop.
 
     @property
     def executable(self) -> bool:

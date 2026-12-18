@@ -397,3 +397,20 @@ def _parse(entries):
     for entry in entries:
         column, _sep, direction = entry.partition(":")
         yield column, direction == "desc"
+
+
+def test_transitions_skip_losers_so_they_get_no_second_exception() -> None:
+    from erp_v2.importer.transitions import run_transitions
+
+    src, dst = _engines(
+        [
+            ("paid", "N1", "PAID", "2026-02-01", 10),
+            ("lost", "N1", "REJECTED", "2026-01-01", 10),  # superseded: never imported
+            ("alone", "N2", "REJECTED", "2026-01-01", 10),  # a genuine unmapped-status row
+        ]
+    )
+    spec = _spec(destination_table="mod_payables.supplier_invoices")
+    with src.connect() as s_, dst.connect() as d_:
+        (outcome,) = run_transitions(s_, d_, (spec,), dry_run=True)
+    assert {e.source_key for e in outcome.exceptions} == {"alone"}
+    assert sum(outcome.transitioned.values()) >= 1  # the paid winner is still walked
