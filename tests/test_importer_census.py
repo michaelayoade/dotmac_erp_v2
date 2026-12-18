@@ -220,15 +220,17 @@ def test_an_unresolved_mint_table_cannot_prove() -> None:
 # --- every snapshot table has a disposition ---------------------------------------------------------------------------
 
 
-def test_every_snapshot_table_is_listed_with_a_disposition() -> None:
+def test_every_snapshot_table_is_listed_and_a_non_empty_unread_table_must_be_ruled() -> None:
     snapshot = {
         SRC: 5,
-        "main.designation": 4,  # named for a module, no pairing: listed, counted, not imported
-        "main.api_keys": 0,
-        "main.old_thing": 2,  # in no list at all
+        "main.designation": 4,  # named for a module, no pairing: a gate family, not a disposition
+        "main.employee_loan": 3,
+        "main.alembic_version": 1,  # technical bookkeeping: explicit disposition, no ruling needed
+        "main.old_thing": 2,  # in no list at all: also a gate family (unnamed)
         "main.empty_thing": 0,
+        "main.empty_named": 0,
     }
-    named = {"designation": "people", "old_noted": "retire", "api_keys": "retire"}
+    named = {"designation": "people", "employee_loan": "people", "empty_named": "people"}
     section = _census(
         [_report(exceptions=[_exc("k1"), _exc("k2")])],
         snapshot=snapshot,
@@ -236,14 +238,20 @@ def test_every_snapshot_table_is_listed_with_a_disposition() -> None:
     )
     by_table = {u["source_table"]: u for u in section["unpaired_tables"]}
     assert set(by_table) == set(snapshot) - {SRC}
-    assert by_table["main.designation"]["disposition"] == "named:people"
-    assert by_table["main.api_keys"]["disposition"] == "retired"
-    assert by_table["main.old_thing"]["disposition"] == "undispositioned"
-    assert by_table["main.empty_thing"]["disposition"] == "empty_unnamed"
-    assert section["snapshot_tables"] == 5 and section["snapshot_rows"] == 11
-    assert section["unpaired_rows_named_not_imported"] == 4
-    assert section["failures"]["undispositioned_non_empty_tables"] == ["main.old_thing"]
-    assert section["proven"] is False
+    assert by_table["main.designation"]["disposition"] == "table_not_imported:named"
+    assert by_table["main.designation"]["module"] == "people"
+    assert by_table["main.alembic_version"]["disposition"] == "technical"
+    assert by_table["main.old_thing"]["disposition"] == "table_not_imported:unnamed"
+    assert by_table["main.empty_thing"]["disposition"] == "empty"
+    assert by_table["main.empty_named"]["disposition"] == "empty"
+    assert section["snapshot_tables"] == 7 and section["snapshot_rows"] == 15
+    assert section["unpaired_rows_named_not_imported"] == 7 and section["unpaired_rows_unnamed_not_imported"] == 2
+    # The census itself is provable (arithmetic holds, every table accounted for); acceptance needs the rulings
+    assert section["proven"] is True and section["failures"]["ambiguous_non_empty_tables"] == []
+
+
+def test_alembic_version_is_the_explicit_technical_table() -> None:
+    assert set(census.TECHNICAL_TABLES) == {"alembic_version"}
 
 
 def test_an_unreadable_snapshot_count_cannot_prove() -> None:
@@ -251,14 +259,35 @@ def test_an_unreadable_snapshot_count_cannot_prove() -> None:
     assert section["failures"]["unreadable_counts"] == ["main.other"] and section["proven"] is False
 
 
-def test_an_ambiguous_source_is_not_a_disposition() -> None:
+def test_an_ambiguous_source_prevents_proof() -> None:
     section = _census(
         [_report(exceptions=[_exc("k1"), _exc("k2")])],
         snapshot={SRC: 5, "main.twin": 3},
         named_tables={"twin": "people"},
         ambiguous_sources=["twin"],
     )
-    assert section["failures"]["undispositioned_non_empty_tables"] == ["main.twin"]
+    assert section["failures"]["ambiguous_non_empty_tables"] == ["main.twin"]
+    assert section["proven"] is False
+
+
+def test_missing_sources_and_mint_steps_are_reported_for_the_gate() -> None:
+    steps = census.mint_step_summary(
+        [
+            SimpleNamespace(step="payee_bank_instructions", refused="text", blockers=["a", "b"], excluded_sub_origin=4),
+            SimpleNamespace(step="tax_rules", refused=None, blockers=[], excluded_sub_origin=0),
+        ]
+    )
+    assert steps == [
+        {"step": "payee_bank_instructions", "refused": True, "blockers": 2, "excluded_sub_origin": 4},
+        {"step": "tax_rules", "refused": False, "blockers": 0, "excluded_sub_origin": 0},
+    ]
+    section = _census(
+        [_report(exceptions=[_exc("k1"), _exc("k2")])],
+        missing_sources=["public.cash_advance", "public.cash_advance"],
+        mint_steps=steps,
+    )
+    assert section["missing_sources"] == ["public.cash_advance"] and section["mint_steps"] == steps
+    assert "text" not in repr(section["mint_steps"])  # never the refusal text
 
 
 def test_a_skipped_spec_is_listed_with_its_rows_and_reason() -> None:

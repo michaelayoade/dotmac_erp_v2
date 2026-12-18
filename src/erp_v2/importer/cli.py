@@ -10,8 +10,12 @@ Commands:
            DSN env; dry-run unless --apply is also passed.
 
 Every command writes a JSON receipt; nothing prints row data.
-Exit codes: 0 ok, 2 refusal (named on stderr), 3 incomplete receipt, 4 the allowed-rejections gate failed (only when
---allowed-rejections was supplied; the receipt's `rejection_gate.violations` names why).
+Exit codes: 0 ok, 2 refusal (named on stderr), 3 incomplete receipt.
+With --allowed-rejections on an --apply run the code answers `accepted` and nothing else: 0 = accepted (receipt
+`accepted` true), 4 = the allowed-rejections gate failed (`rejection_gate.violations` names why), 5 = the gate passed
+but the run is not accepted for another reason (census not proven, ledger incomplete, Sub-origin check incomplete, an
+unreadable source, or a census error; see `table_census.failures` and `census_error`). Without a list exit 3 keeps its
+old meaning and the packet decides on the receipt's `accepted` alone, never on the exit code.
 """
 
 from __future__ import annotations
@@ -106,6 +110,11 @@ from erp_v2.migrate import EXPECTED_HEADS
 _ALL_PAIRINGS = (
     WAVE2_PAIRINGS + ALL_WAVE_PAIRINGS + E2_PAIRINGS + FLEET_PAIRINGS + PUBLIC_SECTOR_PAIRINGS + LEASE_PAIRINGS
 )
+
+
+EXIT_ACCEPTED = 0
+EXIT_GATE_FAILED = 4  # the allowed-rejections list does not match the run
+EXIT_NOT_ACCEPTED = 5  # the list matches, but the run is not accepted (census unproven, ledger incomplete, ...)
 
 
 class CliRefusal(RuntimeError):
@@ -1060,13 +1069,25 @@ def _guard_destination(
     return report
 
 
+def _cutoff_text(args: argparse.Namespace) -> str | None:
+    """The run's --history-cutoff as an ISO date (the form the list binds), or None."""
+
+    raw = getattr(args, "history_cutoff", None)
+    if raw is None:
+        return None
+    try:
+        return _date.fromisoformat(raw).isoformat()
+    except ValueError:
+        raise CliRefusal("--history-cutoff must be an ISO date; nothing written") from None
+
+
 def _load_allowed_rejections(args: argparse.Namespace, manifest: SnapshotManifest) -> gate.AllowList | None:
     """Load and bind the reviewed allowed-rejections list BEFORE any write; None when none was supplied."""
 
     path, digest = args.allowed_rejections, args.allowed_rejections_sha256
-    if not path and not digest:
+    if path is None and digest is None:
         return None
-    if not path or not digest:
+    if not path or not digest:  # one flag alone, or an empty value (an unset shell variable), is a refusal
         raise CliRefusal("--allowed-rejections and --allowed-rejections-sha256 are required together; nothing written")
     mode = "apply" if args.apply else "dry_run"
     try:
@@ -1076,6 +1097,7 @@ def _load_allowed_rejections(args: argparse.Namespace, manifest: SnapshotManifes
             mode=mode,
             snapshot_sha256=manifest.snapshot_sha256,
             candidate_revision=manifest.candidate_revision,
+            history_cutoff=_cutoff_text(args),
         )
     except gate.AllowListError as exc:
         raise CliRefusal(f"allowed_rejections_refused: {exc}; nothing written") from exc
@@ -1097,6 +1119,40 @@ def _census_destination_names(
         else:
             names.add(key)
     return sorted(names), sorted(unresolved)
+
+
+def _exception_rows(
+    attributed: Sequence[table_census.AttributedException] | None,
+    fallback: Sequence[object],
+) -> list[dict[str, object]]:
+    """The receipt's exception list. `landed` is true when the row itself reached the destination (a lost deferred
+    link, or a transition on a landed row) and false when it was refused; the census needs the difference. When the
+    census itself failed (`attributed` is None) the plain exceptions are listed, in the same order, without a
+    destination."""
+
+    if attributed is None:
+        return [
+            {
+                "source_table": e.source_table,  # type: ignore[attr-defined]
+                "source_key": e.source_key,  # type: ignore[attr-defined]
+                "column": e.column,  # type: ignore[attr-defined]
+                "reason": e.reason,  # type: ignore[attr-defined]
+                "landed": e.landed,  # type: ignore[attr-defined]
+                "destination_table": None,
+            }
+            for e in fallback
+        ]
+    return [
+        {
+            "source_table": e.source_table,
+            "source_key": e.source_key,
+            "column": e.column,
+            "reason": e.reason,
+            "landed": e.landed,
+            "destination_table": e.destination_table,
+        }
+        for e in attributed
+    ]
 
 
 def cmd_execute(args: argparse.Namespace) -> int:
@@ -1244,7 +1300,10 @@ def cmd_execute(args: argparse.Namespace) -> int:
             post_mints = tuple(enrolment.mint(step) for step in EXECUTE_POST_MINTS)
         # Census CHECK 2: the destination counted again after every spec and mint, before the lifecycle transitions
         # (which update statuses of rows already counted).
-        destination_after = table_census.destination_counts(dest_conn, dest_tables, census_names, census_tenant)
+        try:
+            destination_after = table_census.destination_counts(dest_conn, dest_tables, census_names, census_tenant)
+        except Exception:
+            destination_after = None  # the census then cannot prove
         # Lifecycle staging: fiscal periods / journals / payables
         # documents were inserted at their module-mandated initial
         # status; walk them to legacy final states now that every
@@ -1308,52 +1367,90 @@ def cmd_execute(args: argparse.Namespace) -> int:
     ledger_ok: bool = ledger_complete(checks)
     _refusing, allowlisted = ledger_transition_exceptions_remaining(transitions, proven_no_posted_lines)
     # Per-table census, then the allowed-rejections gate over the same attributed exceptions (design section 5).
-    attributed = table_census.attribute_exceptions(result.reports, transitions)
-    minted, unresolved_dynamic_mints = table_census.mint_tables((*result.mints, *post_mints), dest_tables)
-    census_section = table_census.build_table_census(
-        apply=bool(args.apply),
-        snapshot=snapshot,
-        reports=result.reports,
-        skipped=table_census.classify_skipped(specs, executable, parent_blocked),
-        generated_destinations=[p.destination for p in generated],
-        ambiguous_sources=[a.rpartition(".")[2] for a in resolution.get("ambiguous", ())],
-        destination_before=destination_before,
-        destination_after=destination_after,
-        minted=minted,
-        unresolved_mint_tables=[*unresolved_static_mints, *unresolved_dynamic_mints],
-    )
+    # The apply is already committed here, so nothing in this block may lose the receipt: any failure is named in the
+    # receipt (`census_error`), the census is unproven and `accepted` is false.
     run_mode = "apply" if args.apply else "dry_run"
-    gate_families = gate.collect_families(attributed, census_section)
-    gate_section = gate.evaluate(
-        allow_list,
-        gate_families,
-        census_section,
-        mode=run_mode,
-        snapshot_sha256=manifest.snapshot_sha256,
-        candidate_revision=manifest.candidate_revision,
-    )
-    candidate_error: str | None = None
-    candidate_sha: str | None = None
+    run_cutoff = _cutoff_text(args)
+    attributed: tuple[table_census.AttributedException, ...] | None = None
+    census_error: str | None = None
     try:
-        candidate_sha = write_private_json(
-            Path(args.receipt).with_name(Path(args.receipt).name + ".allowed-rejections.candidate.json"),
-            gate.candidate_list(
-                gate_families,
-                mode=run_mode,
-                snapshot_sha256=manifest.snapshot_sha256,
-                candidate_revision=manifest.candidate_revision,
-            ),
+        attributed = table_census.attribute_exceptions(result.reports, transitions)
+        minted, unresolved_dynamic_mints = table_census.mint_tables((*result.mints, *post_mints), dest_tables)
+        census_section = table_census.build_table_census(
+            apply=bool(args.apply),
+            snapshot=snapshot,
+            reports=result.reports,
+            skipped=table_census.classify_skipped(specs, executable, parent_blocked),
+            generated_destinations=[p.destination for p in generated],
+            ambiguous_sources=[a.rpartition(".")[2] for a in resolution.get("ambiguous", ())],
+            destination_before=destination_before,
+            destination_after=destination_after,
+            minted=minted,
+            unresolved_mint_tables=[*unresolved_static_mints, *unresolved_dynamic_mints],
+            missing_sources=resolution.get("missing", ()),
+            mint_steps=table_census.mint_step_summary((*result.mints, *post_mints)),
         )
-    except OSError as exc:
-        candidate_error = type(exc).__name__
-    gate_section["candidate_list_sha256"] = candidate_sha
-    gate_section["candidate_list_error"] = candidate_error
+        gate_families = gate.collect_families(attributed, census_section)
+        gate_section = gate.evaluate(
+            allow_list,
+            gate_families,
+            census_section,
+            mode=run_mode,
+            snapshot_sha256=manifest.snapshot_sha256,
+            candidate_revision=manifest.candidate_revision,
+            history_cutoff=run_cutoff,
+        )
+        candidate_error: str | None = None
+        candidate_sha: str | None = None
+        try:
+            candidate_sha = write_private_json(
+                Path(args.receipt).with_name(Path(args.receipt).name + ".allowed-rejections.candidate.json"),
+                gate.candidate_list(
+                    gate_families,
+                    mode=run_mode,
+                    snapshot_sha256=manifest.snapshot_sha256,
+                    candidate_revision=manifest.candidate_revision,
+                    history_cutoff=run_cutoff,
+                    census=census_section,
+                ),
+            )
+        except OSError as exc:
+            candidate_error = type(exc).__name__
+        gate_section["candidate_list_sha256"] = candidate_sha
+        gate_section["candidate_list_error"] = candidate_error
+    except Exception as exc:
+        census_error = type(exc).__name__
+        attributed = None
+        census_section = {
+            "version": table_census.CENSUS_VERSION,
+            "mode": run_mode,
+            "proven": False,
+            "error": census_error,
+        }
+        gate_section = {
+            "supplied": allow_list is not None,
+            "list_sha256": allow_list.file_sha256 if allow_list is not None else None,
+            "mode": run_mode,
+            "passed": False,
+            "entries_matched": 0,
+            "families_actual": [],
+            "violations": [{"kind": "census_or_gate_error", "error": census_error}],
+            "candidate_list_sha256": None,
+            "candidate_list_error": None,
+        }
     source_unreadable = bool(resolution.get("refusal_sources_incomplete")) or any(
         r.source_error is not None for r in result.reports
     )
-    # `accepted` is stricter than `complete`: the census is proven on an apply, the reviewed list matches exactly, the
-    # ledger is complete and no source was unreadable. `complete` and `ledger_complete` keep their meaning.
-    accepted = bool(census_section["proven"]) and bool(gate_section["passed"]) and ledger_ok and not source_unreadable
+    # `accepted` needs the census proven (apply only), the reviewed list matching exactly, the ledger complete, no
+    # unreadable source and a complete Sub-origin check. It is NOT implied by `complete` (real refusals make that
+    # false) and it does not imply it. `complete` and `ledger_complete` keep their meaning.
+    accepted = (
+        bool(census_section.get("proven"))
+        and bool(gate_section["passed"])
+        and ledger_ok
+        and not source_unreadable
+        and not sub_origin["incomplete"]
+    )
     exceptions_sha = exceptions_sha256(
         (*result.exceptions, *transition_exceptions),
         non_executable=non_executable,
@@ -1370,24 +1467,13 @@ def cmd_execute(args: argparse.Namespace) -> int:
         "complete": complete,
         "ledger_complete": ledger_ok,
         "accepted": accepted,
+        "census_error": census_error,
         "table_census": census_section,
         "rejection_gate": gate_section,
         "ledger_checks": checks,
         "ledger_allowlisted_transition_exceptions": allowlisted,
         "exceptions_sha256": exceptions_sha,
-        "exceptions": [
-            {
-                "source_table": e.source_table,
-                "source_key": e.source_key,
-                "column": e.column,
-                "reason": e.reason,
-                # True when the row itself reached the destination (a lost deferred link, or a transition on a landed
-                # row); false when it was refused. The census needs the difference.
-                "landed": e.landed,
-                "destination_table": e.destination_table,
-            }
-            for e in attributed
-        ],
+        "exceptions": _exception_rows(attributed, (*result.exceptions, *transition_exceptions)),
         "sub_origin": sub_origin,
         "legacy_quotes": legacy_quotes.receipt_section(result.reports, dry_run=not args.apply),
         "destination_guard": destination_guard.as_dict(),
@@ -1465,8 +1551,15 @@ def cmd_execute(args: argparse.Namespace) -> int:
         ],
     }
     _write_receipt(Path(args.receipt), payload)
+    if allow_list is not None and args.apply:
+        # With a list on an apply the code answers `accepted` and nothing else (see the module text).
+        if accepted:
+            return EXIT_ACCEPTED
+        if census_error is not None:
+            return EXIT_NOT_ACCEPTED  # the census failed, not the list: named in the receipt's census_error
+        return EXIT_GATE_FAILED if not gate_section["passed"] else EXIT_NOT_ACCEPTED
     if allow_list is not None and not gate_section["passed"]:
-        return 4
+        return EXIT_GATE_FAILED
     return 0 if complete else 3
 
 
@@ -1512,8 +1605,10 @@ def build_parser() -> argparse.ArgumentParser:
             cmd.add_argument(
                 "--allowed-rejections",
                 help="reviewed allowed-rejections list (JSON): exact counts and key digests of the row families the "
-                "run may refuse, each tied to a ruling. Bound to the snapshot, revision and mode. Without it the "
-                "receipt's `accepted` is false",
+                "run may refuse (and the tables, missing sources and mint steps it leaves out), each tied to a "
+                "ruling. Bound to the snapshot, revision, mode, history cutoff and excluded counts. Without it "
+                "the receipt's `accepted` is false. With it on --apply the exit code is 0 accepted, 4 gate failed, "
+                "5 not accepted for another reason",
             )
             cmd.add_argument(
                 "--allowed-rejections-sha256",

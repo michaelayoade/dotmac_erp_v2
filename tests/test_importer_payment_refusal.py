@@ -2,10 +2,12 @@
 
 from contextlib import nullcontext
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 import sqlalchemy as sa
 
+from erp_v2.importer import census
 from erp_v2.importer.enrolment import MAP_BUILDERS, EnrolmentMaps, required_maps
 from erp_v2.importer.executor import execute_transform
 from erp_v2.importer.pipeline import partition_parent_blocked, run_import
@@ -125,7 +127,11 @@ def test_partial_source_read_failure_is_incomplete_and_closes_cursor():
         def begin_nested(self):
             return nullcontext()
 
-        def execute(self, sql, *, execution_options):
+        def execute(self, sql, *, execution_options=None):
+            if execution_options is None:
+                # The census count(*), taken once before the stream (and nothing else may be asked without options).
+                assert str(sql) == "SELECT count(*) FROM supplier_payment"
+                return SimpleNamespace(scalar_one=lambda: 3)
             assert str(sql) == "SELECT payment_id FROM supplier_payment"
             assert execution_options == {"stream_results": True, "yield_per": 1000}
             return rows
@@ -135,6 +141,17 @@ def test_partial_source_read_failure_is_incomplete_and_closes_cursor():
     assert report.read == 1 and report.written == 0 and not report.complete
     assert report.source_error == "source_row_refusal_census_unreadable"
     assert [(e.source_key, e.reason) for e in report.exceptions] == [("p1", REASON)]
+    # The census sees the full count (3), not what was read (1): the table is NOT balanced.
+    assert report.source_total == 3
+    section = census.build_table_census(
+        apply=True,
+        snapshot={report.source_table: 3},
+        reports=[report],
+        skipped=(),
+        generated_destinations=(),
+        named_tables={},
+    )
+    assert section["entries"][0]["check1_balanced"] is False and section["proven"] is False
 
 
 def test_refusals_survive_parent_blocks_and_do_not_supply_children():

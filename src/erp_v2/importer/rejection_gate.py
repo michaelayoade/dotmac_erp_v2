@@ -20,6 +20,15 @@ The importer cannot undo what an apply has committed, so a gate failure is repor
 ``rejection_gate.violations``) and in the exit code; the packet STOPs on it. The production sequence (design 5.3) runs
 the same apply into a scratch database first, so the list is proven before production is written.
 
+Rulings: per-table counts in the receipt are required before a production F2 (register v3223, 2026-12-17); the
+approved list and its gate were approved with "Go: build the three PRs" (register v3250), whose description named them.
+
+Beyond rejected rows, three more kinds of fact must be ruled before ``accepted`` can be true, each a count-only family
+(rule ``all_source_rows``): a non-empty snapshot table that no spec reads (``table_not_imported:named|unnamed``), a
+declared source missing from the extract (``source_missing``), and a mint step that was refused, has blockers or
+deliberately excluded Sub-origin rows (``mint_refused|mint_blocked|mint_excluded_sub_origin:<step>``). The list also
+binds the history cutoff and the per-table excluded counts, so a different cutoff cannot pass unnoticed.
+
 Only counts, names and digests are ever reported. A candidate list is written for review with the rulings blank.
 """
 
@@ -30,19 +39,31 @@ import json
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from typing import Any, Final
 
-from erp_v2.importer.census import AttributedException
+from erp_v2.importer.census import NOT_IMPORTED_CODE_PREFIX, AttributedException
 
 FORMAT_VERSION: Final = 1
 MODES: Final = ("apply", "dry_run")
 RULES: Final = ("exact", "all_source_rows")
 WILDCARD_COLUMN: Final = "*"
+NO_DESTINATION: Final = "-"
 MAX_LIST_BYTES: Final = 8 * 1024 * 1024
 MAX_FAMILIES: Final = 20000
 
-_TOP_FIELDS: Final = {"version", "mode", "snapshot_sha256", "candidate_revision", "families"}
+_TOP_FIELDS: Final = {
+    "version",
+    "mode",
+    "snapshot_sha256",
+    "candidate_revision",
+    "history_cutoff",
+    "excluded",
+    "families",
+}
+EXCLUDED_FIELDS: Final = ("sub_origin", "history_cutoff", "straddle", "unbalanced_unit")
+_RULING = re.compile(r"^register v\d+\b")
 _FAMILY_FIELDS: Final = {
     "source_table",
     "destination_table",
@@ -79,6 +100,8 @@ class AllowList:
     mode: str
     snapshot_sha256: str
     candidate_revision: str
+    history_cutoff: str | None
+    excluded: Mapping[tuple[str, str], Mapping[str, int]]
     families: tuple[AllowedFamily, ...]
     file_sha256: str
 
@@ -102,6 +125,37 @@ def _text(value: object, what: str) -> str:
     return value
 
 
+def _parse_excluded(rows: object) -> dict[tuple[str, str], dict[str, int]]:
+    if not isinstance(rows, list) or len(rows) > MAX_FAMILIES:
+        raise AllowListError("excluded must be a list")
+    out: dict[tuple[str, str], dict[str, int]] = {}
+    for index, row in enumerate(rows):
+        where = f"excluded[{index}]"
+        if not isinstance(row, dict) or set(row) != {"source_table", "destination_table", *EXCLUDED_FIELDS}:
+            raise AllowListError(f"{where}: fields must be source_table, destination_table and {list(EXCLUDED_FIELDS)}")
+        counts = {k: row[k] for k in EXCLUDED_FIELDS}
+        if any(isinstance(v, bool) or not isinstance(v, int) or v < 0 for v in counts.values()) or not any(
+            counts.values()
+        ):
+            raise AllowListError(f"{where}: counts must be non-negative integers, at least one above 0")
+        key = (_text(row["source_table"], f"{where}.source_table"), _text(row["destination_table"], where))
+        if key in out:
+            raise AllowListError(f"{where}: duplicate pair")
+        out[key] = counts
+    return out
+
+
+def excluded_rows(census: Mapping[str, Any]) -> dict[tuple[str, str], dict[str, int]]:
+    """Per (source, destination) pair, the census's non-zero excluded counts by kind."""
+
+    out: dict[tuple[str, str], dict[str, int]] = {}
+    for e in census.get("entries", ()):
+        counts = {k: int(e.get("excluded", {}).get(k, 0)) for k in EXCLUDED_FIELDS}
+        if any(counts.values()):
+            out[(e["source_table"], e["destination_table"])] = counts
+    return out
+
+
 def parse_allow_list(raw: bytes, *, expected_sha256: str) -> AllowList:
     """Validate ``raw`` (the file's bytes) against the sha256 the go quoted, and its shape. Fail closed on anything."""
 
@@ -122,6 +176,13 @@ def parse_allow_list(raw: bytes, *, expected_sha256: str) -> AllowList:
         raise AllowListError(f"mode must be one of {list(MODES)}")
     snapshot = _text(document["snapshot_sha256"], "snapshot_sha256")
     revision = _text(document["candidate_revision"], "candidate_revision")
+    cutoff = document["history_cutoff"]
+    if cutoff is not None:
+        try:
+            cutoff = date.fromisoformat(_text(cutoff, "history_cutoff")).isoformat()
+        except ValueError:
+            raise AllowListError("history_cutoff must be null or an ISO date") from None
+    excluded = _parse_excluded(document["excluded"])
     rows = document["families"]
     if not isinstance(rows, list) or len(rows) > MAX_FAMILIES:
         raise AllowListError("families must be a list")
@@ -151,8 +212,8 @@ def parse_allow_list(raw: bytes, *, expected_sha256: str) -> AllowList:
         if isinstance(count, bool) or not isinstance(count, int) or count < 1:
             raise AllowListError(f"{where}: count must be an integer of at least 1")
         ruling = row["ruling"]
-        if not isinstance(ruling, str) or len(ruling.strip()) < 3:
-            raise AllowListError(f"{where}: every entry needs a ruling reference")
+        if not isinstance(ruling, str) or _RULING.match(ruling.strip()) is None:
+            raise AllowListError(f'{where}: every entry needs a ruling reference of the form "register v<number> ..."')
         digest = row.get("keys_sha256")
         if rule == "exact" and (not isinstance(digest, str) or _SHA.match(digest) is None):
             raise AllowListError(f"{where}: an exact entry needs keys_sha256 (64 lowercase hex)")
@@ -183,6 +244,8 @@ def parse_allow_list(raw: bytes, *, expected_sha256: str) -> AllowList:
         mode=document["mode"],
         snapshot_sha256=snapshot,
         candidate_revision=revision,
+        history_cutoff=cutoff,
+        excluded=excluded,
         families=tuple(families),
         file_sha256=actual,
     )
@@ -229,6 +292,24 @@ def collect_families(
         if entry.get("disposition") == "skipped" and entry.get("source_rows"):
             key = (entry["source_table"], entry["destination_table"], WILDCARD_COLUMN, entry["reason_code"])
             families[key] = ActualFamily(set(), count_only=int(entry["source_rows"]))
+    # A non-empty table that no spec reads: ruled like any other family, so "out of scope" is a decision on record.
+    for table in census.get("unpaired_tables", ()):
+        if str(table.get("disposition", "")).startswith(NOT_IMPORTED_CODE_PREFIX) and table.get("rows"):
+            key = (table["source_table"], NO_DESTINATION, WILDCARD_COLUMN, table["disposition"])
+            families[key] = ActualFamily(set(), count_only=int(table["rows"]))
+    for declared in census.get("missing_sources", ()):
+        families[(declared, NO_DESTINATION, WILDCARD_COLUMN, "source_missing")] = ActualFamily(set(), count_only=1)
+    for step in census.get("mint_steps", ()):
+        name = step["step"]
+        for code, count in (
+            (f"mint_refused:{name}", 1 if step.get("refused") else 0),
+            (f"mint_blocked:{name}", int(step.get("blockers", 0))),
+            (f"mint_excluded_sub_origin:{name}", int(step.get("excluded_sub_origin", 0))),
+        ):
+            if count:
+                families[(f"mint:{name}", NO_DESTINATION, WILDCARD_COLUMN, code)] = ActualFamily(
+                    set(), count_only=count
+                )
     return families
 
 
@@ -276,6 +357,7 @@ def evaluate(
     mode: str,
     snapshot_sha256: str,
     candidate_revision: str,
+    history_cutoff: str | None = None,
 ) -> dict[str, Any]:
     """Compare the run with the list. ``passed`` needs a list and no violation of any kind."""
 
@@ -295,10 +377,23 @@ def evaluate(
         ("binding_mode", allow.mode, mode),
         ("binding_snapshot_sha256", allow.snapshot_sha256, snapshot_sha256),
         ("binding_candidate_revision", allow.candidate_revision, candidate_revision),
+        ("binding_history_cutoff", allow.history_cutoff, history_cutoff),
     )
     for kind, listed, run in bound:
         if listed != run:
             violations.append({"kind": kind})
+    actual_excluded = excluded_rows(census)
+    for pair in sorted(set(actual_excluded) | set(allow.excluded)):
+        if actual_excluded.get(pair) != allow.excluded.get(pair):
+            violations.append(
+                {
+                    "kind": "excluded_mismatch",
+                    "source_table": pair[0],
+                    "destination_table": pair[1],
+                    "listed": sum(allow.excluded.get(pair, {}).values()),
+                    "actual": sum(actual_excluded.get(pair, {}).values()),
+                }
+            )
     source_rows = _source_rows(census)
     remaining = dict(actual)
     matched = 0
@@ -326,7 +421,9 @@ def evaluate(
             continue
         if entry.rule == "all_source_rows":
             rows = source_rows.get(pair)
-            if rows is None or rows != count:
+            # A count-only family (skipped spec, unread table, missing source, mint step) has no keys and no source
+            # entry to compare with: its count was matched against the entry above.
+            if not count_only and (rows is None or rows != count):
                 violations.append(_violation("not_all_source_rows", listed_key, listed=rows, actual=count))
                 continue
         else:
@@ -355,6 +452,8 @@ def candidate_list(
     mode: str,
     snapshot_sha256: str,
     candidate_revision: str,
+    history_cutoff: str | None = None,
+    census: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The list this run would need, for review. Rulings are blank on purpose: it fails validation until someone
     ties every entry to a ruling, and the importer never reads it back."""
@@ -379,11 +478,18 @@ def candidate_list(
         "mode": mode,
         "snapshot_sha256": snapshot_sha256,
         "candidate_revision": candidate_revision,
+        "history_cutoff": history_cutoff,
+        "excluded": [
+            {"source_table": src, "destination_table": dst, **counts}
+            for (src, dst), counts in sorted(excluded_rows(census or {}).items())
+        ],
         "families": families,
     }
 
 
-def check_binding(allow: AllowList, *, mode: str, snapshot_sha256: str, candidate_revision: str) -> None:
+def check_binding(
+    allow: AllowList, *, mode: str, snapshot_sha256: str, candidate_revision: str, history_cutoff: str | None = None
+) -> None:
     """Refuse BEFORE any write when the list belongs to another snapshot, revision or mode."""
 
     if allow.mode != mode:
@@ -392,10 +498,14 @@ def check_binding(allow: AllowList, *, mode: str, snapshot_sha256: str, candidat
         raise AllowListError("the list is bound to a different snapshot")
     if allow.candidate_revision != candidate_revision:
         raise AllowListError("the list is bound to a different candidate revision")
+    if allow.history_cutoff != history_cutoff:
+        raise AllowListError("the list is bound to a different history cutoff")
 
 
 __all__ = [
+    "EXCLUDED_FIELDS",
     "FORMAT_VERSION",
+    "NO_DESTINATION",
     "WILDCARD_COLUMN",
     "ActualFamily",
     "AllowList",
@@ -406,6 +516,7 @@ __all__ = [
     "check_binding",
     "collect_families",
     "evaluate",
+    "excluded_rows",
     "keys_digest",
     "load_allow_list",
     "parse_allow_list",

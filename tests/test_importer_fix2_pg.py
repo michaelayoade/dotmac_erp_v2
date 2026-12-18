@@ -214,10 +214,26 @@ def _land(engine) -> dict:
             src.exec_driver_sql(f"SET LOCAL search_path TO {schema}, public")
             maps = EnrolmentMaps(src, c)
             reports = {}
+            # CHECK 2 must not depend on the code under test: plain SQL counts of the real destination tables, taken
+            # here (not via census.destination_counts), before and after the landing.
+            counted = {spec.destination_table: spec.destination_table for spec in specs}
+
+            def raw_counts() -> dict[str, int]:
+                return {
+                    name: c.execute(
+                        sa.text(f"SELECT count(*) FROM {table} WHERE tenant_id = :t"),  # noqa: S608
+                        dict(t=tenant),
+                    ).scalar_one()
+                    for name, table in counted.items()
+                }
+
+            before = raw_counts()
+            snapshot = {k: v for k, v in census.snapshot_counts(src).items() if k.startswith(f"{schema}.")}
             for spec in specs:
                 reports[spec.destination_table] = execute_transform(
                     src, c, spec, id_maps=maps.for_spec(spec), run_constants={"tenant_id": tenant}
                 )
+            after = raw_counts()
             tid = dict(t=tenant)
 
             def rows(sql):
@@ -237,7 +253,14 @@ def _land(engine) -> dict:
     finally:
         with engine.begin() as c:
             c.exec_driver_sql(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
-    return {"reports": reports, "landed": landed, "schema": schema}
+    return {
+        "reports": reports,
+        "landed": landed,
+        "schema": schema,
+        "before": before,
+        "after": after,
+        "snapshot": snapshot,
+    }
 
 
 @pytest.fixture(scope="module")
@@ -280,25 +303,27 @@ def test_requisitions_land_with_mapped_status_and_urgency(landed_world) -> None:
     }
 
 
-def test_the_census_balances_the_real_landings(landed_world) -> None:
+def test_the_census_balances_the_real_landings_against_independent_counts(landed_world) -> None:
     schema = landed_world["schema"]
     reports = list(landed_world["reports"].values())
-    snapshot = {r.source_table: r.source_total for r in reports}
-    assert snapshot == {
+    # snapshot_counts ran on PostgreSQL types; the spec's own pre-read count must agree with it
+    assert landed_world["snapshot"] == {
         f"{schema}.attendance_request": len(ATTENDANCE_REQUESTS),
         f"{schema}.maintenance_record": len(MAINTENANCE),
         f"{schema}.purchase_requisition": len(REQUISITIONS_ROWS),
     }
-    before = {r.destination_table: 0 for r in reports}
-    after = {r.destination_table: r.written for r in reports}
+    assert {r.source_table: r.source_total for r in reports} == landed_world["snapshot"]
+    # the destination moved by exactly what plain SQL says, and by exactly what the reports claim
+    assert landed_world["before"] == dict.fromkeys(landed_world["before"], 0)
+    assert landed_world["after"] == {r.destination_table: r.written for r in reports}
     section = census.build_table_census(
         apply=True,
-        snapshot=snapshot,
+        snapshot=landed_world["snapshot"],
         reports=reports,
         skipped=(),
         generated_destinations=(),
-        destination_before=before,
-        destination_after=after,
+        destination_before=landed_world["before"],
+        destination_after=landed_world["after"],
         named_tables={},
     )
     assert section["failures"]["check1_unbalanced"] == [] and section["proven"] is True
@@ -307,6 +332,19 @@ def test_the_census_balances_the_real_landings(landed_world) -> None:
         "transform_queue:purchase_requisition_status_unmapped": 1,
         "transform_queue:purchase_requisition_urgency_unmapped": 1,
     }
+    # a destination that does not match the plain counts is caught (the check is not self-proving)
+    tampered = dict(landed_world["after"], hr_attendance_requests=landed_world["after"]["hr_attendance_requests"] + 1)
+    broken = census.build_table_census(
+        apply=True,
+        snapshot=landed_world["snapshot"],
+        reports=reports,
+        skipped=(),
+        generated_destinations=(),
+        destination_before=landed_world["before"],
+        destination_after=tampered,
+        named_tables={},
+    )
+    assert broken["failures"]["check2_unbalanced"] == ["hr_attendance_requests"] and broken["proven"] is False
 
 
 # --- the soft-parent guard, uuid parent with a text reference -------------------------------------------------------
@@ -427,6 +465,10 @@ def test_the_lines_of_a_losing_invoice_are_refused_and_the_winners_lines_land(en
         with engine.connect() as src, engine.begin() as c:
             invoice_report = execute_transform(src, c, invoice_spec)
             line_report = execute_transform(src, c, line_spec)
+            counts_after = {
+                "inv": c.execute(sa.text(f"SELECT count(*) FROM {schema}.dst_inv")).scalar_one(),  # noqa: S608
+                "line": c.execute(sa.text(f"SELECT count(*) FROM {schema}.dst_line")).scalar_one(),  # noqa: S608
+            }
             invoices_landed = {r[0] for r in c.execute(sa.text(f"SELECT id FROM {schema}.dst_inv"))}  # noqa: S608
             lines_landed = {r[0] for r in c.execute(sa.text(f"SELECT id FROM {schema}.dst_line"))}  # noqa: S608
     finally:
@@ -448,7 +490,7 @@ def test_the_lines_of_a_losing_invoice_are_refused_and_the_winners_lines_land(en
         skipped=(),
         generated_destinations=(),
         destination_before={f"{schema}.dst_inv": 0, f"{schema}.dst_line": 0},
-        destination_after={f"{schema}.dst_inv": 2, f"{schema}.dst_line": 2},
+        destination_after={f"{schema}.dst_inv": counts_after["inv"], f"{schema}.dst_line": counts_after["line"]},
         named_tables={},
     )
     assert section["proven"] is True

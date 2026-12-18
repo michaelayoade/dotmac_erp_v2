@@ -17,8 +17,10 @@ gets a disposition and every table the run touched gets two independent proofs:
 
   The destination is counted by its own queries, so a wrong ``written`` cannot prove itself.
 
-``proven`` is true only on an apply where every check holds, every non-empty snapshot table has a disposition and no
-count was unreadable. A dry run reports the same numbers but is never proven: its ``written`` is derived, not measured.
+``proven`` is true only on an apply where every check holds, no count was unreadable and no non-empty table is
+ambiguous. A non-empty table that no spec reads is not "dispositioned" by its name: it is listed and becomes a gate
+family that needs a ruling (see ``build_table_census``), so ``accepted`` is stricter than ``proven``.
+A dry run reports the same numbers but is never proven: its ``written`` is derived, not measured.
 
 Counts, table names and stable reason codes only; never a row value. Row keys are digested by the rejection gate, never
 listed here.
@@ -43,6 +45,13 @@ SKIPPED_NON_EXECUTABLE: Final = "non_executable"
 SKIPPED_UNSUPPLIED: Final = "unsupplied_run_constants"
 SKIPPED_PARENT_NOT_IMPORTED: Final = "parent_not_imported"
 SKIPPED_CODE_PREFIX: Final = "spec_skipped:"
+
+# Technical bookkeeping tables of the legacy application: no business data, so an explicit disposition (never a gate
+# family). Anything else that is non-empty and unpaired must be ruled through the allowed-rejections list.
+TECHNICAL_TABLES: Final[Mapping[str, str]] = {
+    "alembic_version": "migration bookkeeping of the legacy application (no business data)",
+}
+NOT_IMPORTED_CODE_PREFIX: Final = "table_not_imported:"
 
 _SYSTEM_SCHEMAS: Final = ("information_schema", "pg_catalog", "pg_toast")
 _IDENTIFIER: Final = re.compile(r"^[a-z_][a-z0-9_$]{0,62}$")
@@ -200,7 +209,7 @@ def snapshot_counts(connection: sa.Connection) -> dict[str, int | None]:
 
 
 def named_table_dispositions() -> dict[str, str]:
-    """Bare legacy table name -> its named destination (``waves.SOURCE_TABLES``; ``retire`` = retired)."""
+    """Bare legacy table name -> its named destination (``waves.SOURCE_TABLES``)."""
 
     reverse: dict[str, set[str]] = {}
     for destination, names in SOURCE_TABLES.items():
@@ -344,8 +353,16 @@ def build_table_census(
     minted: Mapping[str, int] | None = None,
     unresolved_mint_tables: Sequence[str] = (),
     named_tables: Mapping[str, str] | None = None,
+    missing_sources: Iterable[str] = (),
+    mint_steps: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
-    """The receipt's ``table_census`` section."""
+    """The receipt's ``table_census`` section.
+
+    A non-empty snapshot table that no spec reads is NOT silently dispositioned: it is listed with the code
+    ``table_not_imported:named`` (the legacy name points at a module, which has no pairing yet) or
+    ``table_not_imported:unnamed``, and the gate turns each into a count-only family that needs a ruling. Only the
+    explicit technical tables (``TECHNICAL_TABLES``) and empty tables need none. ``proven`` therefore says the
+    arithmetic holds and every table is accounted for; ``accepted`` additionally needs those rulings."""
 
     named = dict(named_tables) if named_tables is not None else named_table_dispositions()
     ambiguous = set(ambiguous_sources)
@@ -355,7 +372,7 @@ def build_table_census(
     specced = {e["source_table"] for e in entries}
 
     unpaired: list[dict[str, Any]] = []
-    undispositioned: list[str] = []
+    ambiguous_tables: list[str] = []
     unreadable: list[str] = []
     for table, rows in sorted(snapshot.items()):
         if rows is None:
@@ -364,17 +381,19 @@ def build_table_census(
         if table in specced:
             continue
         bare = table.rpartition(".")[2]
-        if bare in ambiguous:
+        if bare in TECHNICAL_TABLES:
+            disposition = "technical"
+        elif bare in ambiguous:
             disposition = "source_ambiguous"
-        elif bare in named:
-            disposition = "retired" if named[bare] == "retire" else f"named:{named[bare]}"
+            if rows:
+                ambiguous_tables.append(table)
         elif rows == 0:
-            disposition = "empty_unnamed"
+            disposition = "empty"
+        elif bare in named:
+            disposition = f"{NOT_IMPORTED_CODE_PREFIX}named"
         else:
-            disposition = "undispositioned"
-        if disposition in ("undispositioned", "source_ambiguous") and rows:
-            undispositioned.append(table)
-        unpaired.append({"source_table": table, "rows": rows, "disposition": disposition})
+            disposition = f"{NOT_IMPORTED_CODE_PREFIX}unnamed"
+        unpaired.append({"source_table": table, "rows": rows, "disposition": disposition, "module": named.get(bare)})
     for entry in entries:
         if entry["source_rows"] is None and entry["source_table"] not in unreadable:
             unreadable.append(entry["source_table"])
@@ -412,7 +431,7 @@ def build_table_census(
         and not check1_failures
         and not disagree
         and not destination_failures
-        and not undispositioned
+        and not ambiguous_tables
         and not unreadable
         and not unresolved_mint_tables
         and destination_before is not None
@@ -428,14 +447,21 @@ def build_table_census(
         "generated_destinations": sorted(generated_destinations),
         "unpaired_tables": unpaired,
         "unpaired_rows_named_not_imported": sum(
-            u["rows"] for u in unpaired if str(u["disposition"]).startswith("named:")
+            u["rows"] for u in unpaired if u["disposition"] == f"{NOT_IMPORTED_CODE_PREFIX}named"
         ),
+        "unpaired_rows_unnamed_not_imported": sum(
+            u["rows"] for u in unpaired if u["disposition"] == f"{NOT_IMPORTED_CODE_PREFIX}unnamed"
+        ),
+        # Declared pairing sources that the extract does not hold (each needs a ruling at the gate), and the mint
+        # steps' refusals, blockers and deliberate Sub-origin exclusions (each needs a ruling too).
+        "missing_sources": sorted(set(missing_sources)),
+        "mint_steps": [dict(m) for m in mint_steps],
         "destination_tables": destination_rows,
         "failures": {
             "check1_unbalanced": check1_failures,
             "snapshot_count_disagrees": disagree,
             "check2_unbalanced": destination_failures,
-            "undispositioned_non_empty_tables": undispositioned,
+            "ambiguous_non_empty_tables": ambiguous_tables,
             "unreadable_counts": sorted(unreadable),
             "unresolved_mint_tables": sorted(unresolved_mint_tables),
             "dry_run_never_proven": not apply,
@@ -466,6 +492,20 @@ def classify_skipped(
     return tuple(out)
 
 
+def mint_step_summary(results: Sequence[Any]) -> list[dict[str, Any]]:
+    """Per mint step: refused, number of blockers, Sub-origin rows deliberately not minted. Never the texts."""
+
+    return [
+        {
+            "step": r.step,
+            "refused": r.refused is not None,
+            "blockers": len(r.blockers),
+            "excluded_sub_origin": int(r.excluded_sub_origin),
+        }
+        for r in results
+    ]
+
+
 def mint_tables(results: Sequence[Any], known: Iterable[str]) -> tuple[dict[str, int], list[str]]:
     """Rows minted per destination key, and the mint table names no destination table answers to."""
 
@@ -485,13 +525,16 @@ def mint_tables(results: Sequence[Any], known: Iterable[str]) -> tuple[dict[str,
 __all__ = [
     "CENSUS_VERSION",
     "EXCLUDED_KINDS",
+    "NOT_IMPORTED_CODE_PREFIX",
     "SKIPPED_CODE_PREFIX",
+    "TECHNICAL_TABLES",
     "AttributedException",
     "SkippedSpec",
     "attribute_exceptions",
     "build_table_census",
     "classify_skipped",
     "destination_counts",
+    "mint_step_summary",
     "mint_tables",
     "named_table_dispositions",
     "reason_code",
