@@ -66,6 +66,53 @@ class SourceRowRefusal:
 
 
 @dataclass(frozen=True)
+class UniqueWinner:
+    """Declared winner of a destination unique key, chosen in the SOURCE (see unique_winner.py).
+
+    Landing order alone cannot decide a winner: when the first copy is refused for another reason, the next twin takes
+    the key. ``keys`` are SOURCE columns that map to the destination's unique constraint (a NULL in any of them never
+    conflicts, as in the database). ``rank`` is an optional ``(source column, labels best first)``: a label missing
+    from it refuses the run before any write. ``order`` breaks ties as ``column[:asc|:desc]`` entries; the row key is
+    always the final tie-break. Every other row of a key group is a named refusal
+    ``duplicate_key_superseded:<constraint>``."""
+
+    constraint: str
+    keys: tuple[str, ...]
+    rank: tuple[str, tuple[str, ...]] | None = None
+    order: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        _check(self.constraint)
+        if not self.keys:
+            raise ValueError("unique winner needs at least one key column")
+        for column in self.keys:
+            _check(column)
+        if len(set(self.keys)) != len(self.keys):
+            raise ValueError("duplicate unique winner key columns")
+        if self.rank is not None:
+            column, labels = self.rank
+            _check(column)
+            if not labels or len(set(labels)) != len(labels) or any(not label for label in labels):
+                raise ValueError("unique winner rank needs distinct, non-empty labels")
+        parse_winner_order(self.order)
+
+
+def parse_winner_order(order: Sequence[str]) -> tuple[tuple[str, bool], ...]:
+    """``col[:asc|:desc]`` entries -> ``(column, descending)`` pairs; closed set, identifiers validated."""
+
+    parsed: list[tuple[str, bool]] = []
+    seen: set[str] = set()
+    for entry in order:
+        column, sep, direction = entry.partition(":")
+        _check(column)
+        if (sep and direction not in ("asc", "desc")) or column in seen:
+            raise ValueError(f"invalid unique winner order entry {entry!r}")
+        seen.add(column)
+        parsed.append((column, direction == "desc"))
+    return tuple(parsed)
+
+
+@dataclass(frozen=True)
 class TransformSpec:
     source_table: str  # schema-qualified, e.g. public.employee
     destination_table: str  # schema-qualified, e.g. mod_people.employees
@@ -270,6 +317,8 @@ def build_spec(
     source_row_refusal: SourceRowRefusal | None = None,
     source_order: tuple[str, ...] = (),
     history_cutoff: str | None = None,
+    unique_winner: UniqueWinner | None = None,
+    soft_parents: Mapping[str, str] | None = None,
 ) -> TransformSpec:
     """Intersect shapes into a spec; name every gap, never fill one."""
 
@@ -285,6 +334,7 @@ def build_spec(
     if len(set(row_hash_columns)) != len(row_hash_columns):
         raise ValueError("duplicate row hash columns")
     observed_columns = set(source_columns)
+    fk_rewrites_set = set(fk_rewrites or {})
     parsed_order: list[tuple[str, bool]] = []
     seen_order: set[str] = set()
     for entry in source_order:
@@ -296,6 +346,25 @@ def build_spec(
             raise ValueError(f"duplicate source order column {column!r}")
         seen_order.add(column)
         parsed_order.append((column, direction == "desc"))
+    if unique_winner is not None:
+        if source_row_refusal is not None:
+            raise ValueError("a unique winner cannot be declared on a source-row refusal")
+        if sub_origin is SubOriginPolicy.EXCLUDE or history_cutoff is not None:
+            # The winner is chosen over the whole source table; excluded rows would change who wins.
+            raise ValueError("a unique winner cannot be combined with a Sub-origin exclusion or a history cutoff")
+        winner_columns = [*unique_winner.keys, *(c for c, _desc in parse_winner_order(unique_winner.order))]
+        if unique_winner.rank is not None:
+            winner_columns.append(unique_winner.rank[0])
+        absent = sorted(c for c in winner_columns if c not in observed_columns)
+        if absent:
+            raise ValueError(f"unique winner reads columns absent from the source: {absent}")
+    soft_parents = dict(soft_parents or {})
+    for soft_col, soft_table in soft_parents.items():
+        _check(soft_col)
+        for part in soft_table.split("."):
+            _check(part)
+        if soft_col not in destination_names:
+            raise ValueError(f"soft parent column {soft_col!r} is absent from destination")
     if source_row_refusal is not None:
         source_set = {_check(c) for c in source_columns}
         return TransformSpec(
@@ -398,6 +467,9 @@ def build_spec(
             raise ValueError(f"lookup for {dest_col!r} keys on unmapped column {key_col!r}")
     for dest_col in json_columns:
         _check(dest_col)
+    for soft_col in soft_parents:
+        if soft_col not in column_map or soft_col in deferred or soft_col in fk_rewrites_set:
+            raise ValueError(f"soft parent column {soft_col!r} must be a mapped, inserted, un-rewritten column")
     for dest_col in deferred:
         _check(dest_col)
         if dest_col not in column_map:
@@ -431,6 +503,8 @@ def build_spec(
         sub_customer_ref=sub_customer_ref,
         source_order=tuple(parsed_order),
         history_cutoff=history_cutoff,
+        unique_winner=unique_winner,
+        soft_parents=soft_parents,
     )
 
 
@@ -474,6 +548,8 @@ __all__ = [
     "DestinationColumn",
     "SourceRowRefusal",
     "TransformSpec",
+    "UniqueWinner",
     "build_spec",
     "destination_columns_from_table",
+    "parse_winner_order",
 ]

@@ -18,7 +18,13 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Final
 
-from erp_v2.importer.spec import SourceRowRefusal, TransformSpec, build_spec, destination_columns_from_table
+from erp_v2.importer.spec import (
+    SourceRowRefusal,
+    TransformSpec,
+    UniqueWinner,
+    build_spec,
+    destination_columns_from_table,
+)
 from erp_v2.importer.sub_origin import SubCustomerRef, SubOriginPolicy
 from erp_v2.importer.wave2 import Pairing
 
@@ -259,6 +265,30 @@ WAVE3_PAIRINGS: Final[tuple[Pairing, ...]] = (
             "approved_by": "approved_by_user_id",
         },
         constants={"status": "DRAFT"},
+        # One copy per (organization, supplier, document number), chosen in the source: the paid/posted copy wins, the
+        # rest are named refusals (Michael's ruling; v2 uniqueness stays). Ranking PAID above the open statuses keeps
+        # v2 aware that the supplier's number was already paid, which is what the uniqueness rule protects.
+        unique_winner=UniqueWinner(
+            constraint="uq_supplier_invoices_supplier_document",
+            keys=("organization_id", "supplier_id", "supplier_invoice_number"),
+            rank=(
+                "status",
+                (
+                    "PAID",
+                    "PARTIALLY_PAID",
+                    "POSTED",
+                    "APPROVED",
+                    "PENDING_APPROVAL",
+                    "SUBMITTED",
+                    "ON_HOLD",
+                    "DISPUTED",
+                    "DRAFT",
+                    "REJECTED",
+                    "VOID",
+                ),
+            ),
+            order=("created_at:asc", "invoice_id:asc"),
+        ),
         lookups={
             "supplier_name_snapshot": ("supplier", "supplier_ref", "name"),
             "payment_schedule": ("supplier_payment_schedule", "id", "payment_schedule"),
@@ -422,7 +452,12 @@ WAVE3_PAIRINGS: Final[tuple[Pairing, ...]] = (
         "mod_procurement.purchase_requisitions",
         "public.purchase_requisition",
         renames={"requested_on": "requisition_date"},
-        note="legacy requisition has no organization column: tenant comes from the run extent",
+        fk_rewrites={
+            "status": "requisition_status_by_legacy",
+            "urgency": "requisition_urgency_by_legacy",
+        },
+        note="legacy requisition has no organization column: tenant comes from the run extent; status/urgency are "
+        "closed total maps (importer/status_maps.py), CONVERTED is a named refusal (v2 sourced is not the same fact)",
     ),
     Pairing(
         "mod_procurement.purchase_requisition_lines",
@@ -1057,6 +1092,8 @@ def build_specs(
                 source_row_refusal=pairing.source_row_refusal,
                 source_order=pairing.source_order,
                 history_cutoff=pairing.history_cutoff,
+                unique_winner=pairing.unique_winner,
+                soft_parents=pairing.soft_parents,
             )
         )
     return tuple(specs), tuple(generated)

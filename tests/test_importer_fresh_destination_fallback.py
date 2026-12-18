@@ -398,6 +398,7 @@ _COLUMNS = {
         "journal_entry_id",
         "submitted_by_user_id",
         "approved_by_user_id",
+        "created_at",  # the supplier-invoice unique winner orders by it
     ),
     "public.supplier_invoice_line": (
         "line_id",

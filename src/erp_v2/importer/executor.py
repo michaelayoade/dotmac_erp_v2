@@ -40,6 +40,7 @@ from erp_v2.importer.history_cutoff import (
     undated_predicate,
     unit_refusal_predicate,
 )
+from erp_v2.importer.receipt_detail import safe_detail
 from erp_v2.importer.spec import TransformSpec
 from erp_v2.importer.sub_origin import (
     SUB_CUSTOMER_REFERENCE_REASON,
@@ -48,9 +49,11 @@ from erp_v2.importer.sub_origin import (
     norm_ref,
     tagged_customer_reference_sql,
 )
+from erp_v2.importer.unique_winner import superseded_keys, superseded_reason
 
 _MISSING = object()
 TRANSFORM_REFUSAL_KEY = "_refusal"  # == transforms.REFUSAL_KEY (kept here to avoid an import cycle)
+TRANSFORM_UNMAPPED_KEY = "_unmapped"  # == status_maps.UNMAPPED_KEY: a rewrite map's answer for any label it lacks
 
 _BATCH_SIZE = 500
 
@@ -135,6 +138,46 @@ def _fk_guards(
     return tuple(guards)
 
 
+class SoftParentUnavailable(RuntimeError):
+    """A soft-parent table could not be read: with no database foreign key as backstop, the run must stop."""
+
+
+def _soft_parent_guards(destination_connection: sa.Connection, spec: TransformSpec) -> tuple[_FkGuard, ...]:
+    """Guards for opaque references declared in ``spec.soft_parents`` (no database foreign key exists).
+
+    Same shape as ``_fk_guards`` but FAIL CLOSED: an unreadable parent table raises instead of being skipped, because
+    nothing else would catch a missing parent. Error text is never carried (it could name row values)."""
+
+    guards: list[_FkGuard] = []
+    for column, table in sorted(spec.soft_parents.items()):
+        try:
+            with destination_connection.begin_nested():
+                rows = destination_connection.execute(sa.text(f"SELECT id FROM {table}")).all()  # noqa: S608
+        except sa.exc.SQLAlchemyError as exc:
+            raise SoftParentUnavailable(
+                f"soft parent {table} for {spec.destination_table}.{column} is unreadable ({type(exc).__name__})"
+            ) from None
+        guards.append(
+            _FkGuard(
+                constraint=f"soft_parent:{column}",
+                local_columns=(column,),
+                referred_table=table,
+                referred_columns=("id",),
+                # Same spellings as _guard_key: UUID object, dashed text and hex text all compare equal.
+                parents=frozenset(tuple(_guard_spelling(v) for v in row) for row in rows),
+            )
+        )
+    return tuple(guards)
+
+
+def _guard_spelling(value: Any) -> Any:
+    if isinstance(value, uuid.UUID):
+        return value.hex
+    if isinstance(value, str) and len(value) == 36 and value.count("-") == 4:
+        return value.replace("-", "")
+    return value
+
+
 def _norm_key(value: Any) -> Any:
     """UUID -> hex, matching how mapped values may be spelled."""
 
@@ -188,13 +231,12 @@ def _flush_batch(
             if fk_retry is not None and ("ForeignKey" in orig_name or "FOREIGN KEY" in str(exc.orig).upper()):
                 fk_retry.append(batch[0])
                 return
-            detail = str(exc.orig).splitlines()[0][:160] if exc.orig is not None else ""
             report.exceptions.append(
                 RowException(
                     source_table=spec.source_table,
                     source_key=batch[0][0],
                     column="*",
-                    reason=f"destination rejected row ({type(exc.orig).__name__}): {detail}",
+                    reason=f"destination rejected row ({type(exc.orig).__name__}): {safe_detail(exc)}",
                 )
             )
             return
@@ -230,6 +272,9 @@ class RowException:
     source_key: str
     column: str
     reason: str
+    landed: bool = False
+    # True when the row itself reached the destination and only a deferred link was refused (self-FK parent). Such a
+    # row is counted in `written`, so it is not a refused row (TransformReport.refused / landed_with_defect).
 
 
 @dataclass
@@ -268,7 +313,15 @@ class TransformReport:
 
     @property
     def refused(self) -> int:
-        return len({e.source_key for e in self.exceptions})
+        """Rows that did NOT land: distinct source keys of exceptions that are not landed-with-defect."""
+
+        return len({e.source_key for e in self.exceptions if not e.landed})
+
+    @property
+    def landed_with_defect(self) -> int:
+        """Rows that landed but lost a deferred parent link; counted in `written`, never in `refused`."""
+
+        return len({e.source_key for e in self.exceptions if e.landed})
 
     @property
     def census(self) -> dict[str, object] | None:
@@ -342,13 +395,13 @@ def _update_split(
         return
     except (sa.exc.IntegrityError, sa.exc.DataError) as exc:
         if len(rows) == 1:
-            detail = str(exc.orig).splitlines()[0][:160] if exc.orig is not None else ""
             report.exceptions.append(
                 RowException(
                     source_table=spec.source_table,
                     source_key=keys[0],
                     column="*",
-                    reason=f"deferred update rejected ({type(exc.orig).__name__}): {detail}",
+                    reason=f"deferred update rejected ({type(exc.orig).__name__}): {safe_detail(exc)}",
+                    landed=True,  # the row itself landed; only its deferred link was refused
                 )
             )
             return
@@ -504,6 +557,9 @@ def execute_transform(
     # Identify a stable source key for exception records: the column
     # feeding the destination `id`, else the first mapped column.
     guards = _fk_guards(destination_connection, spec, dest_columns) if not dry_run else ()
+    if spec.soft_parents and not dry_run:
+        # A dry run lands no parents, so it could only refuse everything; the apply is where the guard bites.
+        guards = (*guards, *_soft_parent_guards(destination_connection, spec))
     key_source = spec.column_map.get("id", source_columns[0])
     excluded_journal_keys: set[str] = set()
     if cutoff_exclusion is not None and history_cutoff is not None:
@@ -618,6 +674,11 @@ def execute_transform(
             for r in source_connection.execute(sa.text(tagged_customer_reference_sql(ref)))
             if r[0] is not None
         }
+    # Unique-key winners are decided in the source, once, before the stream (dry run and apply name the same keys).
+    superseded: frozenset[str] = frozenset()
+    superseded_by = spec.unique_winner
+    if spec.unique_winner is not None:
+        superseded = superseded_keys(source_connection, spec, key_source)
     batch: list[tuple[str, dict[str, Any]]] = []
     fk_retry: list[tuple[str, dict[str, Any]]] = []
     deferred_updates: list[tuple[str, Any, dict[str, Any]]] = []
@@ -641,6 +702,16 @@ def execute_transform(
                 )
             )
             continue
+        if superseded_by is not None and str(row[key_source]) in superseded:
+            report.exceptions.append(
+                RowException(
+                    source_table=spec.source_table,
+                    source_key=str(row[key_source]),
+                    column=superseded_by.keys[-1],
+                    reason=superseded_reason(superseded_by.constraint),
+                )
+            )
+            continue
         values: dict[str, Any] = {
             **dict(spec.defaults),
             **dict(spec.constants),
@@ -650,8 +721,13 @@ def execute_transform(
         for dest_col, source_col in spec.column_map.items():
             value = row[source_col]
             map_name = spec.fk_rewrites.get(dest_col)
-            if map_name is not None and value is not None:
-                rewritten = _map_get(id_maps.get(map_name, {}), value)
+            rewrite_map = id_maps.get(map_name, {}) if map_name is not None else {}
+            # A closed status map may carry an explicit NULL entry (status_maps): NULL is then refused, not passed.
+            if map_name is not None and (value is not None or None in rewrite_map):
+                rewritten = _map_get(rewrite_map, value)
+                if rewritten is _MISSING:
+                    # A closed map answers for any label it lacks with a named refusal, never a pass-through.
+                    rewritten = rewrite_map.get(TRANSFORM_UNMAPPED_KEY, _MISSING)
                 if rewritten is _MISSING:
                     row_exceptions.append(
                         RowException(
@@ -845,8 +921,14 @@ def execute_transform(
         report.sub_origin_source = None  # a limited run cannot reconcile a census
     if dry_run:
         # Expectation counts: rows that would have been written.
-        report.written = report.read - len({e.source_key for e in report.exceptions})
+        report.written = report.read - len({e.source_key for e in report.exceptions if not e.landed})
     return report
 
 
-__all__ = ["RowException", "TransformReport", "execute_transform"]
+__all__ = [
+    "TRANSFORM_UNMAPPED_KEY",
+    "RowException",
+    "SoftParentUnavailable",
+    "TransformReport",
+    "execute_transform",
+]

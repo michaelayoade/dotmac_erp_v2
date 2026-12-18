@@ -50,6 +50,7 @@ from erp_v2.importer.enrolment import (
     required_maps,
     unbuilt_maps,
 )
+from erp_v2.importer.executor import SoftParentUnavailable
 from erp_v2.importer.history_cutoff import (
     CLASS_STRADDLE,
     CLASS_SUBKOBO,
@@ -92,6 +93,7 @@ from erp_v2.importer.transforms import (
     read_destination_chart,
 )
 from erp_v2.importer.transitions import VoidGovernance, run_transitions
+from erp_v2.importer.unique_winner import UniqueWinnerRefused
 from erp_v2.importer.wave1 import WAVE1_MAPPINGS
 from erp_v2.importer.wave2 import WAVE2_PAIRINGS, Pairing
 from erp_v2.importer.waves import SOURCE_TABLES
@@ -1168,6 +1170,17 @@ def cmd_execute(args: argparse.Namespace) -> int:
                 else "dry run, rolled back; nothing written"
             )
             raise CliRefusal(f"{exc.code}: {PARAMS_HINT}; {where}") from exc
+        except UniqueWinnerRefused as exc:
+            # Raised by run_import's pre-flight, before any spec ran: nothing was written.
+            raise CliRefusal(f"unique_winner_rank_refused: {exc}") from exc
+        except SoftParentUnavailable as exc:
+            # No database foreign key backs a soft parent, so an unreadable parent table stops the run (fail closed).
+            where = (
+                "earlier specs may already be committed; partly populated destination: start a new run from F0"
+                if args.apply
+                else "dry run, rolled back; nothing written"
+            )
+            raise CliRefusal(f"soft_parent_unreadable: {exc}; {where}") from exc
         tax_account_classes = enrolment.tax_account_classes()
         # T-ACCOUNT-NONPOSTING evidence: only when this run lands the accounts spec. Counts and codes only.
         account_posting_section = (

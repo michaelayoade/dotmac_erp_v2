@@ -21,7 +21,13 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Final
 
-from erp_v2.importer.spec import SourceRowRefusal, TransformSpec, build_spec, destination_columns_from_table
+from erp_v2.importer.spec import (
+    SourceRowRefusal,
+    TransformSpec,
+    UniqueWinner,
+    build_spec,
+    destination_columns_from_table,
+)
 from erp_v2.importer.sub_origin import SubCustomerRef, SubOriginPolicy
 
 
@@ -41,6 +47,10 @@ class Pairing:
     deferred: tuple[str, ...] = ()
     json_columns: tuple[str, ...] = ()
     source_order: tuple[str, ...] = ()
+    # Source-side winner of a destination unique key (spec.UniqueWinner): losers are named refusals, in a dry run too.
+    unique_winner: UniqueWinner | None = None
+    # destination column -> destination table of an opaque reference with no database foreign key (spec.soft_parents)
+    soft_parents: Mapping[str, str] = field(default_factory=dict)
     # Required for any source table carrying `dotmac_sub_id` (see sub_origin.py)
     sub_origin: SubOriginPolicy | None = None
     # Child rows pointing at a Sub-tagged customer become row exceptions (M11 pending)
@@ -85,12 +95,24 @@ WAVE2_PAIRINGS: Final[tuple[Pairing, ...]] = (
         # the active/oldest row is the canonical winner employees
         # reference, so it must land first under uq_departments code.
         source_order=("is_active:desc", "created_at:asc", "department_id:asc"),
+        unique_winner=UniqueWinner(
+            constraint="uq_departments_tenant_code",
+            keys=("organization_id", "department_code"),
+            order=("is_active:desc", "created_at:asc", "department_id:asc"),
+        ),
         note="residue: head_id/cost_center_id are e2/reporting facts",
     ),
     Pairing(
         "mod_people.designations",
         "public.designation",
         renames={"code": "designation_code", "name": "designation_name"},
+        # 99 duplicate-code groups: the active/oldest row is the canonical winner, decided in the source. No better
+        # order exists (ranking by "is referenced" first gives the same winners); HR clears the rest in v1.
+        unique_winner=UniqueWinner(
+            constraint="uq_designations_tenant_code",
+            keys=("organization_id", "designation_code"),
+            order=("is_active:desc", "created_at:asc", "designation_id:asc"),
+        ),
         note="residue: ncc_staff_category is ERP-unique (e2)",
     ),
     Pairing(
@@ -201,6 +223,9 @@ WAVE2_PAIRINGS: Final[tuple[Pairing, ...]] = (
         },
         constants={"source_ref": "legacy-erp-import", "source_version": 1, "status": "active"},
         fk_rewrites={"revision_id": "structure_revision"},
+        soft_parents={"employee_ref": "mod_people.employees"},
+        note="employee_ref is an opaque reference (no foreign key): the guard refuses an assignment whose employee "
+        "did not land, by name",
     ),
     Pairing(
         "mod_payroll.payroll_runs",
@@ -228,6 +253,7 @@ WAVE2_PAIRINGS: Final[tuple[Pairing, ...]] = (
         },
         constants={"revision_version": 1},
         fk_rewrites={"revision_id": "structure_revision"},
+        soft_parents={"employee_ref": "mod_people.employees"},
         lookups={
             "assignment_id": ("payroll_calculation", "id", "assignment_id"),
             "proration_factor": ("payroll_calculation", "id", "proration_factor"),
@@ -391,6 +417,8 @@ def build_wave2_specs(
                 sub_customer_ref=pairing.sub_customer_ref,
                 source_row_refusal=pairing.source_row_refusal,
                 source_order=pairing.source_order,
+                unique_winner=pairing.unique_winner,
+                soft_parents=pairing.soft_parents,
             )
         )
     return tuple(specs), tuple(generated)
