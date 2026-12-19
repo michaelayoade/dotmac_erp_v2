@@ -19,6 +19,7 @@ from uuid import UUID, uuid4
 
 import pytest
 import sqlalchemy as sa
+from disposable_postgres import require_disposable_postgres
 from dotmac_accounting import service as accounting
 from dotmac_accounting.contracts import CreateJournal, JournalKind, JournalLineInput, SourceIdentity
 from dotmac_accounting.models import JournalEntry
@@ -88,8 +89,8 @@ class Legacy:
         raw = os.environ.get("ERP_TEST_POSTGRES_URL")
         if not raw:
             pytest.skip("ERP_TEST_POSTGRES_URL is required")
-        assert os.environ.get("GITHUB_ACTIONS") == "true"
         self.admin_url = sa.make_url(raw)
+        require_disposable_postgres(self.admin_url)
         self.name = f"glattr_legacy_{uuid4().hex}"
         admin = sa.create_engine(self.admin_url, isolation_level="AUTOCOMMIT")
         with admin.connect() as c:
