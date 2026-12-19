@@ -75,10 +75,12 @@ def test_training_programme_and_fund_words_land_lower_case_and_unknown_words_are
         }
         assert {e.reason for e in reports["ps_funds"].exceptions} == {"transform_queue:fund_status_unmapped"}
         got = dict(
-            dest.execute(sa.text("SELECT code, status FROM hr_training_programs WHERE tenant_id = :t"), {"t": tenant})
+            dest.execute(
+                sa.text("SELECT code, status FROM hr_training_programs WHERE tenant_id = :t"), {"t": tenant}
+            ).all()
         )
         assert got == {"P-DRAFT": "draft", "P-ARCHIVED": "archived"}
-        got = dict(dest.execute(sa.text("SELECT code, status FROM ps_funds WHERE tenant_id = :t"), {"t": tenant}))
+        got = dict(dest.execute(sa.text("SELECT code, status FROM ps_funds WHERE tenant_id = :t"), {"t": tenant}).all())
         assert got == {"F-ACTIVE": "active", "F-FROZEN": "frozen"}
     finally:
         dest.rollback()

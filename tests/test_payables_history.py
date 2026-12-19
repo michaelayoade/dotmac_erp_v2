@@ -10,6 +10,7 @@ import pytest
 import sqlalchemy as sa
 from sqlalchemy.orm import Session
 
+from erp_v2.importer import status_maps
 from erp_v2.importer.cli import _resolve_sources
 from erp_v2.importer.executor import execute_transform
 from erp_v2.importer.payables_history import (
@@ -429,6 +430,7 @@ def test_resolved_journal_producer_references_verify_and_reject_public_namespace
         source,
         target,
         spec,
+        id_maps={"journal_kind_by_legacy": status_maps.status_map("journal_kind_by_legacy")},
         run_constants={"source_owner": "legacy-erp", "source_version": "candidate"},
         history_cutoff=cutoff,
     )

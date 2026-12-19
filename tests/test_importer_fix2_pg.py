@@ -32,6 +32,7 @@ from erp_v2.importer.e2 import E2_PAIRINGS, FLEET_PAIRINGS
 from erp_v2.importer.enrolment import EnrolmentMaps
 from erp_v2.importer.executor import execute_transform
 from erp_v2.importer.spec import DestinationColumn, UniqueWinner, build_spec
+from erp_v2.importer.transitions import run_transitions
 from erp_v2.importer.waves36 import ALL_WAVE_PAIRINGS, build_specs
 
 ASSETS = asset_models.Base.metadata.tables["mod_assets.assets"]
@@ -233,6 +234,8 @@ def _land(engine) -> dict:
                 reports[spec.destination_table] = execute_transform(
                     src, c, spec, id_maps=maps.for_spec(spec), run_constants={"tenant_id": tenant}
                 )
+            # the real run walks draft-first documents to their final word right after the landing (transitions.py)
+            run_transitions(src, c, tuple(specs))
             after = raw_counts()
             tid = dict(t=tenant)
 
