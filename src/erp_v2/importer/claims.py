@@ -36,6 +36,11 @@ REASON_PAID_UNAVAILABLE: Final = "claim_paid_state_unavailable"
 REASON_STATUS_UNKNOWN: Final = "claim_status_unknown"
 REASON_AMOUNT_INVALID: Final = "claim_amount_invalid"
 REASON_NOT_LANDED: Final = "claim_not_landed"
+# Amounts v2's own checks refuse (ck_expense_claims_positive_claimed, ck_expense_claims_nonnegative_approved,
+# ck_expense_claim_lines_positive_claimed, ck_expense_claim_lines_approved): the whole claim is refused by name, with
+# its lines and history, rather than landing as a claim with a line missing (review M4).
+REASON_CLAIM_AMOUNT_LIMITS: Final = "claim_amount_outside_limits"
+REASON_LINE_AMOUNT_LIMITS: Final = "claim_line_amount_outside_limits"
 # SUBMITTED / PENDING_APPROVAL claims are meant to go through Starter's own submit step (design 3.3), which records a
 # policy check that needs the receipt files; those are not in this batch, so the step cannot be run truthfully yet.
 REASON_SUBMIT_STEP: Final = "claim_submit_step_needs_receipts"
@@ -45,6 +50,9 @@ REASON_ACTION_UNKNOWN: Final = "claim_action_unknown"
 # counted, not refused (design 3.3)
 COUNT_EXPIRED: Final = "claim_expired_as_cancelled"
 COUNT_APPROVED_SETTLED: Final = "claim_approved_settled"
+# v1 keeps one action row per claim and type and reuses it when a claim is sent again, so its created_at is the first
+# attempt: a claim sent more than once may carry an earlier date on a step than the step really had (review M3).
+COUNT_FIRST_ATTEMPT: Final = "claim_step_time_first_attempt"
 
 SOURCE_SUB: Final = "sub"
 ACTOR_NOT_RECORDED: Final = "not recorded in v1"
@@ -176,7 +184,8 @@ def _read(source: sa.Connection) -> list[Mapping[str, Any]]:
         source.execute(
             sa.text(
                 "SELECT claim_id, status, source_system, net_payable_amount, amount_paid, balance_due, "
-                "rejection_reason, approved_on, status_changed_at FROM expense_claim"
+                "rejection_reason, approved_on, status_changed_at, total_claimed_amount, total_approved_amount "
+                "FROM expense_claim"
             )
         ).mappings()
     )
@@ -186,16 +195,73 @@ def _key(value: Any) -> Any:
     return value.hex if hasattr(value, "hex") and not isinstance(value, bytes | str) else value
 
 
+def _lines_outside_limits(source: sa.Connection) -> set[Any]:
+    """Claims with a line v2 would refuse: claimed not above 0, approved below 0, or approved above claimed."""
+
+    return {
+        _key(row[0])
+        for row in source.execute(
+            sa.text(
+                "SELECT DISTINCT claim_id FROM expense_claim_item WHERE claimed_amount IS NULL OR claimed_amount <= 0 "
+                "OR approved_amount < 0 OR approved_amount > claimed_amount"
+            )
+        ).all()
+    }
+
+
+def amount_refusal(claimed: Any, approved: Any) -> str | None:
+    """The refusal for a claim's own totals: claimed must be above 0 and approved, when there is one, not below 0."""
+
+    try:
+        claimed_amount, approved_amount = _number(claimed), _number(approved)
+    except ValueError:
+        return REASON_AMOUNT_INVALID
+    if claimed_amount is None or claimed_amount <= 0 or (approved_amount is not None and approved_amount < 0):
+        return REASON_CLAIM_AMOUNT_LIMITS
+    return None
+
+
 def decisions(source: sa.Connection) -> dict[Any, tuple[ClaimDecision, Mapping[str, Any]]]:
     """Every v1 claim: its decision and the row it was made from, by claim id (UUID objects as 32-character hex)."""
 
     out: dict[Any, tuple[ClaimDecision, Mapping[str, Any]]] = {}
+    bad_lines = _lines_outside_limits(source)
     for row in _read(source):
         decision = decide(
             row["status"], row["source_system"], row["net_payable_amount"], row["amount_paid"], row["balance_due"]
         )
+        if decision.refusal is None:  # a claim already refused keeps its own reason
+            refusal = amount_refusal(row["total_claimed_amount"], row["total_approved_amount"])
+            if refusal is None and _key(row["claim_id"]) in bad_lines:
+                refusal = REASON_LINE_AMOUNT_LIMITS
+            if refusal is not None:
+                decision = ClaimDecision(refusal=refusal, count=decision.count)
         out[_key(row["claim_id"])] = (decision, row)
     return out
+
+
+def _resent_claims(source: sa.Connection) -> set[Any]:
+    """Claims with an approval step of a later submission round (sent more than once)."""
+
+    return {
+        _key(row[0])
+        for row in source.execute(
+            sa.text(
+                "SELECT claim_id FROM expense_claim_approval_step GROUP BY claim_id HAVING max(submission_round) > 1"
+            )
+        ).all()
+    }
+
+
+def decided_at(final: str | None, row: Mapping[str, Any]) -> datetime | None:
+    """The moment of the decision v1 stamped on the claim: an approval date for an approved claim, the moment the status
+    last changed for a rejected, withdrawn or cancelled one (expired included)."""
+
+    if final == "approved":
+        return _instant(row["approved_on"])
+    if final in ("rejected", "approval_withdrawn", "cancelled"):
+        return _instant(row["status_changed_at"])
+    return None
 
 
 def claim_status_basis(source: sa.Connection) -> tuple[dict[Any, dict[str, Any]], dict[str, int]]:
@@ -208,8 +274,11 @@ def claim_status_basis(source: sa.Connection) -> tuple[dict[Any, dict[str, Any]]
     pay (refused with the paid ones)."""
 
     mapping: dict[Any, dict[str, Any]] = {}
-    counts = {COUNT_EXPIRED: 0, COUNT_APPROVED_SETTLED: 0}
+    counts = {COUNT_EXPIRED: 0, COUNT_APPROVED_SETTLED: 0, COUNT_FIRST_ATTEMPT: 0}
+    resent = _resent_claims(source)
     for key, (decision, row) in decisions(source).items():
+        if decision.refusal is None and key in resent:
+            counts[COUNT_FIRST_ATTEMPT] += 1
         if decision.count is not None:
             counts[decision.count] += 1
         if decision.refusal is not None:
@@ -217,17 +286,11 @@ def claim_status_basis(source: sa.Connection) -> tuple[dict[Any, dict[str, Any]]
             continue
         final = decision.final
         reason = row["rejection_reason"] if final in ("rejected", "approval_withdrawn") else None
-        if final == "approved":
-            decided_at = _instant(row["approved_on"])
-        elif final in ("rejected", "approval_withdrawn"):
-            decided_at = _instant(row["status_changed_at"])
-        else:
-            decided_at = None
         mapping[key] = {
             "status": INITIAL,
             "final": final,
             "decision_reason": reason,
-            "decided_at": decided_at,
+            "decided_at": decided_at(final, row) if final != "cancelled" else None,
             "cancelled_at": _instant(row["status_changed_at"]) if final == "cancelled" else None,
         }
     return mapping, counts
@@ -246,10 +309,11 @@ def claim_landed(source: sa.Connection) -> dict[Any, Any]:
 def claim_action_basis(source: sa.Connection) -> dict[Any, dict[str, Any]]:
     """Per v1 claim action: the v2 word the claim reached, or a named refusal. Only FINISHED actions are steps."""
 
-    landed = {key for key, (decision, _row) in decisions(source).items() if decision.refusal is None}
+    made = decisions(source)
+    landed = {key for key, (decision, _row) in made.items() if decision.refusal is None}
     out: dict[Any, dict[str, Any]] = {}
     for row in source.execute(
-        sa.text("SELECT action_id, claim_id, action_type, status FROM expense_claim_action")
+        sa.text("SELECT action_id, claim_id, action_type, status, created_at FROM expense_claim_action")
     ).mappings():
         action_type, key = row["action_type"], _key(row["claim_id"])
         if key not in landed:
@@ -257,7 +321,8 @@ def claim_action_basis(source: sa.Connection) -> dict[Any, dict[str, Any]]:
         elif row["status"] != ACTION_FINISHED:
             entry = {"_refusal": REASON_ACTION_NOT_FINISHED}
         elif action_type in ACTION_TO_STATUS:
-            entry = {"to_status": ACTION_TO_STATUS[action_type]}
+            word = ACTION_TO_STATUS[action_type]
+            entry = {"to_status": word, "occurred_at": step_time(word, made[key], row["created_at"])}
         elif action_type in ACTIONS_NOT_STATUS:
             entry = {"_refusal": REASON_ACTION_NOT_STATUS}
         elif action_type == ACTION_PAID:
@@ -266,6 +331,21 @@ def claim_action_basis(source: sa.Connection) -> dict[Any, dict[str, Any]]:
             entry = {"_refusal": REASON_ACTION_UNKNOWN}
         out[_key(row["action_id"])] = entry
     return out
+
+
+def step_time(word: str, made: tuple[ClaimDecision, Mapping[str, Any]], created_at: Any) -> Any:
+    """When a history step happened (review M3). The step that reaches the claim's own final word takes the claim's
+    decision date; every other step keeps the action row's created_at. When the decision date is empty, or is the same
+    day as created_at, created_at is kept (it also has the time)."""
+
+    decision, row = made
+    if word != decision.final or word == "draft":
+        return created_at
+    moment = decided_at(word, row)
+    first = _instant(created_at)
+    if moment is None or (first is not None and first.date() == moment.date()):
+        return created_at
+    return moment
 
 
 def final_statuses(source: sa.Connection) -> dict[Any, str]:

@@ -129,12 +129,22 @@ def _source() -> sa.Engine:
         c.execute(
             sa.text(
                 "CREATE TABLE expense_claim (claim_id TEXT, status TEXT, source_system TEXT, net_payable_amount TEXT, "
-                "amount_paid TEXT, balance_due TEXT, rejection_reason TEXT, approved_on TEXT, status_changed_at TEXT)"
+                "amount_paid TEXT, balance_due TEXT, rejection_reason TEXT, approved_on TEXT, status_changed_at TEXT, "
+                "total_claimed_amount NUMERIC DEFAULT 100, total_approved_amount NUMERIC)"
             )
         )
         c.execute(
-            sa.text("CREATE TABLE expense_claim_action (action_id TEXT, claim_id TEXT, action_type TEXT, status TEXT)")
+            sa.text("CREATE TABLE expense_claim_item (claim_id TEXT, claimed_amount NUMERIC, approved_amount NUMERIC)")
         )
+        c.execute(
+            sa.text(
+                "CREATE TABLE expense_claim_action (action_id TEXT, claim_id TEXT, action_type TEXT, status TEXT, "
+                "created_at TEXT)"
+            )
+        )
+        c.execute(sa.text("CREATE TABLE expense_claim_approval_step (claim_id TEXT, submission_round INTEGER)"))
+        for claim, rnd in (("c-owed", 1), ("c-owed", 2), ("c-rej", 1), ("c-sub", 2)):
+            c.execute(sa.text("INSERT INTO expense_claim_approval_step VALUES (:c, :r)"), {"c": claim, "r": rnd})
         rows = [
             ("c-draft", "DRAFT", "local", None, "0", None, None, None, None),
             ("c-subdraft", "DRAFT", "sub", None, "0", None, None, None, None),
@@ -161,29 +171,34 @@ def _source() -> sa.Engine:
         ]
         for row in rows:
             c.execute(
-                sa.text("INSERT INTO expense_claim VALUES (:a,:b,:c,:d,:e,:f,:g,:h,:i)"),
+                sa.text(
+                    "INSERT INTO expense_claim (claim_id, status, source_system, net_payable_amount, amount_paid, "
+                    "balance_due, rejection_reason, approved_on, status_changed_at) "
+                    "VALUES (:a,:b,:c,:d,:e,:f,:g,:h,:i)"
+                ),
                 dict(zip("abcdefghi", row, strict=True)),
             )
         actions = [
-            ("a1", "c-owed", "SUBMIT", "COMPLETED"),
-            ("a2", "c-owed", "APPROVE", "COMPLETED"),
-            ("a3", "c-owed", "POST_GL", "COMPLETED"),
-            ("a4", "c-owed", "LINK_ADVANCE", "COMPLETED"),
-            ("a5", "c-owed", "CREATE_SUPPLIER_INVOICE", "COMPLETED"),
-            ("a6", "c-owed", "MARK_PAID", "COMPLETED"),
-            ("a7", "c-rej", "REJECT", "STARTED"),
-            ("a8", "c-rej", "SUBMIT", "FAILED"),
-            ("a9", "c-paid", "SUBMIT", "COMPLETED"),
-            ("a10", "c-wd", "WITHDRAW_APPROVAL", "COMPLETED"),
-            ("a11", "c-can", "CANCEL", "COMPLETED"),
-            ("a12", "c-exp", "EXPIRE", "COMPLETED"),
-            ("a13", "c-rej", "RESUBMIT", "COMPLETED"),
-            ("a14", "c-rej", "TELEPORT", "COMPLETED"),
-            ("a15", "c-gone", "SUBMIT", "COMPLETED"),
+            ("a1", "c-owed", "SUBMIT", "COMPLETED", "2026-02-01T09:00:00"),
+            ("a2", "c-owed", "APPROVE", "COMPLETED", "2026-02-02T09:00:00"),
+            ("a3", "c-owed", "POST_GL", "COMPLETED", "2026-01-02T00:00:00"),
+            ("a4", "c-owed", "LINK_ADVANCE", "COMPLETED", "2026-01-02T00:00:00"),
+            ("a5", "c-owed", "CREATE_SUPPLIER_INVOICE", "COMPLETED", "2026-01-02T00:00:00"),
+            ("a6", "c-owed", "MARK_PAID", "COMPLETED", "2026-01-02T00:00:00"),
+            ("a7", "c-rej", "REJECT", "STARTED", "2026-01-02T00:00:00"),
+            ("a8", "c-rej", "SUBMIT", "FAILED", "2026-01-02T00:00:00"),
+            ("a9", "c-paid", "SUBMIT", "COMPLETED", "2026-01-02T00:00:00"),
+            ("a10", "c-wd", "WITHDRAW_APPROVAL", "COMPLETED", "2026-04-01T08:00:00"),
+            ("a11", "c-can", "CANCEL", "COMPLETED", "2026-06-07T11:00:00"),
+            ("a12", "c-exp", "EXPIRE", "COMPLETED", "2026-01-01T00:00:00"),
+            ("a13", "c-rej", "RESUBMIT", "COMPLETED", "2026-04-06T10:00:00"),
+            ("a14", "c-rej", "TELEPORT", "COMPLETED", "2026-01-02T00:00:00"),
+            ("a15", "c-gone", "SUBMIT", "COMPLETED", "2026-01-02T00:00:00"),
         ]
         for action in actions:
             c.execute(
-                sa.text("INSERT INTO expense_claim_action VALUES (:a,:b,:c,:d)"), dict(zip("abcd", action, strict=True))
+                sa.text("INSERT INTO expense_claim_action VALUES (:a,:b,:c,:d,:e)"),
+                dict(zip("abcde", action, strict=True)),
             )
     return src
 
@@ -220,7 +235,11 @@ def test_the_basis_lands_every_claim_draft_with_its_facts_and_names_every_refusa
     assert landed["c-can"]["cancelled_at"] == datetime(2026, 6, 7, 12, 0, tzinfo=UTC)
     assert landed["c-exp"]["cancelled_at"] == datetime(2026, 7, 8, 12, 0, tzinfo=UTC)
     assert landed["c-draft"]["decided_at"] is None and landed["c-draft"]["cancelled_at"] is None
-    assert counts == {"claim_expired_as_cancelled": 1, "claim_approved_settled": 1}
+    assert counts == {
+        "claim_expired_as_cancelled": 1,
+        "claim_approved_settled": 1,
+        "claim_step_time_first_attempt": 1,  # c-owed was sent twice; c-sub is refused and not counted
+    }
 
 
 def test_what_hangs_on_a_claim_is_refused_as_not_landed() -> None:
@@ -231,8 +250,8 @@ def test_what_hangs_on_a_claim_is_refused_as_not_landed() -> None:
     for refused in ("c-subdraft", "c-sub", "c-settled", "c-nonet", "c-paid", "c-odd"):
         assert landed[refused] == {"_refusal": "claim_not_landed"}, refused
     assert actions == {
-        "a1": {"to_status": "submitted"},
-        "a2": {"to_status": "approved"},
+        "a1": {"to_status": "submitted", "occurred_at": "2026-02-01T09:00:00"},  # not the final word: created_at
+        "a2": {"to_status": "approved", "occurred_at": datetime(2026, 3, 4, tzinfo=UTC)},  # the claim's decision date
         "a3": {"_refusal": "claim_action_not_status_change"},
         "a4": {"_refusal": "claim_action_not_status_change"},
         "a5": {"_refusal": "claim_action_not_status_change"},
@@ -240,10 +259,10 @@ def test_what_hangs_on_a_claim_is_refused_as_not_landed() -> None:
         "a7": {"_refusal": "claim_action_not_finished"},
         "a8": {"_refusal": "claim_action_not_finished"},
         "a9": {"_refusal": "claim_not_landed"},  # the claim itself is refused (paid)
-        "a10": {"to_status": "approval_withdrawn"},
-        "a11": {"to_status": "cancelled"},
-        "a12": {"to_status": "cancelled"},
-        "a13": {"to_status": "draft"},
+        "a10": {"to_status": "approval_withdrawn", "occurred_at": datetime(2026, 5, 6, 8, 0, tzinfo=UTC)},
+        "a11": {"to_status": "cancelled", "occurred_at": "2026-06-07T11:00:00"},  # same day: created_at has the time
+        "a12": {"to_status": "cancelled", "occurred_at": datetime(2026, 7, 8, 12, 0, tzinfo=UTC)},
+        "a13": {"to_status": "draft", "occurred_at": "2026-04-06T10:00:00"},
         "a14": {"_refusal": "claim_action_unknown"},
         "a15": {"_refusal": "claim_not_landed"},  # no such claim
     }
@@ -261,7 +280,10 @@ def test_the_pairings_use_the_maps_and_leave_the_link_empty() -> None:
     assert by_dest[LINES].fk_rewrites == {"claim_id": claims.LANDED_MAP}
     assert by_dest[LINES].missing_required == ()
     events = by_dest[EVENTS]
-    assert events.lookups == {"to_status": (claims.ACTION_MAP, "id", "to_status")}
+    assert events.lookups == {
+        "to_status": (claims.ACTION_MAP, "id", "to_status"),
+        "occurred_at": (claims.ACTION_MAP, "id", "occurred_at"),
+    }
     assert events.constants == {"actor_reference": "not recorded in v1"}
     assert events.missing_required == ()
     assert "request_id" not in events.column_map

@@ -142,3 +142,98 @@ def test_a_paid_check_that_cannot_run_is_none_not_zero() -> None:
     with src.connect() as s, dst.connect() as d:
         assert cli._paid_claims_payable(s, d, (spec,), "t") is None
         assert cli._paid_claims_payable(s, d, (), "t") == 0
+
+
+def _amount_source(claims_rows, items) -> sa.Engine:
+    src = sa.create_engine("sqlite://")
+    with src.begin() as c:
+        c.execute(
+            sa.text(
+                "CREATE TABLE expense_claim (claim_id TEXT, status TEXT, source_system TEXT, net_payable_amount TEXT, "
+                "amount_paid TEXT, balance_due TEXT, rejection_reason TEXT, approved_on TEXT, status_changed_at TEXT, "
+                "total_claimed_amount NUMERIC, total_approved_amount NUMERIC)"
+            )
+        )
+        c.execute(
+            sa.text("CREATE TABLE expense_claim_item (claim_id TEXT, claimed_amount NUMERIC, approved_amount NUMERIC)")
+        )
+        c.execute(sa.text("CREATE TABLE expense_claim_approval_step (claim_id TEXT, submission_round INTEGER)"))
+        c.execute(
+            sa.text(
+                "CREATE TABLE expense_claim_action (action_id TEXT, claim_id TEXT, action_type TEXT, status TEXT, "
+                "created_at TEXT)"
+            )
+        )
+        for row in claims_rows:
+            c.execute(
+                sa.text(
+                    "INSERT INTO expense_claim (claim_id, status, source_system, total_claimed_amount, "
+                    "total_approved_amount) VALUES (:a, 'DRAFT', 'local', :b, :c)"
+                ),
+                dict(zip("abc", row, strict=True)),
+            )
+        for item in items:
+            c.execute(
+                sa.text("INSERT INTO expense_claim_item VALUES (:a, :b, :c)"), dict(zip("abc", item, strict=True))
+            )
+    return src
+
+
+def test_a_claim_with_an_amount_v2_refuses_is_refused_whole_with_its_children() -> None:
+    src = _amount_source(
+        [
+            ("ok", 100, None),
+            ("zero-total", 0, None),
+            ("neg-approved", 100, -1),
+            ("zero-line", 100, None),
+            ("over-line", 100, None),
+            ("neg-line-approved", 100, None),
+            ("ok-line-approved", 100, 50),
+        ],
+        [
+            ("ok", 100, None),
+            ("zero-line", 0, None),
+            ("over-line", 100, 150),
+            ("neg-line-approved", 100, -5),
+            ("ok-line-approved", 100, 100),
+        ],
+    )
+    with src.connect() as conn:
+        mapping, _ = claims.claim_status_basis(conn)
+        landed = claims.claim_landed(conn)
+    refused = {k: v["_refusal"] for k, v in mapping.items() if "_refusal" in v}
+    assert refused == {
+        "zero-total": "claim_amount_outside_limits",
+        "neg-approved": "claim_amount_outside_limits",
+        "zero-line": "claim_line_amount_outside_limits",
+        "over-line": "claim_line_amount_outside_limits",
+        "neg-line-approved": "claim_line_amount_outside_limits",
+    }
+    assert landed["ok"] == "ok" and landed["ok-line-approved"] == "ok-line-approved"
+    for key in refused:
+        assert landed[key] == {"_refusal": "claim_not_landed"}  # its lines, and through them its history
+
+
+def test_a_second_decision_carries_the_date_of_the_second_not_the_first() -> None:
+    src = _amount_source([], [])
+    with src.begin() as c:
+        c.execute(
+            sa.text(
+                "INSERT INTO expense_claim (claim_id, status, source_system, total_claimed_amount, status_changed_at) "
+                "VALUES ('c1', 'REJECTED', 'local', 100, '2026-05-20T09:00:00')"
+            )
+        )
+        c.execute(
+            sa.text(
+                "INSERT INTO expense_claim_action VALUES ('a1', 'c1', 'SUBMIT', 'COMPLETED', '2026-03-01T09:00:00')"
+            )
+        )
+        c.execute(
+            sa.text(
+                "INSERT INTO expense_claim_action VALUES ('a2', 'c1', 'REJECT', 'COMPLETED', '2026-03-02T09:00:00')"
+            )
+        )
+    with src.connect() as conn:
+        steps = claims.claim_action_basis(conn)
+    assert steps["a1"]["occurred_at"] == "2026-03-01T09:00:00"  # not the final word: the action row's own time
+    assert steps["a2"]["occurred_at"].isoformat() == "2026-05-20T09:00:00+00:00"  # the rejection the claim ended on

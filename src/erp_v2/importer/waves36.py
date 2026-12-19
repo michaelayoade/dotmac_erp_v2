@@ -442,12 +442,16 @@ WAVE3_PAIRINGS: Final[tuple[Pairing, ...]] = (
     Pairing(
         "mod_expenses.expense_lifecycle_events",
         "public.expense_claim_action",
-        renames={"occurred_at": "created_at"},
         constants={"actor_reference": claims.ACTOR_NOT_RECORDED},
-        lookups={"to_status": (claims.ACTION_MAP, "id", "to_status")},
+        lookups={
+            "to_status": (claims.ACTION_MAP, "id", "to_status"),
+            "occurred_at": (claims.ACTION_MAP, "id", "occurred_at"),
+        },
         note="design c0-status-words 7.1: the step comes from the v1 action TYPE and only finished actions are steps "
         "(claims.claim_action_basis); posting, linking an advance and making a supplier invoice are not status "
-        "changes and are refused by name; v1 records no actor, so the actor is written as 'not recorded in v1'",
+        "changes and are refused by name; v1 records no actor, so the actor is written as 'not recorded in v1'; "
+        "the step that reaches the claim's own final word takes the claim's decision date (v1 reuses one action row "
+        "per claim and type, so created_at is the first attempt), others keep created_at",
     ),
     Pairing(
         "mod_expenses.expense_requests",

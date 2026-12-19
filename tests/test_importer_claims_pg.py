@@ -43,6 +43,7 @@ COLUMNS = {
         "action_id uuid, organization_id uuid, claim_id uuid, action_type text, status text, action_key text, "
         "created_at timestamptz"
     ),
+    "expense_claim_approval_step": "claim_id uuid, submission_round int",
     "employee": "employee_id uuid, person_id uuid",
 }
 
