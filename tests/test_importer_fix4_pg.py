@@ -36,6 +36,7 @@ from test_posting_bridge_pg import engine as _bridge_engine  # noqa: F401  (host
 
 from erp_v2.importer.enrolment import EnrolmentMaps
 from erp_v2.importer.executor import execute_transform
+from erp_v2.importer.landed_vocabulary import check_landed_values, landed_vocabulary
 from erp_v2.importer.minting import MintContext
 from erp_v2.importer.payroll_reconciliation import reconcile_payroll
 from erp_v2.importer.wave2 import WAVE2_PAIRINGS
@@ -426,6 +427,11 @@ def _land(engine) -> dict:
                 table: c.execute(sa.text(f"SELECT count(*) FROM {table} WHERE tenant_id = :t"), tid).scalar_one()  # noqa: S608
                 for table in OWED_TABLES
             }
+            # #118's landed-value check over the line columns the database does not check itself
+            lines_vocabulary = tuple(
+                v for v in landed_vocabulary() if v.destination_table == "mod_payroll.payroll_calculation_lines"
+            )
+            out["landed_values"] = check_landed_values(c, DEST_TABLES, tenant.hex, lines_vocabulary)
             # the payroll reconciliation, on PostgreSQL, over what just landed (design 3.5; review M-3)
             out["reconciliation"] = reconcile_payroll(src, c, tenant_extent=(tenant,), source_schema=schema)
     finally:
@@ -617,3 +623,12 @@ def test_the_payroll_reconciliation_runs_on_postgresql_over_the_landed_data(worl
         "historical_obligation_evidence_unknown",
         "missing_target_liability_evidence",
     } <= kinds
+
+
+def test_every_landed_line_holds_a_kind_and_a_method_the_payroll_module_reads(world) -> None:
+    check = world["landed_values"]
+    assert check["unreadable"] == [] and check["unavailable"] == []
+    assert {(c["column"], c["rows"], c["unreadable_rows"]) for c in check["checked"]} == {
+        ("component_kind", 12, 0),
+        ("calculation_method", 12, 0),
+    }

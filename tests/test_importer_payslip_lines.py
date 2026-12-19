@@ -502,12 +502,13 @@ def test_every_counted_condition_reaches_the_census_and_becomes_a_gate_family_th
     }
     # without a ruling the run cannot be accepted: an unlisted family is a violation
     verdict = rejection_gate.evaluate(
-        rejection_gate.AllowList("apply", "snap", "rev", None, {}, (), "f" * 64),
+        rejection_gate.AllowList("apply", "rehearsal", "snap", "rev", None, {}, (), "f" * 64),
         families,
         {},
         mode="apply",
         snapshot_sha256="snap",
         candidate_revision="rev",
+        purpose="rehearsal",
     )
     assert not verdict["passed"]
     assert {v["code"] for v in verdict["violations"] if v["kind"] == "unlisted_family"} == codes
@@ -598,3 +599,46 @@ def test_a_statutory_rule_gets_no_basis_rows_because_the_import_refuses_the_rule
     result = run_mint_step("pay_rule_bases", src, dst, CTX)
     assert result.created == 1 and result.blockers == []
     assert dst.execute(sa.text("SELECT rule_id FROM mod_payroll.pay_rule_bases")).scalars().all() == ["e1"]
+
+
+def test_the_payroll_columns_without_a_database_check_are_on_the_landed_value_list() -> None:
+    # #118's landed-value check: a closed-vocabulary column with no database check lets an unreadable word land
+    from dotmac_payroll.models import PayComponent, PayrollCalculationLine, PayStructureRule
+
+    from erp_v2.importer import landed_vocabulary
+
+    declared = {(v.destination_table, v.column): v.allowed for v in landed_vocabulary.landed_vocabulary()}
+
+    def checked_words(table, column: str) -> set[str] | None:
+        for constraint in table.constraints:
+            text = str(getattr(constraint, "sqltext", ""))
+            if text.startswith(f"{column} IN"):
+                return {w.strip().strip("'") for w in text[text.index("(") + 1 : text.index(")")].split(",")}
+        return None
+
+    # the premise: the lines table has no check on these two columns; the module checks the same words elsewhere
+    assert checked_words(PayrollCalculationLine.__table__, "component_kind") is None
+    assert checked_words(PayrollCalculationLine.__table__, "calculation_method") is None
+    kinds, methods = (
+        checked_words(PayComponent.__table__, "kind"),
+        checked_words(PayStructureRule.__table__, "calculation_method"),
+    )
+    assert declared[("mod_payroll.payroll_calculation_lines", "component_kind")] == kinds
+    assert declared[("mod_payroll.pay_structure_rules", "component_kind")] == kinds
+    assert declared[("mod_payroll.payroll_calculation_lines", "calculation_method")] == methods
+    # columns the database already checks are not repeated here
+    for table, column in (
+        ("mod_payroll.pay_components", "kind"),
+        ("mod_payroll.pay_components", "status"),
+        ("mod_payroll.pay_structures", "status"),
+        ("mod_payroll.employee_pay_assignments", "status"),
+        ("mod_payroll.payroll_runs", "status"),
+    ):
+        assert (table, column) not in declared
+    # the real destination metadata carries them (a renamed table or column cannot silently leave the check)
+    from erp_v2.importer import cli
+
+    tables = cli._destination_tables()
+    for table, column in declared:
+        if table.startswith("mod_payroll."):
+            assert column in tables[table].c, (table, column)

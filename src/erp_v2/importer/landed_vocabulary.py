@@ -25,6 +25,9 @@ from typing import Any, Final
 
 import sqlalchemy as sa
 
+_PAYROLL_KINDS: Final = frozenset({"earning", "deduction", "employer_liability", "information"})
+_PAYROLL_METHODS: Final = frozenset({"input", "fixed", "percentage"})
+
 
 @dataclass(frozen=True)
 class VocabularyColumn:
@@ -52,6 +55,7 @@ def landed_vocabulary() -> tuple[VocabularyColumn, ...]:
 
     projects, tickets, inventory, forms = "dotmac-projects", "dotmac-ticketing", "dotmac-inventory", "dotmac-forms"
     approvals, agreements = "dotmac-approvals", "dotmac-commercial-agreements"
+    payroll = "dotmac-payroll"
     return (
         VocabularyColumn("mod_projects.projects", "status", projects, values(ProjectStatus)),
         VocabularyColumn("mod_projects.projects", "priority", projects, values(ProjectPriority)),
@@ -77,6 +81,13 @@ def landed_vocabulary() -> tuple[VocabularyColumn, ...]:
         VocabularyColumn("mod_approvals.approval_requests", "state", approvals, values(ApprovalState)),
         VocabularyColumn("mod_approvals.approval_decisions", "action", approvals, values(DecisionAction)),
         VocabularyColumn("mod_agreements.agreements", "status", agreements, values(AgreementStatus)),
+        # dotmac-payroll 0.1.0a7 has no enum and no database check on these lines/rules columns, yet its service reads
+        # them as closed words (service.py: the kind sums at 583-598, 778-788; the method at 240-261, 552-560). The
+        # words equal the module's own checks on `pay_components.kind` and `pay_structure_rules.calculation_method`
+        # (a test compares them), so a word the importer lands that those checks would refuse is caught here.
+        VocabularyColumn("mod_payroll.payroll_calculation_lines", "component_kind", payroll, _PAYROLL_KINDS),
+        VocabularyColumn("mod_payroll.payroll_calculation_lines", "calculation_method", payroll, _PAYROLL_METHODS),
+        VocabularyColumn("mod_payroll.pay_structure_rules", "component_kind", payroll, _PAYROLL_KINDS),
     )
 
 
