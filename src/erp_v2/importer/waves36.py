@@ -702,8 +702,10 @@ WAVE3_PAIRINGS: Final[tuple[Pairing, ...]] = (
     *_generated(
         "mod_finance",
         ("asset_books", "accounting_events", "accounting_consequences", "accounting_consequence_lines"),
-        "GENERATED: books enrol per asset; consequences are balanced outputs "
-        "of impairment/revaluation/depreciation events",
+        "GENERATED: books enrol per asset that exists in the v1 fixed-asset register (fa.asset); consequences are "
+        "balanced outputs of impairment/revaluation/depreciation events. EXCLUDE every mod_assets.assets row whose "
+        "source_ref starts with 'legacy-vehicle:' (importer register entries for vehicles: no cost, no book) unless "
+        "Finance rules otherwise (review M-2; docs/mapping-wave3.md)",
     ),
 )
 

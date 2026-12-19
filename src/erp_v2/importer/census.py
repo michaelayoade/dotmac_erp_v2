@@ -60,6 +60,17 @@ SUPERSEDED_TABLES: Final[Mapping[str, str]] = {
     "public.party_persons": "projection of public.people, rebuilt from public.people (design M4)",
 }
 SUPERSEDED_DISPOSITION: Final = "superseded"
+# Gate family codes of a superseded table (review M-1): the table is rebuilt from `public.people`, so the claim "nothing
+# was lost" is checked and ruled, not assumed. `table_superseded` is the row count (ruled by M4, register v3250);
+# `superseded_orphan_rows` counts party rows that have NO person behind them (0 expected; v1 itself refuses these).
+SUPERSEDED_FAMILY_CODE: Final = "table_superseded"
+SUPERSEDED_ORPHAN_CODE: Final = "superseded_orphan_rows"
+SUPERSEDED_ORPHAN_UNREADABLE_CODE: Final = "superseded_orphan_count_unreadable"
+# superseded table -> (its person-id column, extra filter): orphan = a row whose id is not in `people`.
+_SUPERSEDED_KEYS: Final[Mapping[str, tuple[str, str]]] = {
+    "parties": ("id", "x.party_type = 'person'"),
+    "party_persons": ("party_id", "1 = 1"),
+}
 
 # A run's counted ASSUMPTIONS (a value the importer chose where v1 holds none). Each is a census entry and a count-only
 # gate family `assumption:<code>`, so a new assumption cannot pass silently: it needs a ruling in the approved list.
@@ -70,6 +81,11 @@ MAP_ASSUMPTION_TABLES: Final[Mapping[str, tuple[str, str]]] = {
 }
 MINT_ASSUMPTION_TABLES: Final[Mapping[str, tuple[str, str]]] = {
     "vehicle_assets": ("public.vehicle", "mod_assets.assets"),
+}
+# Mint steps whose `details` are plain counts, not assumptions (explicit, so a new step with `details` that is on
+# neither list is listed at the gate instead of being skipped: review L-1).
+MINT_NOT_ASSUMPTION: Final[Mapping[str, str]] = {
+    "payee_bank_instructions": "counts of migrated bank instructions and refusals; no value is chosen",
 }
 ASSUMPTION_CODE_PREFIX: Final = "assumption:"
 # Counts that are evidence, not assumption: reported for context, never a gate family.
@@ -378,6 +394,7 @@ def build_table_census(
     missing_sources: Iterable[str] = (),
     mint_steps: Sequence[Mapping[str, Any]] = (),
     assumptions: Sequence[Mapping[str, Any]] = (),
+    superseded_orphans: Mapping[str, int | None] | None = None,
 ) -> dict[str, Any]:
     """The receipt's ``table_census`` section.
 
@@ -424,8 +441,15 @@ def build_table_census(
                 "rows": rows,
                 "disposition": disposition,
                 "module": SUPERSEDED_TABLES[table] if table in SUPERSEDED_TABLES else named.get(bare),
+                **(
+                    {"orphans": (superseded_orphans or {}).get(table)}
+                    if disposition == SUPERSEDED_DISPOSITION and rows
+                    else {}
+                ),
             }
         )
+        if disposition == SUPERSEDED_DISPOSITION and rows and (superseded_orphans or {}).get(table) is None:
+            unreadable.append(table)  # the orphan check could not run: the census cannot prove
     for entry in entries:
         if entry["source_rows"] is None and entry["source_table"] not in unreadable:
             unreadable.append(entry["source_table"])
@@ -540,31 +564,87 @@ def mint_step_summary(results: Sequence[Any]) -> list[dict[str, Any]]:
     ]
 
 
+def _resolved(table: str, snapshot: Mapping[str, Any] | None) -> str:
+    """The snapshot's own name for a declared ``public.<table>`` (review L-2): the one snapshot table with that bare
+    name, else the declared name."""
+
+    if not snapshot:
+        return table
+    bare = table.rpartition(".")[2]
+    found = [name for name in snapshot if name.rpartition(".")[2] == bare]
+    return found[0] if len(found) == 1 else table
+
+
 def collect_assumptions(
-    map_assumptions: Mapping[str, Mapping[str, int]], mint_results: Sequence[Any]
+    map_assumptions: Mapping[str, Mapping[str, int]],
+    mint_results: Sequence[Any],
+    snapshot: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Every counted assumption of the run as ``{code, source_table, destination_table, count}`` (non-zero only).
 
-    A map or mint step that reports counts without a registered table is NOT dropped: it is listed against
-    ``-``, so an assumption nobody wired still reaches the gate."""
+    Nothing that reports counts is dropped. A map or mint step without a registered table is listed against a
+    placeholder source (``map:<name>`` / ``mint:<step>``, destination ``-``), so an assumption nobody wired still
+    reaches the gate; only the steps in ``MINT_NOT_ASSUMPTION`` are skipped, by name. Source tables are the
+    snapshot's own names when ``snapshot`` is given."""
 
     out: list[dict[str, Any]] = []
     for name, counts in map_assumptions.items():
         source, destination = MAP_ASSUMPTION_TABLES.get(name, (f"map:{name}", "-"))
         out += [
-            {"code": code, "source_table": source, "destination_table": destination, "count": int(n)}
+            {
+                "code": code,
+                "source_table": _resolved(source, snapshot),
+                "destination_table": destination,
+                "count": int(n),
+            }
             for code, n in sorted(counts.items())
             if n and code not in _EVIDENCE_COUNTS
         ]
     for result in mint_results:
-        if result.step not in MINT_ASSUMPTION_TABLES:
+        if result.step in MINT_NOT_ASSUMPTION:
             continue
-        source, destination = MINT_ASSUMPTION_TABLES[result.step]
+        source, destination = MINT_ASSUMPTION_TABLES.get(result.step, (f"mint:{result.step}", "-"))
         out += [
-            {"code": code, "source_table": source, "destination_table": destination, "count": int(n)}
+            {
+                "code": code,
+                "source_table": _resolved(source, snapshot),
+                "destination_table": destination,
+                "count": int(n),
+            }
             for code, n in sorted(result.details.items())
             if n
         ]
+    return out
+
+
+def superseded_orphans(connection: sa.Connection, snapshot: Mapping[str, int | None]) -> dict[str, int | None]:
+    """For each non-empty superseded table: party rows with no person in the same schema's ``people`` (read-only).
+
+    None when it cannot be counted (no ``people`` table, an identifier outside the alphabet, a database error): the
+    census then cannot prove. Each count runs in a savepoint, so a failure cannot poison the source transaction."""
+
+    out: dict[str, int | None] = {}
+    preparer = connection.dialect.identifier_preparer
+    for table in SUPERSEDED_TABLES:
+        if not snapshot.get(table):
+            continue
+        schema, _, bare = table.partition(".")
+        people = f"{schema}.people"
+        if people not in snapshot or _IDENTIFIER.match(schema) is None or bare not in _SUPERSEDED_KEYS:
+            out[table] = None
+            continue
+        key, where = _SUPERSEDED_KEYS[bare]
+        q_schema = preparer.quote_schema(schema)
+        sql = (
+            f"SELECT count(*) FROM {q_schema}.{preparer.quote(bare)} x WHERE {where} AND NOT EXISTS "  # noqa: S608
+            f"(SELECT 1 FROM {q_schema}.{preparer.quote('people')} p "
+            f"WHERE CAST(p.id AS TEXT) = CAST(x.{key} AS TEXT))"
+        )
+        try:
+            with connection.begin_nested():
+                out[table] = int(connection.execute(sa.text(sql)).scalar() or 0)
+        except sa.exc.SQLAlchemyError:
+            out[table] = None
     return out
 
 
@@ -595,6 +675,7 @@ __all__ = [
     "attribute_exceptions",
     "build_table_census",
     "classify_skipped",
+    "collect_assumptions",
     "destination_counts",
     "mint_step_summary",
     "mint_tables",
@@ -602,4 +683,5 @@ __all__ = [
     "reason_code",
     "resolve_destination_name",
     "snapshot_counts",
+    "superseded_orphans",
 ]

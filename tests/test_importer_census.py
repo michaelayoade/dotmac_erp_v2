@@ -468,7 +468,8 @@ def test_collect_assumptions_lists_every_counted_assumption_and_never_the_eviden
             step="vehicle_assets",
             details={"vehicle_asset_minted": 23, "vehicle_asset_serial_withheld_duplicate_vin": 0},
         ),
-        SimpleNamespace(step="tax_rules", details={"anything": 9}),  # a step with no registered assumptions
+        SimpleNamespace(step="payee_bank_instructions", details={"migrated": 9}),  # named: counts, not assumptions
+        SimpleNamespace(step="tax_rules", details={"anything": 4}),  # unregistered: listed, never skipped (L-1)
     ]
     found = census.collect_assumptions(
         {
@@ -480,17 +481,18 @@ def test_collect_assumptions_lists_every_counted_assumption_and_never_the_eviden
             "unregistered_map": {"made_up_choice": 2},
         },
         mints,
+        {"fa.asset": 1123, "fa.vehicle": 23},  # the snapshot's own table names (L-2)
     )
     assert found == [
         {
             "code": "asset_condition_assumed_damaged",
-            "source_table": "public.asset",
+            "source_table": "fa.asset",
             "destination_table": "mod_assets.assets",
             "count": 16,
         },
         {
             "code": "asset_condition_assumed_good",
-            "source_table": "public.asset",
+            "source_table": "fa.asset",
             "destination_table": "mod_assets.assets",
             "count": 1107,
         },
@@ -498,10 +500,11 @@ def test_collect_assumptions_lists_every_counted_assumption_and_never_the_eviden
         {"code": "made_up_choice", "source_table": "map:unregistered_map", "destination_table": "-", "count": 2},
         {
             "code": "vehicle_asset_minted",
-            "source_table": "public.vehicle",
+            "source_table": "fa.vehicle",
             "destination_table": "mod_assets.assets",
             "count": 23,
         },
+        {"code": "anything", "source_table": "mint:tax_rules", "destination_table": "-", "count": 4},
     ]
     assert census.collect_assumptions({}, []) == []
 
@@ -514,3 +517,43 @@ def test_the_census_carries_the_assumptions() -> None:
     section = _census([_report(exceptions=[_exc("k1"), _exc("k2")])], assumptions=assumed)
     assert [a["code"] for a in section["assumptions"]] == ["a", "b"]
     assert _census([_report(exceptions=[_exc("k1"), _exc("k2")])])["assumptions"] == []
+
+
+def _superseded_snapshot() -> dict[str, int | None]:
+    return {SRC: 5, "public.parties": 600, "public.party_persons": 600, "public.people": 600}
+
+
+def test_a_superseded_table_carries_its_orphan_count_and_an_unchecked_one_cannot_prove() -> None:
+    both = {"public.parties": 0, "public.party_persons": 0}
+    section = _census(
+        [_report(exceptions=[_exc("k1"), _exc("k2")])], snapshot=_superseded_snapshot(), superseded_orphans=both
+    )
+    by_table = {u["source_table"]: u for u in section["unpaired_tables"]}
+    assert by_table["public.parties"]["orphans"] == 0 and section["proven"] is True
+    unchecked = _census([_report(exceptions=[_exc("k1"), _exc("k2")])], snapshot=_superseded_snapshot())
+    assert unchecked["proven"] is False
+    assert set(unchecked["failures"]["unreadable_counts"]) == {"public.parties", "public.party_persons"}
+
+
+def test_superseded_orphans_counts_party_rows_without_a_person() -> None:
+    engine = sa.create_engine("sqlite://")
+    with engine.begin() as c:
+        c.execute(sa.text("CREATE TABLE parties (id TEXT, party_type TEXT)"))
+        c.execute(sa.text("CREATE TABLE party_persons (party_id TEXT)"))
+        c.execute(sa.text("CREATE TABLE people (id TEXT)"))
+        c.execute(sa.text("INSERT INTO people VALUES ('p1')"))
+        c.execute(sa.text("INSERT INTO parties VALUES ('p1','person'), ('p2','person'), ('o1','organization')"))
+        c.execute(sa.text("INSERT INTO party_persons VALUES ('p1'), ('p3')"))
+    saved = dict(census.SUPERSEDED_TABLES)
+    try:
+        # the superseded names are exact snapshot names; SQLite's own schema is `main`
+        census.SUPERSEDED_TABLES = {"main.parties": "x", "main.party_persons": "x"}  # type: ignore[misc]
+        snapshot = {"main.parties": 3, "main.party_persons": 2, "main.people": 1}
+        with engine.connect() as c:
+            assert census.superseded_orphans(c, snapshot) == {"main.parties": 1, "main.party_persons": 1}
+            assert census.superseded_orphans(c, {"main.parties": 3, "main.party_persons": 2}) == {
+                "main.parties": None,
+                "main.party_persons": None,
+            }  # no people table: unreadable, never "0"
+    finally:
+        census.SUPERSEDED_TABLES = saved  # type: ignore[misc]

@@ -1120,6 +1120,14 @@ def mint_functional_currency_settings(source: sa.Connection, dest: sa.Connection
 VEHICLE_ASSET_STEP: Final = "vehicle_assets"
 VEHICLE_ASSET_SOURCE_PREFIX: Final = "legacy-vehicle:"
 VEHICLE_ASSET_KIND: Final = "VEHICLE"
+# The marker later work (asset books, depreciation, cost) must EXCLUDE on (review M-2). A minted entry is not a v1
+# fixed asset: v1's fixed-asset register never held it, so it has no cost, no book and no depreciation. Exclude every
+# `mod_assets.assets` row whose `source_ref` starts with VEHICLE_ASSET_SOURCE_PREFIX; `description` carries the same
+# fact in words for a person reading the register. Imported v1 assets carry `legacy:<schema>.asset:<id>` instead, and
+# the two prefixes never overlap. Documented in docs/mapping-wave3.md.
+VEHICLE_ASSET_DESCRIPTION: Final = (
+    "Register entry made by the importer for a v1 vehicle: not a v1 fixed asset, no cost, no book, no depreciation"
+)
 # v1 VehicleStatus -> mod_assets.assets.state. A disposal is a recorded finance event this mint does not create, so a
 # DISPOSED vehicle is `retired`; any other status is a blocker (the vehicle is then not minted, and named).
 _VEHICLE_STATE: Final[Mapping[str, str]] = {
@@ -1157,7 +1165,11 @@ def mint_vehicle_assets(source: sa.Connection, dest: sa.Connection, ctx: MintCon
     rule cannot fail the whole step), condition `good` (assumed, like every asset: ruling M2). The counts are in
     ``details`` and reach the receipt's assumptions, so the gate must list them. A vehicle that cannot be minted
     safely is a named blocker (never a guess): an ambiguous VIN, a code that another asset already holds, an unmapped
-    status."""
+    status, a vehicle of another organisation, two vehicles sharing one asset's VIN.
+
+    Every entry carries the exclusion marker (see VEHICLE_ASSET_SOURCE_PREFIX). Vehicles that are not owned (LEASED,
+    RENTED or unknown) and DISPOSED ones are still minted but COUNTED (``vehicle_asset_not_owned``,
+    ``vehicle_asset_disposed_as_retired``), so each reaches the gate as an assumption instead of being ignored."""
 
     if ctx.tenant_id is None:
         raise MintRefusal("vehicle_assets minting requires MintContext.tenant_id (v1 vehicles are minted per tenant)")
@@ -1175,29 +1187,39 @@ def mint_vehicle_assets(source: sa.Connection, dest: sa.Connection, ctx: MintCon
     vehicles = list(
         source.execute(
             sa.text(
-                "SELECT vehicle_id, vehicle_code, registration_number, vin, make, model, status FROM vehicle "
+                "SELECT vehicle_id, organization_id, vehicle_code, registration_number, vin, make, model, status, "
+                "ownership_type FROM vehicle "
                 "ORDER BY vehicle_id"
             )
         ).mappings()
     )
     pending: list[Mapping[str, Any]] = []
+    linked: set[str] = set()  # existing assets a VIN match already links a vehicle to
     for vehicle in vehicles:
         vid = _norm(vehicle["vehicle_id"])
         if f"{VEHICLE_ASSET_SOURCE_PREFIX}{vid}" in existing_refs:
             result.existing += 1
+            continue
+        if _norm(vehicle["organization_id"]) != tenant:
+            result.blockers.append("a vehicle belongs to another organisation than the run's tenant")
             continue
         vin = str(vehicle["vin"]).strip().upper() if vehicle["vin"] is not None else ""
         if vin and vin in ambiguous:
             result.blockers.append("a vehicle VIN matches more than one asset serial number")
             continue
         if vin and vin in by_serial:
-            continue  # an exact VIN match wins: the link is read by the vehicle_asset map, nothing is minted
+            # an exact VIN match wins: the link is read by the vehicle_asset map, nothing is minted. A second vehicle
+            # on the same asset would be refused by the one-profile-per-asset rule, so it is named here.
+            if by_serial[vin] in linked:
+                result.blockers.append("two vehicles carry the VIN of one existing asset")
+            linked.add(by_serial[vin])
+            continue
         pending.append(vehicle)
     vin_counts = _counts(
         str(v["vin"]).strip().upper() for v in pending if v["vin"] is not None and str(v["vin"]).strip()
     )
     rows: list[dict[str, Any]] = []
-    withheld = 0
+    withheld = not_owned = disposed = 0
     for vehicle in pending:
         vid = _norm(vehicle["vehicle_id"])
         code = str(vehicle["vehicle_code"] or "").strip()
@@ -1212,6 +1234,8 @@ def mint_vehicle_assets(source: sa.Connection, dest: sa.Connection, ctx: MintCon
             result.blockers.append("a vehicle status has no asset state")
             continue
         taken_codes.add(code)
+        not_owned += str(vehicle["ownership_type"]).strip().upper() != "OWNED"
+        disposed += state == "retired" and str(vehicle["status"]).strip().upper() == "DISPOSED"
         vin = str(vehicle["vin"]).strip() if vehicle["vin"] is not None else ""
         serial = vin or None
         if serial is not None and (vin_counts.get(vin.upper(), 0) > 1 or len(serial) > 120):
@@ -1224,6 +1248,7 @@ def mint_vehicle_assets(source: sa.Connection, dest: sa.Connection, ctx: MintCon
                 "code": code,
                 "name": (name or code)[:200],
                 "kind": VEHICLE_ASSET_KIND,
+                "description": VEHICLE_ASSET_DESCRIPTION,
                 "serial_number": serial,
                 "state": state,
                 "condition": "good",
@@ -1238,6 +1263,8 @@ def mint_vehicle_assets(source: sa.Connection, dest: sa.Connection, ctx: MintCon
         "vehicle_asset_minted": len(rows),
         "vehicle_asset_condition_assumed_good": len(rows),
         "vehicle_asset_serial_withheld_duplicate_vin": withheld,
+        "vehicle_asset_not_owned": not_owned,
+        "vehicle_asset_disposed_as_retired": disposed,
     }
     return result
 
@@ -1310,6 +1337,7 @@ __all__ = [
     "MAP_MINTS",
     "MINT_STEPS",
     "MINT_TARGET_TABLES",
+    "VEHICLE_ASSET_DESCRIPTION",
     "VEHICLE_ASSET_SOURCE_PREFIX",
     "MintContext",
     "MintRefusal",

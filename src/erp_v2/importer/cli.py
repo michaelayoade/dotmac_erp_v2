@@ -1221,6 +1221,8 @@ def cmd_execute(args: argparse.Namespace) -> int:
         _set_search_path(source_conn, source_schemas)
         # Census: count every snapshot table on its own before the first row is read.
         snapshot = table_census.snapshot_counts(source_conn)
+        # Review M-1: the superseded party tables are rebuilt from public.people; party rows with no person are counted.
+        superseded_orphans = table_census.superseded_orphans(source_conn, snapshot)
         # F23: lock, then refuse a non-empty destination BEFORE any write (same transaction as the pre-mints and the
         # first spec; apply commits per spec afterwards). Dry-run reports the same finding without refusing.
         destination_guard = _guard_destination(
@@ -1393,7 +1395,10 @@ def cmd_execute(args: argparse.Namespace) -> int:
             unresolved_mint_tables=[*unresolved_static_mints, *unresolved_dynamic_mints],
             missing_sources=resolution.get("missing", ()),
             mint_steps=table_census.mint_step_summary((*result.mints, *post_mints)),
-            assumptions=table_census.collect_assumptions(enrolment.assumptions(), (*result.mints, *post_mints)),
+            assumptions=table_census.collect_assumptions(
+                enrolment.assumptions(), (*result.mints, *post_mints), snapshot
+            ),
+            superseded_orphans=superseded_orphans,
         )
         gate_families = gate.collect_families(attributed, census_section)
         gate_section = gate.evaluate(

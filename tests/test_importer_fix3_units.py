@@ -267,27 +267,32 @@ def test_lifecycle_events_map_state_and_type() -> None:
 
 _ASSETS_DDL = (
     "CREATE TABLE mod_assets.assets (id TEXT, tenant_id TEXT, code TEXT, name TEXT, kind TEXT, serial_number TEXT, "
-    "state TEXT, condition TEXT, source_ref TEXT, created_at TEXT, updated_at TEXT)"
+    "description TEXT, state TEXT, condition TEXT, source_ref TEXT, created_at TEXT, updated_at TEXT)"
+)
+
+
+_VEHICLE_DDL = (
+    "CREATE TABLE vehicle (vehicle_id TEXT, organization_id TEXT, vehicle_code TEXT, registration_number TEXT, "
+    "vin TEXT, make TEXT, model TEXT, status TEXT, ownership_type TEXT)"
 )
 
 
 def _vehicles() -> sa.Connection:
     rows = (
-        ("v1", "V1", "REG-1", "VIN-AAA", "Make", "Model", "ACTIVE"),  # exact VIN match with an existing asset
-        ("v2", "V2", "REG-2", None, "Make", "Model", "ACTIVE"),  # no VIN
-        ("v3", "V3", "REG-3", "DUP-1", None, None, "RESERVED"),  # two vehicles share a VIN ...
-        ("v4", "V4", "REG-4", "dup-1", None, None, "MAINTENANCE"),  # ... in two spellings
-        ("v5", "V5", "REG-5", "VIN-5", "Make", "Model", "DISPOSED"),
-        ("v6", "TAKEN", "REG-6", None, None, None, "ACTIVE"),  # its code is held by another asset
-        ("v7", "V7", "REG-7", None, None, None, "WEIRD"),  # a status with no asset state
+        ("v1", "t1", "V1", "REG-1", "VIN-AAA", "Make", "Model", "ACTIVE", "OWNED"),  # exact VIN match with an asset
+        ("v2", "t1", "V2", "REG-2", None, "Make", "Model", "ACTIVE", "LEASED"),  # no VIN; not owned
+        ("v3", "t1", "V3", "REG-3", "DUP-1", None, None, "RESERVED", "OWNED"),  # two vehicles share a VIN ...
+        ("v4", "t1", "V4", "REG-4", "dup-1", None, None, "MAINTENANCE", "RENTED"),  # ... in two spellings
+        ("v5", "t1", "V5", "REG-5", "VIN-5", "Make", "Model", "DISPOSED", "OWNED"),
+        ("v6", "t1", "TAKEN", "REG-6", None, None, None, "ACTIVE", "OWNED"),  # its code is held by another asset
+        ("v7", "t1", "V7", "REG-7", None, None, None, "WEIRD", "OWNED"),  # a status with no asset state
+        ("v8", "t2", "V8", "REG-8", None, None, None, "ACTIVE", "OWNED"),  # another organisation (L-4)
+        ("v9", "t1", "V9", "REG-9", "vin-aaa", None, None, "ACTIVE", "OWNED"),  # the VIN of v1's asset too (L-3)
     )
-    conn = _conn(
-        "CREATE TABLE vehicle (vehicle_id TEXT, vehicle_code TEXT, registration_number TEXT, vin TEXT, "
-        "make TEXT, model TEXT, status TEXT)"
-    )
+    conn = _conn(_VEHICLE_DDL)
     for row in rows:
         conn.execute(
-            sa.text("INSERT INTO vehicle VALUES (:a,:b,:c,:d,:e,:f,:g)"), dict(zip("abcdefg", row, strict=True))
+            sa.text("INSERT INTO vehicle VALUES (:a,:b,:c,:d,:e,:f,:g,:h,:i)"), dict(zip("abcdefghi", row, strict=True))
         )
     return conn
 
@@ -303,11 +308,20 @@ def test_the_vehicle_mint_creates_one_register_entry_per_unmatched_vehicle() -> 
     src, dst = _vehicles(), _dest_assets()
     first = run_mint_step("vehicle_assets", src, dst, CTX)
     assert first.refused is None and (first.created, first.existing) == (4, 0)
-    assert len(first.blockers) == 2  # the held code and the unmapped status: named, never guessed
+    assert sorted(first.blockers) == sorted(  # named, never guessed
+        [
+            "a vehicle code is already held by another asset",
+            "a vehicle status has no asset state",
+            "a vehicle belongs to another organisation than the run's tenant",
+            "two vehicles carry the VIN of one existing asset",
+        ]
+    )
     assert first.details == {
         "vehicle_asset_minted": 4,
         "vehicle_asset_condition_assumed_good": 4,
         "vehicle_asset_serial_withheld_duplicate_vin": 2,
+        "vehicle_asset_not_owned": 2,  # v2 LEASED, v4 RENTED: minted all the same, but counted
+        "vehicle_asset_disposed_as_retired": 1,  # v5
     }
     assert first.tables == {"mod_assets.assets": 4}  # the census CHECK 2 reads this
     rows = {
@@ -325,6 +339,12 @@ def test_the_vehicle_mint_creates_one_register_entry_per_unmatched_vehicle() -> 
         "legacy-vehicle:v4": ("V4", "VEHICLE", None, "out_of_service", "good"),
         "legacy-vehicle:v5": ("V5", "VEHICLE", "VIN-5", "retired", "good"),
     }
+    # M-2: every minted entry carries the exclusion marker, in the reference and in words
+    marked = dst.execute(
+        sa.text("SELECT count(*) FROM mod_assets.assets WHERE source_ref LIKE 'legacy-vehicle:%' AND description = :d"),
+        {"d": minting.VEHICLE_ASSET_DESCRIPTION},
+    ).scalar()
+    assert marked == 4 and minting.VEHICLE_ASSET_SOURCE_PREFIX == "legacy-vehicle:"
     # an exact VIN match wins: v1 is not minted
     assert dst.execute(sa.text("SELECT count(*) FROM mod_assets.assets WHERE code = 'V1'")).scalar() == 0
     # the id is derived from the vehicle id: stable across runs
@@ -339,17 +359,15 @@ def test_the_vehicle_mint_is_idempotent_and_the_link_map_reads_it() -> None:
     assert (again.created, again.existing) == (0, 4) and again.details["vehicle_asset_minted"] == 0
     assert dst.execute(sa.text("SELECT count(*) FROM mod_assets.assets")).scalar() == 2 + 4
     linked = EnrolmentMaps(src, dst).get("vehicle_asset")
-    assert set(linked) == {"v1", "v2", "v3", "v4", "v5"}  # v6 and v7 stay unlinked (refused by the lookup, by name)
+    # v6, v7, v8 stay unlinked (refused by the lookup, by name); v9 links to the same asset as v1 (its profile is then
+    # refused by the one-profile-per-asset rule: named at the mint)
+    assert set(linked) == {"v1", "v2", "v3", "v4", "v5", "v9"}
     assert linked["v1"] == {"asset_id": "a1"}
     assert linked["v2"] == {"asset_id": minting._mint_id("vehicle_assets", "t1", "v2")}
 
 
 def test_an_ambiguous_vin_is_a_blocker_not_a_mint_or_a_link() -> None:
-    src = _conn(
-        "CREATE TABLE vehicle (vehicle_id TEXT, vehicle_code TEXT, registration_number TEXT, vin TEXT, "
-        "make TEXT, model TEXT, status TEXT)",
-        "INSERT INTO vehicle VALUES ('v1','V1','R1','TWIN','m','m','ACTIVE')",
-    )
+    src = _conn(_VEHICLE_DDL, "INSERT INTO vehicle VALUES ('v1','t1','V1','R1','TWIN','m','m','ACTIVE','OWNED')")
     dst = _conn(_ASSETS_DDL)
     dst.execute(sa.text("INSERT INTO mod_assets.assets (id, code, serial_number) VALUES ('a1','A1','twin')"))
     dst.execute(sa.text("INSERT INTO mod_assets.assets (id, code, serial_number) VALUES ('a2','A2','TWIN')"))
@@ -476,3 +494,26 @@ def test_parties_and_their_person_rows_land_from_people_with_a_null_email() -> N
 def test_the_projection_tables_are_not_read_any_more() -> None:
     assert {p.source for p in WAVE2_PAIRINGS if p.destination in {"parties", "party_persons"}} == {"public.people"}
     assert WAVE2_PAIRINGS[0].destination == "parties"  # still first: parties before the employees that point at them
+
+
+def test_the_vehicle_status_map_covers_every_v1_label_and_lands_on_real_asset_states() -> None:
+    v1_labels = {"ACTIVE", "MAINTENANCE", "OUT_OF_SERVICE", "RESERVED", "DISPOSED"}  # v1 VehicleStatus
+    assert set(minting._VEHICLE_STATE) == v1_labels
+    check = next(
+        str(c.sqltext) for c in Asset.__table__.constraints if str(getattr(c, "sqltext", "")).startswith("state IN")
+    )
+    allowed = {item.strip().strip("'") for item in check[check.index("(") + 1 : check.index(")")].split(",")}
+    assert set(minting._VEHICLE_STATE.values()) <= allowed
+    assert minting._VEHICLE_STATE["OUT_OF_SERVICE"] == "out_of_service"
+    assert "disposed" not in minting._VEHICLE_STATE.values()  # a disposal is a recorded event this mint never makes
+
+
+def test_every_mint_step_that_sets_details_is_registered_or_named_as_not_an_assumption() -> None:
+    import inspect
+    import re
+
+    from erp_v2.importer import census
+
+    setters = {name for name, fn in minting.MINT_STEPS if re.search(r"\.details\b|details=\{", inspect.getsource(fn))}
+    assert {"vehicle_assets", "payee_bank_instructions"} <= setters  # the scan finds the known setters
+    assert setters <= set(census.MINT_ASSUMPTION_TABLES) | set(census.MINT_NOT_ASSUMPTION), setters

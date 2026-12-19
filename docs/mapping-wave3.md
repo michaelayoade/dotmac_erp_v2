@@ -305,3 +305,17 @@ reference remains a named `unit` lookup exception, with no invented unit.
 
 ## Unpaired module destinations
 none
+
+## Minted vehicle register entries (importer fix 3, ruling M3)
+
+v2 requires an asset for every vehicle and v1 never linked them, so `--mint` creates one `mod_assets.assets` row per
+vehicle that no asset matches by exact VIN (step `vehicle_assets`). These rows are NOT v1 fixed assets.
+
+- **Exclusion marker:** `source_ref` starts with `legacy-vehicle:` (imported v1 assets carry `legacy:<schema>.asset:<id>`,
+  so the two never overlap). `kind` is `VEHICLE` and `description` says the same in words.
+- **Rule for the asset-values / books work:** create a book only for an asset whose id exists in v1 `fa.asset`. Exclude every
+  `legacy-vehicle:` row unless Finance rules otherwise. Never take a cost from `vehicle.purchase_price`. The register tie is
+  v1 assets + minted entries = v2 assets.
+- **Counted in the receipt** (census assumptions, so each needs a ruling at the gate): `vehicle_asset_minted`,
+  `vehicle_asset_condition_assumed_good`, `vehicle_asset_serial_withheld_duplicate_vin`, `vehicle_asset_not_owned` (LEASED,
+  RENTED or unknown ownership: minted all the same), `vehicle_asset_disposed_as_retired`.

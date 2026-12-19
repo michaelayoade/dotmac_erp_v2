@@ -439,6 +439,29 @@ def test_an_assumption_is_a_count_only_family_that_needs_a_ruling() -> None:
     ]
 
 
+def test_a_superseded_table_and_its_orphan_rows_are_gate_families() -> None:
+    _run_families, census = _run()
+    census["unpaired_tables"] = [
+        {"source_table": "public.parties", "rows": 600, "disposition": "superseded", "orphans": 0},
+        {"source_table": "public.party_persons", "rows": 600, "disposition": "superseded", "orphans": 3},
+        {"source_table": "public.other", "rows": 5, "disposition": "superseded", "orphans": None},
+        {"source_table": "public.empty", "rows": 0, "disposition": "superseded", "orphans": None},
+    ]
+    families = gate.collect_families([], census)
+    found = {(k[0], k[3]): f.count for k, f in families.items() if f.count_only is not None}
+    assert found == {
+        ("public.parties", "table_superseded"): 600,  # ruled by M4; the zero orphan count is not a family
+        ("public.party_persons", "table_superseded"): 600,
+        ("public.party_persons", "superseded_orphan_rows"): 3,  # a non-zero orphan count reaches the gate
+        ("public.other", "table_superseded"): 5,
+        ("public.other", "superseded_orphan_count_unreadable"): 1,
+    }
+    unruled = gate.evaluate(
+        _parse(_document()), families, census, mode="apply", snapshot_sha256=SNAP, candidate_revision=REV
+    )
+    assert unruled["passed"] is False and len(unruled["violations"]) == len(found)
+
+
 def test_the_excluded_counts_and_the_history_cutoff_are_part_of_the_binding() -> None:
     run, census = _run()
     census["entries"][0]["excluded"] = {"sub_origin": 0, "history_cutoff": 7, "straddle": 1, "unbalanced_unit": 0}

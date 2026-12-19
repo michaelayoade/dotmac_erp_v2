@@ -152,7 +152,9 @@ ATTENDANCE_REQUEST_MAPPED: Final[Mapping[str, str]] = {
 # --- fixed assets (design 2.2; importer fix 3) -----------------------------------------------------------------------
 
 # v1 AssetStatus -> mod_assets.assets.state (ck_assets_state). v1 PRE_USE_ASSET_STATUSES is exactly NOT_IN_USE and
-# IN_STORE. FAULTY and UNDER_REPAIR are out of service; the v1 register never disposed an asset by status.
+# IN_STORE. FAULTY and UNDER_REPAIR are out of service. v1 sets RETIRED when it approves a disposal, so a RETIRED asset
+# lands as `retired`, never `disposed` (Starter sets `disposed` only together with a disposal record); there are none
+# on the 7-Dec snapshot, and the final extract must be checked again (review L-6).
 ASSET_STATE_MAPPED: Final[Mapping[str, str]] = {
     "IN_USE": "in_service",
     "FULLY_DEPRECIATED": "in_service",

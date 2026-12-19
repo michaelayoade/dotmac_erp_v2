@@ -44,7 +44,15 @@ from datetime import date
 from pathlib import Path
 from typing import Any, Final
 
-from erp_v2.importer.census import ASSUMPTION_CODE_PREFIX, NOT_IMPORTED_CODE_PREFIX, AttributedException
+from erp_v2.importer.census import (
+    ASSUMPTION_CODE_PREFIX,
+    NOT_IMPORTED_CODE_PREFIX,
+    SUPERSEDED_DISPOSITION,
+    SUPERSEDED_FAMILY_CODE,
+    SUPERSEDED_ORPHAN_CODE,
+    SUPERSEDED_ORPHAN_UNREADABLE_CODE,
+    AttributedException,
+)
 
 FORMAT_VERSION: Final = 1
 MODES: Final = ("apply", "dry_run")
@@ -298,6 +306,24 @@ def collect_families(
         if str(table.get("disposition", "")).startswith(NOT_IMPORTED_CODE_PREFIX) and table.get("rows"):
             key = (table["source_table"], NO_DESTINATION, WILDCARD_COLUMN, table["disposition"])
             families[key] = ActualFamily(set(), count_only=int(table["rows"]))
+    # A superseded table (rebuilt from another source) is ruled like any unread table, and its orphan rows too: a
+    # party row with no person behind it would otherwise vanish without a trace (review M-1).
+    for table in census.get("unpaired_tables", ()):
+        if table.get("disposition") != SUPERSEDED_DISPOSITION or not table.get("rows"):
+            continue
+        name = table["source_table"]
+        families[(name, NO_DESTINATION, WILDCARD_COLUMN, SUPERSEDED_FAMILY_CODE)] = ActualFamily(
+            set(), count_only=int(table["rows"])
+        )
+        orphans = table.get("orphans")
+        if orphans is None:
+            families[(name, NO_DESTINATION, WILDCARD_COLUMN, SUPERSEDED_ORPHAN_UNREADABLE_CODE)] = ActualFamily(
+                set(), count_only=1
+            )
+        elif orphans:
+            families[(name, NO_DESTINATION, WILDCARD_COLUMN, SUPERSEDED_ORPHAN_CODE)] = ActualFamily(
+                set(), count_only=int(orphans)
+            )
     # A value the importer chose where v1 holds none (e.g. asset condition): counted, and ruled like any other family.
     for assumed in census.get("assumptions", ()):
         if assumed.get("count"):

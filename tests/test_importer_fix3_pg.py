@@ -40,6 +40,7 @@ ASSET_COLUMNS = (
     "status",
     "serial_number",
     "barcode",
+    "acquisition_date",  # the pairing renames acquired_on <- acquisition_date; a declared rename needs its source
 )
 VEHICLE_COLUMNS = (
     "vehicle_id",
@@ -114,11 +115,12 @@ def test_assets_land_with_state_and_condition_and_vehicles_get_register_entries(
         (
             "CREATE TABLE asset_category (category_id uuid, category_code text)",
             "CREATE TABLE asset (asset_id uuid, organization_id uuid, asset_number text, asset_name text, "
-            "category_id uuid, status text, serial_number text, barcode text)",
+            "category_id uuid, status text, serial_number text, barcode text, acquisition_date date)",
             "CREATE TABLE asset_assignment (asset_id uuid, issued_on date, returned_on date, "
             "condition_on_issue text, condition_on_return text)",
             "CREATE TABLE vehicle (vehicle_id uuid, organization_id uuid, vehicle_code text, "
-            "registration_number text, vin text, make text, model text, status text, gps_device_id text)",
+            "registration_number text, vin text, make text, model text, status text, gps_device_id text, "
+            "ownership_type text)",
         ),
     )
     with engine.begin() as c:
@@ -130,13 +132,20 @@ def test_assets_land_with_state_and_condition_and_vehicles_get_register_entries(
             ("a_bogus", "BOGUS", None),
         ):
             c.execute(
-                sa.text("INSERT INTO asset VALUES (:i, :t, :n, :n, :c, :s, :v, NULL)"),
+                sa.text("INSERT INTO asset VALUES (:i, :t, :n, :n, :c, :s, :v, NULL, DATE '2026-01-05')"),
                 {"i": ids[key], "t": tenant, "n": key.upper(), "c": ids["cat"], "s": status, "v": serial},
             )
-        for key, vin in (("v_match", "vin-a1"), ("v_nomatch", None)):
+        for key, vin, ownership in (("v_match", "vin-a1", "OWNED"), ("v_nomatch", None, "LEASED")):
             c.execute(
-                sa.text("INSERT INTO vehicle VALUES (:i, :t, :n, :r, :v, 'Make', 'Model', 'ACTIVE', NULL)"),
-                {"i": ids[key], "t": tenant, "n": key.upper(), "r": f"REG-{key}-{tenant.hex[:6]}", "v": vin},
+                sa.text("INSERT INTO vehicle VALUES (:i, :t, :n, :r, :v, 'Make', 'Model', 'ACTIVE', NULL, :o)"),
+                {
+                    "i": ids[key],
+                    "t": tenant,
+                    "n": key.upper(),
+                    "r": f"REG-{key}-{tenant.hex[:6]}",
+                    "v": vin,
+                    "o": ownership,
+                },
             )
     wanted = {"mod_assets.assets", "fleet_vehicle_profiles"}
     pairings = [
@@ -198,6 +207,12 @@ def test_assets_land_with_state_and_condition_and_vehicles_get_register_entries(
     # M3: the vehicle with an exact VIN match links to that asset; the other got a register entry
     assert mint.refused is None and mint.created == 1 and mint.tables == {"mod_assets.assets": 1}
     assert landed_assets["V_NOMATCH"] == ("in_service", "good", "VEHICLE", None)
+    assert mint.details["vehicle_asset_not_owned"] == 1  # LEASED: minted, but counted (review M-2)
+    with engine.connect() as check:  # the exclusion marker is on the real row
+        marked = check.execute(
+            sa.text("SELECT source_ref, description FROM mod_assets.assets WHERE code = 'V_NOMATCH'")
+        ).one()
+    assert marked[0].startswith("legacy-vehicle:") and "not a v1 fixed asset" in marked[1]
     assert reports["fleet_vehicle_profiles"].written == 2 and reports["fleet_vehicle_profiles"].exceptions == []
     assert profiles["V_MATCH"] == asset_ids["A_USE"] and profiles["V_NOMATCH"] == asset_ids["V_NOMATCH"]
 
@@ -281,3 +296,33 @@ def test_parties_land_from_people_with_a_null_email_and_v1_active_flags(engine) 
         assert {e.source_key: e.reason for e in report.exceptions} == {
             str(people["nameless"]): "transform_queue:person_party_projection_refused"
         }
+
+
+def test_the_downgrade_refuses_while_a_moderate_case_exists_and_the_database_refuses_unknown_severity(engine) -> None:
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    from test_importer_fix1_pg import _seed_employee
+
+    from erp_v2.migrations.versions import e2_0042_case_severity_moderate as migration
+
+    tenant = uuid4()
+    employee = _seed_employee(engine, tenant)
+
+    def case(severity: str) -> dict:
+        return {"i": uuid4(), "t": tenant, "n": f"C-{uuid4().hex[:10]}", "e": employee, "s": severity}
+
+    insert = sa.text(
+        "INSERT INTO hr_disciplinary_cases (id, tenant_id, number, employee_id, violation_type, severity, subject, "
+        "reported_date, status) VALUES (:i, :t, :n, :e, 'Lateness', :s, 'subject', DATE '2026-02-01', 'reported')"
+    )
+    with engine.connect() as c:
+        outer = c.begin()
+        try:
+            c.execute(insert, case("moderate"))  # the widened check takes it
+            with pytest.raises(sa.exc.IntegrityError), c.begin_nested():
+                c.execute(insert, case("bogus"))  # and still refuses an unknown severity
+            with Operations.context(MigrationContext.configure(c)):
+                with pytest.raises(RuntimeError, match="refusing to downgrade"), c.begin_nested():
+                    migration.downgrade()
+        finally:
+            outer.rollback()
