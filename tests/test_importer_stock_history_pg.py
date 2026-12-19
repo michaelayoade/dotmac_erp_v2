@@ -28,7 +28,7 @@ from dotmac_kernel.models import Tenant
 from sqlalchemy.orm import Session
 from test_posting_bridge_pg import engine as _bridge_engine  # noqa: F401  (hosted-Postgres fixture)
 
-from erp_v2.importer import census, cli, minting, stock_history
+from erp_v2.importer import census, cli, minting, stock_balances, stock_history
 from erp_v2.importer.enrolment import EnrolmentMaps
 from erp_v2.importer.executor import execute_transform
 from erp_v2.importer.landed_vocabulary import check_landed_values
@@ -56,13 +56,15 @@ SOURCE_COLUMNS = (
     "journal_entry_id",
     "created_by_user_id",
     "erpnext_id",
+    "source_document_type",
 )
 SOURCE_DDL = {
     "inventory_transaction": (
         "transaction_id uuid, organization_id uuid, item_id uuid, warehouse_id uuid, lot_id uuid, "
         "transaction_type text, transaction_date timestamptz, created_at timestamptz, quantity numeric(20,6), "
         "quantity_before numeric(20,6), quantity_after numeric(20,6), unit_cost numeric(20,6), "
-        "total_cost numeric(20,6), currency_code text, journal_entry_id uuid, created_by_user_id uuid, erpnext_id text"
+        "total_cost numeric(20,6), currency_code text, journal_entry_id uuid, created_by_user_id uuid, "
+        "erpnext_id text, source_document_type text"
     ),
     "sync_entity": "source_system text, source_doctype text, source_name text, target_id uuid",
     "posted_ledger_line": (
@@ -171,8 +173,8 @@ def _seed_parents(engine, tenant: UUID, items, warehouse: UUID, lot: UUID, lot_i
 def test_mixed_histories_land_with_named_lines_and_reconcile_on_the_real_schema(engine) -> None:
     tenant, schema = uuid4(), f"stock7_{uuid4().hex[:12]}"
     warehouse, lot, journal1, journal2 = (uuid4() for _ in range(4))
-    i1, i2, i3, i5, i6 = (uuid4() for _ in range(5))
-    _seed_parents(engine, tenant, (i1, i2, i3, i5, i6), warehouse, lot, i1)
+    i1, i2, i3, i5, i6, i7, i8 = (uuid4() for _ in range(7))
+    _seed_parents(engine, tenant, (i1, i2, i3, i5, i6, i7, i8), warehouse, lot, i1)
     # (name, item, type, quantity, before, after, day, unit, lot, journal, erpnext name)
     rows = {
         "m1": (i1, "RECEIPT", 10, 0, 10, 1, 5, lot, journal1, "SLE-0001"),
@@ -183,6 +185,11 @@ def test_mixed_histories_land_with_named_lines_and_reconcile_on_the_real_schema(
         "m8": (i5, "RECEIPT", 3, 5, 8, 1, 2, None, None, None),  # starts above zero
         "m9": (i6, "RECEIPT", 10, 0, 10, 1, 5, None, None, None),
         "m10": (i6, "ISSUE", 4, 10, 8, 3, 5, None, None, None),  # ends wrong
+        "m11": (i7, "RECEIPT", 10, 0, 10, 1, 5, None, None, None),
+        "m12": (i7, "RETURN", 3, 10, 7, 2, 5, None, None, None),  # a supplier return v1 adds back: shows 13, moved to 7
+        "m13": (i8, "RECEIPT", 10, 0, 10, 1, 5, None, None, None),
+        "m14": (i8, "ISSUE", 3, 10, 7, 2, 5, None, None, None),
+        "m15": (i8, "COUNT_ADJUSTMENT", -2, 7, 5, 3, None, None, None, None),  # a v1 count that lands as a change
     }
     ids = {name: uuid4() for name in rows}
     actor = uuid4()
@@ -195,7 +202,7 @@ def test_mixed_histories_land_with_named_lines_and_reconcile_on_the_real_schema(
             c.execute(
                 sa.text(
                     "INSERT INTO inventory_transaction VALUES (:id, :org, :item, :wh, :lot, :word, :at, :at, :q, :b, "
-                    ":a, :u, :total, 'NGN', :j, :actor, NULL)"
+                    ":a, :u, :total, 'NGN', :j, :actor, NULL, 'Stock Entry')"
                 ),
                 {
                     "id": ids[name],
@@ -299,15 +306,28 @@ def test_mixed_histories_land_with_named_lines_and_reconcile_on_the_real_schema(
             # --- quantity per history and lot equals v1, every id landed or listed once, nothing unexplained
             result = stock_history.reconcile(src, dest, tenant=tenant)
             assert result.findings == () and result.balanced, result.findings
-            assert (result.source_movements, result.landed, result.listed) == (8, 6, 2)
+            assert (result.source_movements, result.landed, result.listed) == (13, 11, 2)
             assert dict(result.named_lines) == {"opening_line": 1, "cutover_line": 1}
-            assert result.lots_differing == 0 and result.quantity_histories_checked == 4
+            assert result.lots_differing == 0 and result.quantity_histories_checked == 6
+            assert result.histories_needing_store_count == 2  # i5 (started with 5) and i7 (the supplier return)
             value = result.value
-            assert value is not None and value.unexplained == 0 and value.gap == 76 and value.no_journal == 76
+            # movements 106 + 35 (i7) + 25 (i8) = 166 against ledger 30; the count row is its own named cause
+            assert value is not None and value.unexplained == 0 and value.gap == 136
+            assert (value.counts, value.no_journal) == (-10, 146)
             # --- the ordering names came from v1's sync_entity, so nothing is counted as unnamed
-            assert maps.assumptions()["stock_movement_basis"][stock_history.COUNT_ORDER_WITHOUT_NAME] == 0
+            # (11 of the 13 ERPNext vouchers have no name in sync_entity: counted, never silent)
+            assert maps.assumptions()["stock_movement_basis"][stock_history.COUNT_ORDER_WITHOUT_NAME] == 11
             plan = maps.stock_plan()
             assert plan is not None and plan.name_source == "both" and plan.blocking_histories == 1
+            assert plan.unsettled_histories == 2
+            # --- a count that lands, and a supplier return that lowers stock, on the real constraints
+            count_row, return_row = landed_rows[str(ids["m15"])], landed_rows[str(ids["m12"])]
+            assert (count_row["kind"], count_row["quantity_delta"], count_row["quantity_after"]) == (
+                "adjustment",
+                -2,
+                5,
+            )
+            assert (return_row["kind"], return_row["quantity_delta"], return_row["quantity_after"]) == ("issue", -3, 7)
             # --- nothing posted: no ledger line and no journal changed (any other table that changed is in the message)
             after_counts = census.snapshot_counts(dest)
             changed = {k for k in set(before_counts) | set(after_counts) if before_counts.get(k) != after_counts.get(k)}
@@ -336,7 +356,26 @@ def test_mixed_histories_land_with_named_lines_and_reconcile_on_the_real_schema(
             dest.rollback()
             cli._set_destination_utc(dest)
             run()
-            assert snapshot() == first and len(first) == 8
+            assert snapshot() == first and len(first) == 13
+
+            # --- the balances projection is rebuilt by its own step, before anyone can write (review R6)
+            dest.execute(
+                sa.text("UPDATE mod_inventory.items SET is_active = false WHERE id = :i"), {"i": i8}
+            )  # an inactive item with stock cannot be rebuilt by the module: it is named, not hidden
+            with Session(bind=dest) as session:
+                rebuilt = stock_balances.rebuild_balances(session, tenant_id=tenant)
+                balances = {
+                    str(r[0]): r[1]
+                    for r in session.execute(
+                        sa.text(
+                            "SELECT item_id, quantity_on_hand FROM mod_inventory.stock_balances WHERE tenant_id = :t"
+                        ),
+                        {"t": tenant},
+                    )
+                }
+            assert rebuilt.rebuilt == 5 and rebuilt.refused == () and not rebuilt.complete
+            assert rebuilt.inactive_with_stock == ((str(i8), str(warehouse)),)
+            assert balances == {str(i1): 6, str(i3): 6, str(i5): 8, str(i6): 6, str(i7): 7}
     finally:
         dest.rollback()
         dest.close()

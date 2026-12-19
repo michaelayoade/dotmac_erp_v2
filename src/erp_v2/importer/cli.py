@@ -1050,7 +1050,7 @@ STOCK_HISTORY_FILE_SUFFIX = ".stock-histories.json"
 
 
 def _stock_history_receipt(
-    enrolment: EnrolmentMaps, source_conn: sa.Connection, receipt_path: Path
+    enrolment: EnrolmentMaps, source_conn: sa.Connection, receipt_path: Path, *, lines_made: bool
 ) -> dict[str, object]:
     """Importer fix 7: the stock histories' counts for the receipt, and the AFFECTED histories (item and warehouse
     codes, what each needs, every listed movement id) in a mode-600 side file for the store to count. The codes never
@@ -1060,6 +1060,9 @@ def _stock_history_receipt(
     if plan is None:
         return {"ran": False}
     section: dict[str, object] = {"ran": True, **stock_history.summary(plan)}
+    # Without --mint the movements land as if the opening and cutover lines existed: the run is then incomplete.
+    planned = sum(len(h.lines) for h in plan.histories)
+    section["named_lines_not_made"] = 0 if lines_made else planned
     side = receipt_path.with_name(receipt_path.name + STOCK_HISTORY_FILE_SUFFIX)
     try:
         section["side_file"] = side.name
@@ -1346,7 +1349,9 @@ def cmd_execute(args: argparse.Namespace) -> int:
             # dry-run rollback below covers them).
             post_mints = tuple(enrolment.mint(step) for step in EXECUTE_POST_MINTS)
         # Importer fix 7: the affected stock histories (read from the source while it is still open).
-        stock_section = _stock_history_receipt(enrolment, source_conn, Path(args.receipt))
+        stock_section = _stock_history_receipt(
+            enrolment, source_conn, Path(args.receipt), lines_made=mint_context is not None
+        )
         # Census CHECK 2: the destination counted again after every spec and mint, before the lifecycle transitions
         # (which update statuses of rows already counted).
         try:
@@ -1396,6 +1401,7 @@ def cmd_execute(args: argparse.Namespace) -> int:
         and not transforms_incomplete
         and cutoff_side_error is None
         and "side_file_error" not in stock_section
+        and not stock_section.get("named_lines_not_made")
         and not resolution.get("refusal_sources_incomplete")
         and not destination_guard.not_empty
     )
@@ -1450,6 +1456,11 @@ def cmd_execute(args: argparse.Namespace) -> int:
             superseded_orphans=superseded_orphans,
             landed_values=landed_values,
             stock_history_blocks=(enrolment.stock_plan().blocking_histories if enrolment.stock_plan() else 0),
+            stock_history_unsettled=(
+                enrolment.stock_plan().unsettled_histories
+                if enrolment.stock_plan() and manifest.purpose == "production"
+                else 0
+            ),
         )
         gate_families = gate.collect_families(attributed, census_section)
         gate_section = gate.evaluate(

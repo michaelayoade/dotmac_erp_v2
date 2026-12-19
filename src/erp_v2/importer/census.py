@@ -416,6 +416,7 @@ def build_table_census(
     superseded_orphans: Mapping[str, int | None] | None = None,
     landed_values: Mapping[str, Any] | None = None,
     stock_history_blocks: int = 0,
+    stock_history_unsettled: int = 0,
 ) -> dict[str, Any]:
     """The receipt's ``table_census`` section.
 
@@ -520,6 +521,7 @@ def build_table_census(
         and not landed_unavailable
         and not landed_not_run
         and not stock_history_blocks
+        and not stock_history_unsettled
         and destination_before is not None
         and destination_after is not None
     )
@@ -560,6 +562,9 @@ def build_table_census(
             # Stock histories whose v1 on-hand is itself negative (design 2.2 rule 6): listed by name, and never
             # provable while any exists. Like the landed-value check it is not a gate family: no ruling accepts it.
             "stock_history_negative_on_hand": int(stock_history_blocks),
+            # Histories whose v1 figure is a known error with no store count in v1 after it: counted for the gate in
+            # every run (a rehearsal can rule them); passed here only for a PRODUCTION run, which they hold.
+            "stock_history_needs_store_count": int(stock_history_unsettled),
             "dry_run_never_proven": not apply,
         },
     }

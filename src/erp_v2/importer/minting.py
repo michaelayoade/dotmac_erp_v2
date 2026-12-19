@@ -1417,7 +1417,8 @@ def mint_stock_history_lines(source: sa.Connection, dest: sa.Connection, ctx: Mi
         mint_id=lambda ref: _mint_id(stock_history.STEP, tenant, ref),
         actor=ctx.actor_id,
     )
-    cost_missing = parent_missing = 0
+    cost_missing = parent_missing = without_lot = 0
+    moves_lots = {(h.item, h.warehouse) for h in plan.histories if h.has_lots}
     rows: list[dict[str, Any]] = []
     made: dict[str, int] = {stock_history.REASON_OPENING: 0, stock_history.REASON_CUTOVER: 0}
     lines = {(h.item, h.warehouse, line.reason): line for h in plan.histories for line in h.lines}
@@ -1434,6 +1435,7 @@ def mint_stock_history_lines(source: sa.Connection, dest: sa.Connection, ctx: Mi
             result.blockers.append("a stock history has no currency for its named line")
             continue
         cost_missing += lines[(item, warehouse, reason)].cost_missing
+        without_lot += (item, warehouse) in moves_lots
         made[reason] += 1
         rows.append(row)
     if dest.dialect.name == "sqlite":  # sqlite3 cannot bind Decimal (the executor does the same) nor a datetime cleanly
@@ -1451,6 +1453,7 @@ def mint_stock_history_lines(source: sa.Connection, dest: sa.Connection, ctx: Mi
         stock_history.DETAIL_CUTOVER: made[stock_history.REASON_CUTOVER],
         stock_history.DETAIL_LINE_COST_MISSING: cost_missing,
         stock_history.DETAIL_PARENT_NOT_LANDED: parent_missing,
+        stock_history.DETAIL_LINE_WITHOUT_LOT: without_lot,
     }
     return result
 

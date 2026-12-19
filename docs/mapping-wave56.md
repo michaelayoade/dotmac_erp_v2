@@ -26,7 +26,7 @@ legacy census and released module models. Same reading rules as mapping-wave2.md
 - residue (3): is_active, location_id, notes
 
 ## public.inventory_transaction -> mod_inventory.stock_movements
-- executable: True; missing: none (importer fix 7; was blocked on `value_after`)
+- executable: True; missing: none (stock history PR 123; was blocked on `value_after`)
 - `kind`, `quantity_delta`, `unit_cost`, `value_delta`, `quantity_after` and `value_after` are lookups into the enrolment
   map `stock_movement_basis` (key = the movement id), which judges every (item, warehouse) history as a whole in v1's own
   valuation order (`importer/stock_history.py`). Nothing is copied from v1's `quantity`, `quantity_before`,
@@ -34,8 +34,8 @@ legacy census and released module models. Same reading rules as mapping-wave2.md
   count sets the level, and the value is the replay's running value (goods in at the recorded cost, out at the recorded
   cost or the running average, never more than the value left, zero at zero quantity). `kind` follows the landed change
   through a closed map (no return, sale or opening kind exists in the module).
-- every v1 movement lands or is named by id once. Refused by name: `stock_history_v1_on_hand_negative` (the whole history;
-  also keeps the census unproven), `stock_history_negative_after_count`, `stock_movement_no_change`,
+- every v1 movement lands or is named by id once. Refused by name: `stock_history_v1_on_hand_negative` and
+  `stock_history_negative_after_count` (the whole history; both keep the census unproven), `stock_movement_no_change`,
   `stock_count_no_change`, `stock_transaction_type_unmapped`, `stock_movement_quantity_unusable`,
   `stock_movement_cost_unusable`, `stock_movement_date_unusable`.
 - named lines are NOT mapped from v1: the mint step `stock_history_lines` adds at most one opening line and one cutover

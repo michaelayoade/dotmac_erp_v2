@@ -31,6 +31,7 @@ from erp_v2.importer.minting import MintContext
 from erp_v2.importer.stock_history import (
     REASON_CUTOVER,
     REASON_OPENING,
+    Finding,
     SourceMovement,
     plan_movements,
     reconcile,
@@ -74,6 +75,8 @@ def mv(
     name: str | None = None,
     journal: bool = False,
     when: datetime | None = None,
+    created: datetime | None = None,
+    voucher: str | None = None,
 ) -> SourceMovement:
     """One v1 movement. The total cost defaults to the unit cost times the stored quantity (v1's own habit)."""
 
@@ -87,7 +90,7 @@ def mv(
         lot=lot,
         type=word,
         occurred_at=moment,
-        created_at=moment,
+        created_at=created if created is not None else moment,
         quantity=_dec(quantity),
         before=_dec(before),
         after=_dec(after),
@@ -96,6 +99,7 @@ def mv(
         currency="NGN",
         journal=journal,
         name=name,
+        voucher=voucher,
     )
 
 
@@ -112,13 +116,18 @@ def landed_total(plan: stock_history.StockPlan) -> Decimal:
 
 
 def v1_valuation_level(movements: list[SourceMovement]) -> Decimal:
-    """A test-side copy of v1's own quantity logic (wac_valuation.compute_rebuild_rows): in v1's order, a count (an
-    ADJUSTMENT or COUNT_ADJUSTMENT whose quantity before equals its after) sets the level, anything else moves it by
-    after minus before. Deliberately not the importer's code."""
+    """A test-side copy of v1's own quantity logic (wac_valuation._build_rebuild_rows): in v1's order, an ADJUSTMENT or
+    COUNT_ADJUSTMENT whose quantity before equals its after, with a total cost and a level above zero, sets the level;
+    anything else moves it by after minus before. Deliberately not the importer's code."""
 
     level = D(0)
     for m in sorted(movements, key=lambda x: (x.name is None, x.name or "", x.occurred_at, x.created_at, x.key)):
-        if m.type in ("ADJUSTMENT", "COUNT_ADJUSTMENT") and m.before == m.after:
+        if (
+            m.type in ("ADJUSTMENT", "COUNT_ADJUSTMENT")
+            and m.before == m.after
+            and (m.total_cost or 0) != 0
+            and m.after > 0
+        ):
             level = m.after
         else:
             level += m.after - m.before
@@ -212,29 +221,46 @@ def test_2_5_1_swapped_or_equal_times_land_with_the_same_end_quantity(days, open
     assert all(r.quantity_after >= 0 and r.value_after >= 0 for r in plan.rows.values())
 
 
-def test_the_erpnext_name_orders_before_the_date_and_a_history_without_names_falls_back_to_the_date() -> None:
-    receipt = {"name": "SLE-1", "day": 2}
-    issue = {"name": "SLE-2", "day": 1}
+def test_the_erpnext_name_orders_first_and_a_row_without_one_goes_by_creation_time() -> None:
     named = plan_of(
-        mv(1, "ISSUE", 4, 10, 6, day=issue["day"], name=issue["name"]),
-        mv(2, "RECEIPT", 10, 0, 10, day=receipt["day"], name=receipt["name"]),
+        mv(1, "ISSUE", 4, 10, 6, day=1, name="SLE-2"),
+        mv(2, "RECEIPT", 10, 0, 10, day=2, name="SLE-1"),
     )
     assert _only(named).lines == ()  # the receipt (name SLE-1) is replayed first although it is dated later
     unnamed = plan_of(
-        mv(1, "ISSUE", 4, 10, 6, day=1),
-        mv(2, "RECEIPT", 10, 0, 10, day=2),
+        mv(1, "ISSUE", 4, 10, 6, day=1, voucher="Stock Entry"),
+        mv(2, "RECEIPT", 10, 0, 10, day=2, voucher="Stock Entry"),
         name_source="none",
     )
-    assert _only(unnamed).opening is not None  # by date the issue is first: one named opening line
+    assert _only(unnamed).opening is not None  # by creation time the issue is first: one named opening line
     assert unnamed.counts()[stock_history.COUNT_ORDER_WITHOUT_NAME] == 2  # counted: the order is the date's alone
     assert named.counts()[stock_history.COUNT_ORDER_WITHOUT_NAME] == 0
+
+
+def test_r1_only_unnamed_erpnext_vouchers_are_counted_and_the_receipt_gives_both_totals() -> None:
+    plan = plan_of(
+        mv(1, "RECEIPT", 5, 0, 5, name="SLE-1", voucher="Stock Entry"),
+        mv(2, "ISSUE", 1, 5, 4, day=2, voucher="Stock Entry"),  # an ERPNext row whose name is missing
+        mv(3, "ISSUE", 1, 4, 3, day=3),  # a v1 row: it never had an ERPNext name
+    )
+    assert plan.counts()[stock_history.COUNT_ORDER_WITHOUT_NAME] == 1
+    summary = stock_history.summary(plan)
+    assert (summary["movements_named_by_erpnext"], summary["movements_without_erpnext_name"]) == (1, 2)
+
+
+def test_a_probe_reads_a_missing_table_as_absent_but_never_hides_another_error() -> None:
+    conn = sa.create_engine("sqlite://").connect()
+    assert stock_history._probe(conn, "SELECT 1 FROM nowhere") is None
+    assert stock_history._probe(conn, "SELECT 1") == [(1,)]
+    with pytest.raises(sa.exc.SQLAlchemyError):
+        stock_history._probe(conn, "SELEC 1")  # not "undefined table": it must surface
 
 
 def test_2_5_2_a_count_with_before_equal_after_sets_the_level_like_v1s_own_valuation() -> None:
     movements = [
         mv(1, "RECEIPT", 10, 0, 10, day=1),
         mv(2, "ISSUE", 3, 10, 7, day=2),
-        mv(3, "ADJUSTMENT", 0, 5, 5, day=3, unit=None),  # ERPNext style: the counted level, not the change
+        mv(3, "ADJUSTMENT", 0, 5, 5, day=3, unit=5, total=25),  # ERPNext style: the counted level, not the change
     ]
     plan = plan_of(*movements)
     count = plan.rows[_id(3)]
@@ -243,51 +269,65 @@ def test_2_5_2_a_count_with_before_equal_after_sets_the_level_like_v1s_own_valua
     landed_by_rows = sum((r.quantity_delta for r in plan.rows.values() if r.refusal is None), D(0))
     assert landed_by_rows == v1_valuation_level(movements) == D(5)  # the same level v1's valuation reaches
     assert plan.counts()[stock_history.COUNT_COUNT_LANDED] == 1
-    # v1's on-hand figure IGNORES this count (its stored quantity is 0): one named cutover line conforms v2 to it, and
-    # the store's count in v1 (below) is what removes the line
+    # v1's on-hand figure IGNORES this count (its stored quantity is 0): v1 shows 7. That is v1's known error, not a
+    # difference to write into v2: no line, the history is counted for the store, and v2 keeps the level it reached
     history = _only(plan)
-    assert history.v1_on_hand == D(7) and history.cutover is not None and history.cutover.quantity_delta == D(2)
+    assert history.v1_on_hand == D(7) and history.v2_end == D(5) and history.cutover is None
+    assert history.needs_store_count and plan.counts()[stock_history.COUNT_NEEDS_STORE_COUNT] == 1
 
 
-def test_after_the_store_counts_in_v1_the_count_needs_no_line() -> None:
-    # v1's own count screen writes COUNT_ADJUSTMENT with the signed variance: on-hand and level agree
+def test_after_the_store_counts_in_v1_the_history_is_settled_and_needs_no_line() -> None:
+    # v1's own count screen writes COUNT_ADJUSTMENT with the signed variance: on-hand and level now agree at 5
     plan = plan_of(
         mv(1, "RECEIPT", 10, 0, 10, day=1),
         mv(2, "ISSUE", 3, 10, 7, day=2),
-        mv(3, "COUNT_ADJUSTMENT", -2, 7, 5, day=3, unit=None),
+        mv(3, "ADJUSTMENT", 0, 5, 5, day=3, unit=5, total=25),
+        mv(4, "COUNT_ADJUSTMENT", -2, 7, 5, day=4, unit=None),  # created AFTER the ERPNext count
     )
     history = _only(plan)
-    assert plan.rows[_id(3)].is_count and plan.rows[_id(3)].quantity_delta == D(-2)
+    assert plan.rows[_id(4)].refusal == stock_history.REFUSE_COUNT_NO_CHANGE  # the level is already 5
     assert history.v1_on_hand == D(5) == history.v2_end and history.lines == ()
+    assert not history.needs_store_count and plan.counts()[stock_history.COUNT_NEEDS_STORE_COUNT] == 0
 
 
-def test_2_5_3_a_supplier_return_lowers_stock_and_the_named_difference_is_twice_the_return() -> None:
+def test_2_5_3_a_supplier_return_lowers_stock_and_no_line_hides_v1s_error() -> None:
     plan = plan_of(mv(1, "RECEIPT", 10, 0, 10, day=1), mv(2, "RETURN", 3, 10, 7, day=2, unit=5, total=15))
     ret = plan.rows[_id(2)]
     assert (ret.kind, ret.quantity_delta, ret.quantity_after) == ("issue", D(-3), D(7))
     assert (ret.value_delta, ret.value_after) == (D(-15), D(35))
     assert ret.return_decrease and plan.counts()[stock_history.COUNT_RETURN_DECREASE] == 1
+    # v1 shows 13 (it adds every RETURN: too high by twice the 3 returned); the movement itself says 7. Only a count
+    # can say which is true, so there is NO line: v2 keeps 7 and the history is counted for the store
     history = _only(plan)
-    # v1's on-hand figure adds every RETURN (13); v2 lowered stock (7): the one named line carries 6 = 2 x 3
-    assert history.v1_on_hand == D(13) and history.cutover is not None and history.cutover.quantity_delta == D(6)
-    # a return that raises stock (a customer return) is a receipt and is not counted as a decrease
+    assert history.v1_on_hand == D(13) and history.v2_end == D(7) and history.lines == ()
+    assert history.needs_store_count and plan.counts()[stock_history.COUNT_NEEDS_STORE_COUNT] == 1
+    # a return that raises stock (a customer return) is a receipt and is not a known error
     back = plan_of(mv(1, "RECEIPT", 10, 0, 10, day=1), mv(2, "RETURN", 2, 10, 12, day=2))
     assert back.rows[_id(2)].kind == "receipt" and not back.rows[_id(2)].return_decrease
+    assert not _only(back).needs_store_count and _only(back).lines == ()
+
+
+def test_a_count_line_posted_in_v1_after_the_error_settles_it_and_v1s_figure_then_wins() -> None:
+    # v1 writes no movement when a count agrees with its screen (13): the posted count line is the only evidence
+    movements = [mv(1, "RECEIPT", 10, 0, 10, day=1), mv(2, "RETURN", 3, 10, 7, day=2)]
+    counted = plan_movements(movements, name_source="none", store_counts={(ITEM, WH): _t(5)})
+    history = _only(counted)
+    assert not history.needs_store_count and history.cutover is not None and history.cutover.quantity_delta == D(6)
+    earlier = plan_movements(movements, name_source="none", store_counts={(ITEM, WH): _t(1)})
+    assert _only(earlier).needs_store_count and _only(earlier).lines == ()  # a count BEFORE the error settles nothing
 
 
 def test_2_5_4_a_count_on_a_return_history_gives_no_extra_line() -> None:
     plan = plan_of(
         mv(1, "RECEIPT", 10, 0, 10, day=1),
         mv(2, "RETURN", 3, 10, 7, day=2),
-        mv(3, "ADJUSTMENT", 0, 7, 7, day=3, unit=None),  # the store counted 7: exactly what the shelf holds
+        mv(3, "COUNT_ADJUSTMENT", -6, 13, 7, day=3, unit=None),  # v1's screen showed 13; the store counted 7
     )
     count = plan.rows[_id(3)]
     assert count.refusal == stock_history.REFUSE_COUNT_NO_CHANGE  # listed by id: v2 refuses a zero movement
     history = _only(plan)
-    assert history.no_change == 1 and history.counts == 0 and history.opening is None
-    assert [line.reason for line in history.lines] == [
-        REASON_CUTOVER
-    ]  # the return's own difference, nothing for the count
+    assert history.no_change == 1 and history.counts == 0 and history.lines == ()
+    assert history.v1_on_hand == D(7) == history.v2_end and not history.needs_store_count
     assert plan.counts()[stock_history.COUNT_COUNT_LANDED] == 0
 
 
@@ -308,6 +348,33 @@ def test_2_5_5_exactly_one_opening_line_when_starting_above_zero() -> None:
     assert (line.unit_cost, line.value_delta, line.value_after) == (D(2), D(10), D(10))  # the first recorded cost
     assert plan.rows[_id(1)].quantity_after == D(8) and plan.rows[_id(1)].value_after == D(16)
     assert landed_total(plan) == D(8) == history.v2_end
+    assert history.needs_store_count and history.v1_on_hand == D(3)  # v1 shows 3: no store count yet, so no line
+
+
+def test_b1_starting_stock_is_never_added_to_v1s_figure() -> None:
+    # v1 shows 3 (a receipt of 3, from 5 to 8). The store counts 8: v1's count writes +5 and now shows 8.
+    plan = plan_of(
+        mv(1, "RECEIPT", 3, 5, 8, day=1, unit=2),
+        mv(2, "COUNT_ADJUSTMENT", 5, 3, 8, day=2, unit=None),
+    )
+    history = _only(plan)
+    assert history.v1_on_hand == D(8) == history.v2_end == landed_total(plan)  # not 13
+    assert [line.reason for line in history.lines] == [REASON_OPENING] and history.cutover is None
+    assert plan.rows[_id(2)].refusal == stock_history.REFUSE_COUNT_NO_CHANGE
+    assert not history.needs_store_count
+
+
+def test_b3_a_same_day_issue_is_not_replayed_after_a_count_dated_midnight() -> None:
+    # v1 dates a count at 00:00 of its day. Issue 4 at 10:00 (10 to 6); the store counts 3 that afternoon (6 to 3).
+    plan = plan_of(
+        mv(1, "RECEIPT", 10, 0, 10, day=1),
+        mv(2, "ISSUE", 4, 10, 6, when=_t(2, 10)),
+        mv(3, "COUNT_ADJUSTMENT", -3, 6, 3, when=_t(2, 0), created=_t(2, 15), unit=None),
+    )
+    history = _only(plan)
+    assert history.refusal is None and plan.blocking_histories == 0  # by date alone it would go to -1 and be refused
+    assert plan.rows[_id(3)].quantity_delta == D(-3) and plan.rows[_id(3)].quantity_after == D(3)
+    assert history.v1_on_hand == D(3) == history.v2_end and history.lines == ()
 
 
 def test_2_5_5_exactly_one_cutover_line_when_the_history_ends_wrong_and_none_when_clean() -> None:
@@ -350,9 +417,10 @@ def test_2_5_6_negative_v1_on_hand_is_refused_by_name_and_blocks_acceptance() ->
     assert plan.rows[_id(3)].refusal is None
     assert plan.blocking_histories == 1
     assert plan.rows[_id(1)].as_entry() == {"_refusal": stock_history.REFUSE_NEGATIVE_ON_HAND}
-    # a count that leaves the shelf below zero is a whole-history named refusal too (never a negative landed row)
+    # a count that leaves the shelf below zero is a whole-history named refusal too, and it blocks (R2)
     below = plan_of(mv(1, "RECEIPT", 2, 0, 2), mv(2, "COUNT_ADJUSTMENT", 0, 2, -1, day=2))
-    assert _only(below).refusal == stock_history.REFUSE_NEGATIVE_AFTER_COUNT and below.blocking_histories == 0
+    assert _only(below).refusal == stock_history.REFUSE_NEGATIVE_AFTER_COUNT
+    assert below.blocking_histories == 1  # R2: no ruling can accept it either
 
 
 @pytest.mark.parametrize(
@@ -425,6 +493,7 @@ SRC_COLUMNS = (
     "journal_entry_id",
     "created_by_user_id",
     "erpnext_id",
+    "source_document_type",
 )
 _DEST_DDL = (
     "CREATE TABLE mod_inventory.items (id TEXT PRIMARY KEY)",
@@ -479,10 +548,11 @@ def _source_row(n, item, word, quantity, before, after, day, unit, lot, journal)
         "journal_entry_id": journal,
         "created_by_user_id": None,
         "erpnext_id": None,
+        "source_document_type": None,
     }
 
 
-def _world(rows=WORLD, *, ledger_debit_j1: int = 50, extra_ledger: bool = False):
+def _world(rows=WORLD, *, ledger_debit_j1: int = 50, extra_ledger: bool = False, ledger=None):
     src = sa.create_engine("sqlite://").connect()
     src.execute(sa.text(f"CREATE TABLE inventory_transaction ({', '.join(SRC_COLUMNS)})"))
     _insert(src, "inventory_transaction", [_source_row(*r) for r in rows])
@@ -492,10 +562,11 @@ def _world(rows=WORLD, *, ledger_debit_j1: int = 50, extra_ledger: bool = False)
             "debit_amount NUMERIC, credit_amount NUMERIC)"
         )
     )
-    src.execute(
-        sa.text("INSERT INTO posted_ledger_line VALUES ('J1', '1300', :d, 0), ('J2', '1300', 0, 20)"),
-        {"d": ledger_debit_j1},
-    )
+    for journal, debit, credit in ledger if ledger is not None else (("J1", ledger_debit_j1, 0), ("J2", 0, 20)):
+        src.execute(
+            sa.text("INSERT INTO posted_ledger_line VALUES (:j, '1300', :d, :c)"),
+            {"j": journal, "d": debit, "c": credit},
+        )
     if extra_ledger:
         src.execute(sa.text("INSERT INTO posted_ledger_line VALUES ('J9', '1300', 7, 0)"))
     dst = sa.create_engine("sqlite://").connect()
@@ -582,6 +653,7 @@ def test_the_mint_makes_exactly_the_lines_the_rule_calls_for_and_runs_twice_to_t
         stock_history.DETAIL_CUTOVER: 1,
         stock_history.DETAIL_LINE_COST_MISSING: 0,
         stock_history.DETAIL_PARENT_NOT_LANDED: 0,
+        stock_history.DETAIL_LINE_WITHOUT_LOT: 0,
     }
     lines = [r for r in _rows(dst) if str(r["source_ref"]).startswith(stock_history.LINE_SOURCE_PREFIX)]
     assert {r["source_ref"] for r in lines} == {
@@ -715,9 +787,14 @@ def test_the_basis_counts_reach_the_census_and_every_refusal_and_count_reaches_t
     assert by_code == {
         (stock_history.DETAIL_OPENING, "inventory_transaction", MOVEMENTS): 1,
         (stock_history.DETAIL_CUTOVER, "inventory_transaction", MOVEMENTS): 1,
+        (
+            stock_history.COUNT_NEEDS_STORE_COUNT,
+            "inventory_transaction",
+            MOVEMENTS,
+        ): 1,  # the history that started with 5
     }
 
-    def build(blocks: int) -> dict:
+    def build(blocks: int, unsettled: int = 0) -> dict:
         return census.build_table_census(
             apply=True,
             snapshot=snapshot,
@@ -732,6 +809,7 @@ def test_the_basis_counts_reach_the_census_and_every_refusal_and_count_reaches_t
             landed_values={"checked": [], "unreadable": [], "unavailable": []},
             assumptions=found,
             stock_history_blocks=blocks,
+            stock_history_unsettled=unsettled,
         )
 
     plan = maps.stock_plan()
@@ -740,6 +818,10 @@ def test_the_basis_counts_reach_the_census_and_every_refusal_and_count_reaches_t
     assert clean["proven"], clean["failures"]  # nothing else is wrong with this run ...
     section = build(plan.blocking_histories)  # ... so the negative on-hand history alone keeps it unproven
     assert section["proven"] is False and section["failures"]["stock_history_negative_on_hand"] == 1
+    # a production run is also held by a history that needs a store count (the cli passes it only for production)
+    assert plan.unsettled_histories == 1
+    held = build(0, plan.unsettled_histories)
+    assert held["proven"] is False and held["failures"]["stock_history_needs_store_count"] == 1
     families = rejection_gate.collect_families(census.attribute_exceptions([report], ()), section)
     codes = {key[3] for key in families}
     assert codes == {
@@ -747,6 +829,7 @@ def test_the_basis_counts_reach_the_census_and_every_refusal_and_count_reaches_t
         f"transform_queue:{stock_history.REFUSE_COUNT_NO_CHANGE}",
         f"assumption:{stock_history.DETAIL_OPENING}",
         f"assumption:{stock_history.DETAIL_CUTOVER}",
+        f"assumption:{stock_history.COUNT_NEEDS_STORE_COUNT}",
     }
     verdict = rejection_gate.evaluate(
         rejection_gate.AllowList("apply", "rehearsal", "snap", "rev", None, {}, (), "f" * 64),
@@ -812,3 +895,107 @@ def test_no_estate_address_or_secret_appears_in_the_stock_modules() -> None:
     text = (Path(stock_history.__file__).read_text() + Path(__file__).read_text()).lower()
     assert not re.search(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", text)
     assert ("pass" + "word") not in text and ("to" + "ken") not in text
+
+
+def test_r3_a_history_that_landed_in_part_is_a_finding_not_silence() -> None:
+    src, dst = _world()
+    _land(src, dst)
+    _mint(src, dst)
+    # the lot did not land, so its movement is refused by the foreign key while the rest of the history landed
+    dst.execute(sa.text("DELETE FROM mod_inventory.stock_movements WHERE id = :i"), {"i": _id(1)})
+    dst.execute(sa.text("DELETE FROM mod_inventory.lots WHERE id = :i"), {"i": LOT})
+    result = reconcile(src, dst)
+    assert Finding("history_partly_landed", f"{I1}:{WH}") in result.findings and not result.balanced
+    assert dict(result.by_reason)[stock_history.REFUSE_PARENT_NOT_LANDED] == 1
+
+
+def test_a_posted_supplier_return_is_a_named_cause_of_the_value_gap_not_unexplained() -> None:
+    # v1 DEBITED the posted return to account 1300 (as goods in); v2 credits it: the difference is twice its value
+    rows = (
+        (1, I1, "RECEIPT", 10, 0, 10, 1, 5, None, "J1"),
+        (2, I1, "RETURN", 3, 10, 7, 2, 5, None, "J2"),
+    )
+    src, dst = _world(rows, ledger=(("J1", 50, 0), ("J2", 15, 0)))
+    _land(src, dst)
+    _mint(src, dst)
+    result = reconcile(src, dst)
+    assert result.findings == () and result.histories_needing_store_count == 1
+    value = result.value
+    assert value is not None and (value.gap, value.posted_returns, value.unexplained) == (D(-30), D(-30), D(0))
+
+
+def test_the_v1_sum_is_read_again_by_sql_and_a_settled_history_must_equal_it() -> None:
+    src, dst = _world()
+    _land(src, dst)
+    _mint(src, dst)
+    assert stock_history._v1_sums(src)[(I1, WH)] == D(6)
+    dst.execute(sa.text("UPDATE mod_inventory.stock_movements SET quantity_delta = 11 WHERE id = :i"), {"i": _id(1)})
+    assert "history_quantity_differs" in {f.kind for f in reconcile(src, dst).findings}
+
+
+def test_m1_the_cutover_is_dated_at_the_latest_creation_time_not_a_mistyped_movement_date() -> None:
+    plan = plan_of(
+        mv(1, "RECEIPT", 10, 0, 10, day=1),
+        mv(2, "ISSUE", 4, 10, 8, when=datetime(2099, 1, 1, tzinfo=UTC), created=_t(3)),
+    )
+    assert plan.cutover_at == _t(3) and _only(plan).cutover.occurred_at == _t(3)
+
+
+def test_m2_an_adjustment_with_before_equal_after_and_a_quantity_is_not_a_count() -> None:
+    plan = plan_of(mv(1, "RECEIPT", 10, 0, 10), mv(2, "ADJUSTMENT", 2, 10, 10, day=2, unit=None))
+    assert not stock_history.is_count(plan.movements[_id(2)])
+    assert plan.rows[_id(2)].refusal == stock_history.REFUSE_NO_CHANGE  # listed, never set as a level
+
+
+def test_r5_a_history_whose_last_recorded_quantity_is_not_the_figure_v1_shows_is_listed() -> None:
+    plan = plan_of(mv(1, "RECEIPT", 10, 0, 10, day=1), mv(2, "ISSUE", 4, 10, 8, day=2))
+    history = _only(plan)
+    assert history.last_after_differs and history.affected and history.v1_last_after == D(8)
+    detail = stock_history.histories_detail(plan)["affected"][0]
+    assert (detail["v1_shown"], detail["v1_last_recorded_after"]) == ("6", "8")
+    assert D(detail["movements_say"]) == 8 and detail["last_recorded_after_differs_from_shown"]
+
+
+def test_m3_a_line_for_a_history_that_moves_lots_is_counted_because_it_carries_no_lot() -> None:
+    src, dst = _world(((1, I1, "RECEIPT", 3, 5, 8, 1, 2, LOT, None),))
+    _land(src, dst)
+    result = _mint(src, dst)
+    assert result.created == 1 and result.details[stock_history.DETAIL_LINE_WITHOUT_LOT] == 1
+    assert census.MINT_ASSUMPTION_TABLES[stock_history.STEP][1] == MOVEMENTS
+
+
+def test_the_rebuild_step_is_a_separate_callable_that_never_commits() -> None:
+    from erp_v2.importer import stock_balances
+
+    source = Path(stock_balances.__file__).read_text()
+    assert "rebuild_balance(" in source and ".commit(" not in source and "stock_balances" in source
+    assert stock_balances.RebuildResult(1, 0, (), ()).complete
+    assert not stock_balances.RebuildResult(1, 0, (("a", "b"),), ()).complete
+    assert not stock_balances.RebuildResult(1, 0, (), (("a", "b", "InventoryError"),)).complete
+
+
+def test_the_receipt_section_holds_counts_only_the_side_file_is_private_and_a_write_failure_is_named(tmp_path) -> None:
+    import hashlib
+    import json
+    import stat
+
+    from erp_v2.importer import cli
+
+    src, dst = _world()
+    src.execute(sa.text("CREATE TABLE item (item_id TEXT, item_code TEXT)"))
+    src.execute(sa.text("INSERT INTO item VALUES (:i, 'ITEM-FIVE')"), {"i": I5})
+    maps = EnrolmentMaps(src, dst)
+    maps.get("stock_movement_basis")
+    receipt = tmp_path / "receipt.json"
+    section = cli._stock_history_receipt(maps, src, receipt, lines_made=False)
+    side = tmp_path / ("receipt.json" + cli.STOCK_HISTORY_FILE_SUFFIX)
+    assert stat.S_IMODE(side.stat().st_mode) == 0o600
+    assert section["side_file_sha256"] == hashlib.sha256(side.read_bytes()).hexdigest()
+    assert "ITEM-FIVE" in side.read_text() and "ITEM-FIVE" not in json.dumps(section, default=str)
+    assert I5 not in json.dumps(section, default=str) and _id(5) not in json.dumps(section, default=str)
+    assert section["named_lines_not_made"] == 2  # planned lines nobody made (no --mint): the run is incomplete
+    made = cli._stock_history_receipt(maps, src, receipt, lines_made=True)
+    assert made["named_lines_not_made"] == 0
+    failed = cli._stock_history_receipt(maps, src, tmp_path / "missing" / "receipt.json", lines_made=True)
+    assert failed["side_file_error"] == "FileNotFoundError"  # named: the run cannot be accepted
+    assert cli._stock_history_receipt(EnrolmentMaps(src, dst), src, receipt, lines_made=True) == {"ran": False}
