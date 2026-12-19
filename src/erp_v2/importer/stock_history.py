@@ -624,8 +624,12 @@ def _path_start(rows: Sequence[SourceMovement]) -> Decimal | None:
     ends = [level for level, n in balance.items() if n < 0]
     if len(begins) == 1 and len(ends) == 1 and _joined(rows, begins[0], ends[0]):
         return begins[0]
-    if rows and not begins and _unbroken(rows, rows[0].before, rows[-1].after):
-        return rows[0].before
+    if rows and not begins:
+        # a closed path can begin anywhere on it: name order and date order must agree on where
+        dated = sorted(rows, key=lambda m: (m.occurred_at or _EPOCH, m.name or ""))
+        at = rows[0].before
+        if _unbroken(rows, at, at) and _unbroken(dated, at, at):
+            return at
     return None
 
 
@@ -648,6 +652,10 @@ def _figure_is_proven(
         # the steps alone do not fix where the path starts and ends: the order must prove it, by name and by date
         dated = sorted(imported, key=lambda m: (m.occurred_at or _EPOCH, m.name or ""))
         proven = _unbroken(imported, ZERO, taken_over) and _unbroken(dated, ZERO, taken_over)
+        why = HOLD_ORDER_UNPROVEN
+    if proven and own and (taken_over == on_hand or any(_word(m) == "ADJUSTMENT" and is_count(m) for m in own)):
+        # the same for rows not recognised as ERPNext's: v1 writes its own one after the other, in creation order
+        proven = _unbroken(own, taken_over, on_hand)
         why = HOLD_ORDER_UNPROVEN
     if proven:
         return True, None, None
@@ -699,7 +707,7 @@ def _plan_history(
     start = (first.before or ZERO) if started and first is not None else ZERO
     # When the recorded steps of the imported rows fix where they begin, that is the stock the history started with
     # (review F1); only otherwise is the guess above kept.
-    path_start = _path_start([m for m in eligible if m.name is not None or m.voucher in ERPNEXT_VOUCHERS])
+    path_start = _path_start([m for m in eligible if m.name is not None or m.voucher in ERPNEXT_VOUCHERS] or eligible)
     if path_start is not None:
         start, started = path_start, path_start > 0
     opening_quantity = max(start, -lowest)

@@ -1406,3 +1406,67 @@ def test_f3_the_balances_failure_is_for_every_run_that_is_not_a_rehearsal() -> N
     assert cli._stock_balances_not_rebuilt(plan, "anything-else") == 1
     assert cli._stock_balances_not_rebuilt(None, "production") == 0
     assert cli._stock_balances_not_rebuilt(plan_of(), "production") == 0  # no stock movements in the run
+
+
+def _one(*rows, counted: datetime | None = None):
+    store = None if counted is None else {(ITEM, WH): counted}
+    return _only(plan_movements(rows, name_source="sync_entity", store_counts=store))
+
+
+def test_r5_the_names_must_prove_the_order_too_not_only_the_dates() -> None:
+    # real: 2 -> 0 -> 2. The names are right and the dates are swapped, so by date alone it reads 0 -> 2 -> 0.
+    history = _one(
+        mv(1, "ISSUE", 2, 2, 0, day=2, name="SLE-1"),
+        mv(2, "RECEIPT", 2, 0, 2, day=1, name="SLE-2"),
+    )
+    assert history.v1_on_hand == D(0) and history.hold_reason == stock_history.HOLD_ORDER_UNPROVEN
+
+
+def test_r5_a_count_settles_nothing_that_was_imported_after_it() -> None:
+    rows = (
+        mv(1, "RECEIPT", 10, 0, 10, day=1, name="SLE-1"),
+        mv(2, "RETURN", 3, 10, 7, day=4, name="SLE-2"),
+    )
+    assert _one(*rows, counted=_t(2)).needs_store_count  # counted before the return was imported
+    assert _one(*rows, counted=_t(5)).settled_by == "posted_count_line"
+
+
+def test_r5_v1s_own_backdated_rows_that_net_to_zero_stay_settled() -> None:
+    # v1 wrote the receipt first; the issue carries an earlier date. Creation order decides, so nothing is in doubt.
+    rows = (
+        mv(1, "RECEIPT", 2, 0, 2, day=5, created=_t(5)),
+        mv(2, "ISSUE", 2, 2, 0, day=3, created=_t(6)),
+    )
+    assert not _one(*rows).needs_store_count
+
+
+def test_r5_where_the_recorded_steps_begin() -> None:
+    def steps(*pairs, days=None):
+        days = days or range(1, len(pairs) + 1)
+        return [
+            mv(n, "RECEIPT" if a > b else "ISSUE", abs(a - b), b, a, day=d, name=f"SLE-{n}")
+            for n, ((b, a), d) in enumerate(zip(pairs, days, strict=True), start=1)
+        ]
+
+    start = stock_history._path_start
+    assert start(steps((10, 0), (0, 5), (5, 13))) == D(10) == start(steps((0, 5), (5, 13), (10, 0)))  # any order
+    assert start(steps((2, 0), (0, 2))) == D(2)  # a closed path: name and date order agree
+    assert start(steps((2, 0), (0, 2), days=(2, 1))) is None  # they disagree: it could begin at 2 or at 0
+    assert start(steps((0, 2), (5, 6), (6, 5))) is None  # two separate paths: nothing fixes the start
+    assert start(steps((0, 2), (1, 0), (2, 1))) is None  # closed, but not in the order of the names
+    assert start(steps((0, 2), (1, 0), (2, 1), days=(1, 3, 2))) is None  # the dates join, the names do not
+    assert start([]) is None
+
+
+def test_r5_rows_not_recognised_as_erpnexts_must_prove_where_they_begin() -> None:
+    # 2 -> 0 -> 2 with no name and an unknown voucher type: v1 shows 0 and refuses such an issue, so it was imported
+    strange = _one(
+        mv(1, "ISSUE", 2, 2, 0, day=1, voucher="Job Card"), mv(2, "RECEIPT", 2, 0, 2, day=2, voucher="Job Card")
+    )
+    assert strange.hold_reason == stock_history.HOLD_ORDER_UNPROVEN and strange.v2_end == D(2)
+    used_up = _one(
+        mv(1, "ISSUE", 10, 10, 0, day=1), mv(2, "RECEIPT", 5, 0, 5, day=2), mv(3, "RECEIPT", 8, 5, 13, day=3)
+    )
+    assert used_up.needs_store_count and used_up.v2_end == D(13) == used_up.movements_say
+    # v1's own rows that net to zero begin at v1's figure: settled
+    assert not _one(mv(1, "RECEIPT", 2, 0, 2, day=1), mv(2, "ISSUE", 2, 2, 0, day=2)).needs_store_count

@@ -668,9 +668,9 @@ ledger line changes.** Every movement lands or is listed by id once; nothing is 
   return, a count that disagrees, starting stock used up first, a missing row or a one-lot count all break the path. A
   held history gets **no cutover line**: v2 keeps the level the movements reach, never below zero. Where the recorded
   steps of the imported rows fix where they begin, that is the stock the history started with (an issue of 10 from 10,
-  then receipts of 5 and 8, lands at 13 while v1 shows 3); otherwise the start is guessed from the rows (only the part
-  of an
-  opening line above the stock the history started with is taken back). It is counted as
+  then receipts of 5 and 8, lands at 13 while v1 shows 3). When no row is recognised as imported, all rows are used. A
+  path that returns to its own start needs name order and date order to agree on where it begins. Otherwise the start is
+  guessed from the rows (only the part of an opening line above the stock the history started with is taken back). It is counted as
   `stock_history_needs_store_count`, one per history, a gate family a **rehearsal** can rule (scope `rehearsal`), and the
   receipt (also a dry run) gives `held_by_reason` (`lot_count`, `steps_do_not_join`, `order_unproven`, `count_not_final`)
   so the store's list can be sized. In a run whose purpose is not `rehearsal` it also keeps the census unproven
