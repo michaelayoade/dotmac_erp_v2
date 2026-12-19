@@ -855,7 +855,13 @@ WAVE4_PAIRINGS: Final[tuple[Pairing, ...]] = (
 
 WAVE56_PAIRINGS: Final[tuple[Pairing, ...]] = (
     # inventory (mod_inventory)
-    Pairing("mod_inventory.items", "public.item"),
+    Pairing(
+        "mod_inventory.items",
+        "public.item",
+        fk_rewrites={"costing_method": "item_costing_method_by_legacy"},
+        note="costing_method is a closed total map (importer/status_maps.py): the Starter service reads "
+        "CostingMethod(item.costing_method) on every receipt, issue and transfer",
+    ),
     Pairing("mod_inventory.warehouses", "public.warehouse"),
     Pairing(
         "mod_inventory.lots",
@@ -897,7 +903,15 @@ WAVE56_PAIRINGS: Final[tuple[Pairing, ...]] = (
         "GENERATED: rebuildable projection from movements (parity-checked, never imported)",
     ),
     # projects (mod_projects)
-    Pairing("mod_projects.projects", "public.project"),
+    Pairing(
+        "mod_projects.projects",
+        "public.project",
+        renames={"starts_at": "start_date", "due_at": "end_date"},
+        fk_rewrites={"status": "project_status_by_legacy", "priority": "project_priority_by_legacy"},
+        note="status/priority are closed total maps (importer/status_maps.py); start_date/end_date land as starts_at/"
+        "due_at (a date becomes midnight in the destination session time zone). completed_at stays NULL: v1 holds no "
+        "completion time, and end_date is the planned end",
+    ),
     Pairing(
         "mod_projects.project_templates",
         "public.project_template",
@@ -936,7 +950,13 @@ WAVE56_PAIRINGS: Final[tuple[Pairing, ...]] = (
         "GENERATED/split from legacy task rows at rehearsal",
     ),
     # ticketing (mod_tkt, tenant plane)
-    Pairing("mod_tkt.tickets", "public.ticket"),
+    Pairing(
+        "mod_tkt.tickets",
+        "public.ticket",
+        fk_rewrites={"status": "ticket_status_by_legacy", "priority": "ticket_priority_by_legacy"},
+        note="status/priority are closed total maps (importer/status_maps.py); REPLIED -> waiting_on_customer is the "
+        "plan's inferred ruling",
+    ),
     Pairing(
         "mod_tkt.ticket_comments",
         "public.ticket_comment",

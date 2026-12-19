@@ -17,8 +17,9 @@ gets a disposition and every table the run touched gets two independent proofs:
 
   The destination is counted by its own queries, so a wrong ``written`` cannot prove itself.
 
-``proven`` is true only on an apply where every check holds, no count was unreadable and no non-empty table is
-ambiguous. A non-empty table that no spec reads is not "dispositioned" by its name: it is listed and becomes a gate
+``proven`` is true only on an apply where every check holds, no count was unreadable, no non-empty table is
+ambiguous and no landed value is one the owning module's code cannot read (``landed_vocabulary``).
+A non-empty table that no spec reads is not "dispositioned" by its name: it is listed and becomes a gate
 family that needs a ruling (see ``build_table_census``), so ``accepted`` is stricter than ``proven``.
 A dry run reports the same numbers but is never proven: its ``written`` is derived, not measured.
 
@@ -66,9 +67,10 @@ SUPERSEDED_DISPOSITION: Final = "superseded"
 SUPERSEDED_FAMILY_CODE: Final = "table_superseded"
 SUPERSEDED_ORPHAN_CODE: Final = "superseded_orphan_rows"
 SUPERSEDED_ORPHAN_UNREADABLE_CODE: Final = "superseded_orphan_count_unreadable"
-# superseded table -> (its person-id column, extra filter): orphan = a row whose id is not in `people`.
+# superseded table -> (its person-id column, extra filter): orphan = a row whose id is not in `people`. No party-type
+# filter (review of #117, Addendum 1 N-1): an organisation party has no person behind it either, so it is named.
 _SUPERSEDED_KEYS: Final[Mapping[str, tuple[str, str]]] = {
-    "parties": ("id", "x.party_type = 'person'"),
+    "parties": ("id", "1 = 1"),
     "party_persons": ("party_id", "1 = 1"),
 }
 
@@ -395,6 +397,7 @@ def build_table_census(
     mint_steps: Sequence[Mapping[str, Any]] = (),
     assumptions: Sequence[Mapping[str, Any]] = (),
     superseded_orphans: Mapping[str, int | None] | None = None,
+    landed_values: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The receipt's ``table_census`` section.
 
@@ -479,6 +482,11 @@ def build_table_census(
                 "balanced": balanced,
             }
         )
+    # The landed-value check (plan F-1): a landed word the owning module cannot read is never `proven`, and it cannot
+    # be ruled away. A run that did not take the check at all cannot prove either.
+    landed_unreadable = sorted((landed_values or {}).get("unreadable", ()))
+    landed_unavailable = sorted((landed_values or {}).get("unavailable", ()))
+    landed_not_run = landed_values is None
     check1_failures = [f"{e['source_table']} -> {e['destination_table']}" for e in entries if not e["check1_balanced"]]
     disagree = [f"{e['source_table']} -> {e['destination_table']}" for e in entries if not e["snapshot_count_agrees"]]
     proven = (
@@ -490,6 +498,9 @@ def build_table_census(
         and not ambiguous_tables
         and not unreadable
         and not unresolved_mint_tables
+        and not landed_unreadable
+        and not landed_unavailable
+        and not landed_not_run
         and destination_before is not None
         and destination_after is not None
     )
@@ -515,6 +526,8 @@ def build_table_census(
         # Values the importer chose where v1 holds none (counts only). Each is a gate family that needs a ruling.
         "assumptions": [dict(a) for a in sorted(assumptions, key=lambda a: (a["source_table"], a["code"]))],
         "destination_tables": destination_rows,
+        # Per vocabulary column: rows and distinct words the owning module cannot read (counts only, never the word).
+        "landed_values": [dict(c) for c in (landed_values or {}).get("checked", ())],
         "failures": {
             "check1_unbalanced": check1_failures,
             "snapshot_count_disagrees": disagree,
@@ -522,6 +535,9 @@ def build_table_census(
             "ambiguous_non_empty_tables": ambiguous_tables,
             "unreadable_counts": sorted(unreadable),
             "unresolved_mint_tables": sorted(unresolved_mint_tables),
+            "landed_values_unreadable": landed_unreadable,
+            "landed_values_check_unavailable": landed_unavailable,
+            "landed_values_check_not_run": landed_not_run,
             "dry_run_never_proven": not apply,
         },
     }

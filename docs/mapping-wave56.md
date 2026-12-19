@@ -5,6 +5,7 @@ legacy census and released module models. Same reading rules as mapping-wave2.md
 
 ## public.item -> mod_inventory.items
 - executable: True; mapped: 13; missing: none
+- costing_method goes through the closed map `item_costing_method_by_legacy` (importer fix 5)
 - residue (28): average_cost, barcode, category_id, cogs_account_id, default_supplier_id, inventory_account_id, is_purchaseable, is_saleable, is_taxable, item_type, last_purchase_cost, lead_time_days, list_price, manufacturer_part_number, maximum_stock, minimum_stock, purchase_uom, reorder_point, reorder_quantity, revenue_account_id, sales_uom, tax_code_id, track_inventory, track_serial_numbers ...
 
 ## public.warehouse -> mod_inventory.warehouses
@@ -40,8 +41,9 @@ legacy census and released module models. Same reading rules as mapping-wave2.md
 - residue (7): estimated_costs_to_complete, estimated_selling_costs, estimated_selling_price, fiscal_period_id, functional_currency_amount, uom, write_down_journal_entry_id
 
 ## public.project -> mod_projects.projects
-- executable: True; mapped: 9; missing: none
-- residue (15): actual_cost, budget_amount, budget_currency_code, business_unit_id, cost_center_id, customer_id, end_date, estimated_cost, is_capitalizable, percent_complete, project_manager_user_id, project_template_id, project_type, segment_id, start_date
+- executable: True; mapped: 11 (start_date -> starts_at, end_date -> due_at, added by importer fix 5); missing: none
+- status and priority go through the closed maps `project_status_by_legacy` / `project_priority_by_legacy`
+- residue (13): actual_cost, budget_amount, budget_currency_code, business_unit_id, cost_center_id, customer_id, estimated_cost, is_capitalizable, percent_complete, project_manager_user_id, project_template_id, project_type, segment_id
 
 ## public.project_template -> mod_projects.project_templates
 - executable: True; mapped: 5; missing: none
@@ -61,6 +63,7 @@ legacy census and released module models. Same reading rules as mapping-wave2.md
 
 ## public.ticket -> mod_tkt.tickets
 - executable: True; mapped: 10; missing: none
+- status and priority go through the closed maps `ticket_status_by_legacy` / `ticket_priority_by_legacy` (importer fix 5)
 - residue (12): category_id, contact_address, contact_email, contact_phone, customer_id, opening_date, project_id, raised_by_email, raised_by_id, resolution, resolution_date, team_id
 
 ## public.ticket_comment -> mod_tkt.ticket_comments

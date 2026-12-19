@@ -72,6 +72,7 @@ from erp_v2.importer.history_cutoff import (
     write_private_json,
 )
 from erp_v2.importer.history_cutoff import bind as history_cutoff_bind
+from erp_v2.importer.landed_vocabulary import check_landed_values
 from erp_v2.importer.ledger_complete import (
     allowlisted_journal_keys,
     exceptions_sha256,
@@ -1100,6 +1101,7 @@ def _load_allowed_rejections(args: argparse.Namespace, manifest: SnapshotManifes
             snapshot_sha256=manifest.snapshot_sha256,
             candidate_revision=manifest.candidate_revision,
             history_cutoff=_cutoff_text(args),
+            purpose=manifest.purpose,
         )
     except gate.AllowListError as exc:
         raise CliRefusal(f"allowed_rejections_refused: {exc}; nothing written") from exc
@@ -1311,6 +1313,11 @@ def cmd_execute(args: argparse.Namespace) -> int:
             destination_after = table_census.destination_counts(dest_conn, dest_tables, census_names, census_tenant)
         except Exception:
             destination_after = None  # the census then cannot prove
+        # Landed-value check (plan F-1): a landed word the owning module cannot read keeps the census unproven.
+        try:
+            landed_values: dict[str, object] | None = check_landed_values(dest_conn, dest_tables, census_tenant)
+        except Exception:
+            landed_values = None  # not taken: the census then cannot prove
         # Lifecycle staging: fiscal periods / journals / payables
         # documents were inserted at their module-mandated initial
         # status; walk them to legacy final states now that every
@@ -1399,6 +1406,7 @@ def cmd_execute(args: argparse.Namespace) -> int:
                 enrolment.assumptions(), (*result.mints, *post_mints), snapshot
             ),
             superseded_orphans=superseded_orphans,
+            landed_values=landed_values,
         )
         gate_families = gate.collect_families(attributed, census_section)
         gate_section = gate.evaluate(
@@ -1409,6 +1417,7 @@ def cmd_execute(args: argparse.Namespace) -> int:
             snapshot_sha256=manifest.snapshot_sha256,
             candidate_revision=manifest.candidate_revision,
             history_cutoff=run_cutoff,
+            purpose=manifest.purpose,
         )
         candidate_error: str | None = None
         candidate_sha: str | None = None
@@ -1422,6 +1431,7 @@ def cmd_execute(args: argparse.Namespace) -> int:
                     candidate_revision=manifest.candidate_revision,
                     history_cutoff=run_cutoff,
                     census=census_section,
+                    purpose=manifest.purpose,
                 ),
             )
         except OSError as exc:
@@ -1441,6 +1451,7 @@ def cmd_execute(args: argparse.Namespace) -> int:
             "supplied": allow_list is not None,
             "list_sha256": allow_list.file_sha256 if allow_list is not None else None,
             "mode": run_mode,
+            "purpose": manifest.purpose,
             "passed": False,
             "entries_matched": 0,
             "families_actual": [],

@@ -59,7 +59,15 @@ def _run(extra_skipped: int = 0):
     return gate.collect_families(attributed, census), census
 
 
-def _entry(code=SUPERSEDED, keys=LOSERS, *, column="supplier_invoice_number", rule="exact", ruling="register v3244 D1"):
+def _entry(
+    code=SUPERSEDED,
+    keys=LOSERS,
+    *,
+    column="supplier_invoice_number",
+    rule="exact",
+    ruling="register v3244 D1",
+    scope="production",
+):
     out: dict[str, Any] = {
         "source_table": SRC,
         "destination_table": DST,
@@ -68,16 +76,20 @@ def _entry(code=SUPERSEDED, keys=LOSERS, *, column="supplier_invoice_number", ru
         "rule": rule,
         "count": len(keys),
         "ruling": ruling,
+        "scope": scope,
     }
     if rule == "exact":
         out["keys_sha256"] = gate.keys_digest(keys)
     return out
 
 
-def _document(*families, mode="apply", snapshot=SNAP, revision=REV, history_cutoff=None, excluded=()) -> dict[str, Any]:
+def _document(
+    *families, mode="apply", purpose="production", snapshot=SNAP, revision=REV, history_cutoff=None, excluded=()
+) -> dict[str, Any]:
     return {
-        "version": 1,
+        "version": 2,
         "mode": mode,
+        "purpose": purpose,
         "snapshot_sha256": snapshot,
         "candidate_revision": revision,
         "history_cutoff": history_cutoff,
@@ -101,6 +113,7 @@ def _evaluate(allow, actual=None, census=None, **kwargs):
         snapshot_sha256=kwargs.pop("snapshot_sha256", SNAP),
         candidate_revision=kwargs.pop("candidate_revision", REV),
         history_cutoff=kwargs.pop("history_cutoff", None),
+        purpose=kwargs.pop("purpose", "production"),
     )
 
 
@@ -131,7 +144,7 @@ def test_a_well_formed_list_parses_and_remembers_its_own_sha() -> None:
 @pytest.mark.parametrize(
     "mutate",
     [
-        lambda d: d.update(version=2),
+        lambda d: d.update(version=1),  # the pre-scope format is refused, not read
         lambda d: d.update(mode="rehearsal"),
         lambda d: d.update(snapshot_sha256=""),
         lambda d: d.pop("candidate_revision"),
@@ -157,6 +170,14 @@ def test_a_well_formed_list_parses_and_remembers_its_own_sha() -> None:
         lambda d: d["families"][0].update(ruling=""),  # an entry without a ruling fails validation
         lambda d: d["families"][0].update(ruling="  "),
         lambda d: d["families"][0].pop("ruling"),
+        lambda d: d["families"][0].pop("scope"),  # F-3: every entry states its scope
+        lambda d: d["families"][0].update(scope=""),
+        lambda d: d["families"][0].update(scope="permanent"),  # only rehearsal or production
+        lambda d: d["families"][0].update(scope=None),
+        lambda d: d.pop("purpose"),
+        lambda d: d.update(purpose="staging"),
+        lambda d: d.update(purpose=None),
+        lambda d: d.update(purpose="production") or d["families"][0].update(scope="rehearsal"),
         lambda d: d["families"][0].update(count=0),
         lambda d: d["families"][0].update(count=True),
         lambda d: d["families"][0].update(count="5"),
@@ -173,6 +194,36 @@ def test_a_malformed_list_is_refused(mutate) -> None:
     mutate(document)
     with pytest.raises(gate.AllowListError):
         _parse(document)
+
+
+def test_a_rehearsal_list_may_hold_both_scopes_and_remembers_them() -> None:
+    allow = _parse(
+        _document(
+            _entry(scope="rehearsal"), _entry(CHECK, BAD_TOTALS, column="*", scope="production"), purpose="rehearsal"
+        )
+    )
+    assert allow.purpose == "rehearsal" and [f.scope for f in allow.families] == ["rehearsal", "production"]
+    gate.check_binding(allow, mode="apply", snapshot_sha256=SNAP, candidate_revision=REV, purpose="rehearsal")
+
+
+def test_a_production_run_refuses_a_rehearsal_entry_before_writing() -> None:
+    # A rehearsal-purpose list (the only kind that may hold a rehearsal entry) offered to a production run.
+    allow = _parse(_document(_entry(scope="rehearsal"), purpose="rehearsal"))
+    with pytest.raises(gate.AllowListError, match="purpose"):
+        gate.check_binding(allow, mode="apply", snapshot_sha256=SNAP, candidate_revision=REV, purpose="production")
+    # Even a list that claims production cannot be built with one (parse refuses it) ...
+    with pytest.raises(gate.AllowListError, match="rehearsal-scope"):
+        _parse(_document(_entry(scope="rehearsal"), purpose="production"))
+    # ... and if a list object reached the check with one, the check names the count and refuses
+    sneaked = replace(_good_list(), families=(replace(_good_list().families[0], scope="rehearsal"),))
+    with pytest.raises(gate.AllowListError, match=r"rehearsal-only entries \(1 found\)"):
+        gate.check_binding(sneaked, mode="apply", snapshot_sha256=SNAP, candidate_revision=REV, purpose="production")
+    # the evaluation itself also stops on it (defence in depth) and on a run that declared nothing
+    result = _evaluate(sneaked)
+    assert "rehearsal_scope_in_non_rehearsal_run" in {v["kind"] for v in result["violations"]}
+    undeclared = _evaluate(_good_list(), purpose=None)
+    assert {"run_purpose_undeclared", "binding_purpose"} <= {v["kind"] for v in undeclared["violations"]}
+    assert result["passed"] is False and undeclared["passed"] is False
 
 
 def test_a_wildcard_column_cannot_be_mixed_with_a_named_column() -> None:
@@ -202,12 +253,23 @@ def test_load_allow_list_reads_a_file_and_refuses_a_directory(tmp_path: Path) ->
 
 def test_binding_to_snapshot_revision_and_mode_is_checked_before_any_write() -> None:
     allow = _good_list()
-    gate.check_binding(allow, mode="apply", snapshot_sha256=SNAP, candidate_revision=REV)
+    gate.check_binding(allow, mode="apply", snapshot_sha256=SNAP, candidate_revision=REV, purpose="production")
     for kwargs in (
-        {"mode": "dry_run", "snapshot_sha256": SNAP, "candidate_revision": REV},
-        {"mode": "apply", "snapshot_sha256": "b" * 64, "candidate_revision": REV},
-        {"mode": "apply", "snapshot_sha256": SNAP, "candidate_revision": "other"},
-        {"mode": "apply", "snapshot_sha256": SNAP, "candidate_revision": REV, "history_cutoff": "2025-12-31"},
+        {"mode": "dry_run", "snapshot_sha256": SNAP, "candidate_revision": REV, "purpose": "production"},
+        {"mode": "apply", "snapshot_sha256": "b" * 64, "candidate_revision": REV, "purpose": "production"},
+        {"mode": "apply", "snapshot_sha256": SNAP, "candidate_revision": "other", "purpose": "production"},
+        {
+            "mode": "apply",
+            "snapshot_sha256": SNAP,
+            "candidate_revision": REV,
+            "history_cutoff": "2025-12-31",
+            "purpose": "production",
+        },
+        # F-3: another purpose, and a run that does not declare one, are both refused before any write
+        {"mode": "apply", "snapshot_sha256": SNAP, "candidate_revision": REV, "purpose": "rehearsal"},
+        {"mode": "apply", "snapshot_sha256": SNAP, "candidate_revision": REV, "purpose": None},
+        {"mode": "apply", "snapshot_sha256": SNAP, "candidate_revision": REV},
+        {"mode": "apply", "snapshot_sha256": SNAP, "candidate_revision": REV, "purpose": "prod"},
     ):
         with pytest.raises(gate.AllowListError):
             gate.check_binding(allow, **kwargs)
@@ -297,6 +359,7 @@ def test_all_source_rows_needs_every_source_row_to_be_refused() -> None:
         "rule": "all_source_rows",
         "count": 8,
         "ruling": "register v3250 policy",
+        "scope": "production",
     }
     allow = _parse(_document(entry))
     census = {"entries": [{"source_table": "main.payment", "destination_table": "mod_p.payments", "source_rows": 8}]}
@@ -316,6 +379,7 @@ def test_a_skipped_spec_with_rows_must_be_listed_all_source_rows() -> None:
         "rule": "all_source_rows",
         "count": 7,
         "ruling": "register v3250 attachments excluded",
+        "scope": "production",
     }
     allow = _parse(_document(_entry(), _entry(CHECK, BAD_TOTALS, column="*"), listed))
     assert _evaluate(allow, run, census)["passed"] is True
@@ -367,19 +431,34 @@ def test_unread_tables_missing_sources_and_mint_steps_each_need_a_ruling() -> No
             "rule": "all_source_rows",
             "count": f.count,
             "ruling": "register v3250 out of scope",
+            "scope": "production",
         }
         for (src, _dst, _col, code), f in families.items()
     ]
     allow = _parse(_document(*entries))
-    assert gate.evaluate(allow, families, census, mode="apply", snapshot_sha256=SNAP, candidate_revision=REV)["passed"]
+    assert gate.evaluate(
+        allow, families, census, mode="apply", snapshot_sha256=SNAP, candidate_revision=REV, purpose="production"
+    )["passed"]
     # without the rulings the same run cannot pass, and a changed count stops
     none = gate.evaluate(
-        _parse(_document()), families, census, mode="apply", snapshot_sha256=SNAP, candidate_revision=REV
+        _parse(_document()),
+        families,
+        census,
+        mode="apply",
+        snapshot_sha256=SNAP,
+        candidate_revision=REV,
+        purpose="production",
     )
     assert none["passed"] is False and len(none["violations"]) == len(families)
     entries[0]["count"] += 1
     changed = gate.evaluate(
-        _parse(_document(*entries)), families, census, mode="apply", snapshot_sha256=SNAP, candidate_revision=REV
+        _parse(_document(*entries)),
+        families,
+        census,
+        mode="apply",
+        snapshot_sha256=SNAP,
+        candidate_revision=REV,
+        purpose="production",
     )
     assert [v["kind"] for v in changed["violations"]] == ["count_mismatch"]
 
@@ -411,14 +490,27 @@ def test_an_assumption_is_a_count_only_family_that_needs_a_ruling() -> None:
         "rule": "all_source_rows",
         "count": 1107,
         "ruling": "register v3250 M2",
+        "scope": "production",
     }
     ruled = gate.evaluate(
-        _parse(_document(entry)), families, census, mode="apply", snapshot_sha256=SNAP, candidate_revision=REV
+        _parse(_document(entry)),
+        families,
+        census,
+        mode="apply",
+        snapshot_sha256=SNAP,
+        candidate_revision=REV,
+        purpose="production",
     )
     assert ruled["passed"] is True
     # unruled, it stops; a different count stops (the assumption changed: the list is rebuilt, never edited)
     unruled = gate.evaluate(
-        _parse(_document()), families, census, mode="apply", snapshot_sha256=SNAP, candidate_revision=REV
+        _parse(_document()),
+        families,
+        census,
+        mode="apply",
+        snapshot_sha256=SNAP,
+        candidate_revision=REV,
+        purpose="production",
     )
     assert [(v["kind"], v["code"]) for v in unruled["violations"]] == [
         ("unlisted_family", "assumption:asset_condition_assumed_good")
@@ -430,10 +522,13 @@ def test_an_assumption_is_a_count_only_family_that_needs_a_ruling() -> None:
         mode="apply",
         snapshot_sha256=SNAP,
         candidate_revision=REV,
+        purpose="production",
     )
     assert [v["kind"] for v in changed["violations"]] == ["count_mismatch"]
     # the candidate list for review names it too, with no ruling
-    candidate = gate.candidate_list(families, mode="apply", snapshot_sha256=SNAP, candidate_revision=REV)
+    candidate = gate.candidate_list(
+        families, mode="apply", snapshot_sha256=SNAP, candidate_revision=REV, purpose="production"
+    )
     assert [(f["code"], f["rule"], f["ruling"]) for f in candidate["families"]] == [
         ("assumption:asset_condition_assumed_good", "all_source_rows", "")
     ]
@@ -457,7 +552,13 @@ def test_a_superseded_table_and_its_orphan_rows_are_gate_families() -> None:
         ("public.other", "superseded_orphan_count_unreadable"): 1,
     }
     unruled = gate.evaluate(
-        _parse(_document()), families, census, mode="apply", snapshot_sha256=SNAP, candidate_revision=REV
+        _parse(_document()),
+        families,
+        census,
+        mode="apply",
+        snapshot_sha256=SNAP,
+        candidate_revision=REV,
+        purpose="production",
     )
     assert unruled["passed"] is False and len(unruled["violations"]) == len(found)
 
@@ -481,7 +582,13 @@ def test_the_excluded_counts_and_the_history_cutoff_are_part_of_the_binding() ->
     )
     assert [v["kind"] for v in unlisted["violations"]] == ["excluded_mismatch"]
     candidate = gate.candidate_list(
-        run, mode="apply", snapshot_sha256=SNAP, candidate_revision=REV, history_cutoff="2025-12-31", census=census
+        run,
+        mode="apply",
+        snapshot_sha256=SNAP,
+        candidate_revision=REV,
+        purpose="production",
+        history_cutoff="2025-12-31",
+        census=census,
     )
     assert candidate["history_cutoff"] == "2025-12-31"
     assert candidate["excluded"] == [dict(pair, sub_origin=0, history_cutoff=8, straddle=1, unbalanced_unit=0)]
@@ -489,7 +596,9 @@ def test_the_excluded_counts_and_the_history_cutoff_are_part_of_the_binding() ->
 
 def test_the_candidate_list_is_a_review_draft_that_cannot_be_used_as_is() -> None:
     run, census = _run(extra_skipped=7)
-    candidate = gate.candidate_list(run, mode="apply", snapshot_sha256=SNAP, candidate_revision=REV)
+    candidate = gate.candidate_list(
+        run, mode="apply", snapshot_sha256=SNAP, candidate_revision=REV, purpose="production"
+    )
     assert candidate["mode"] == "apply" and candidate["snapshot_sha256"] == SNAP
     assert {f["ruling"] for f in candidate["families"]} == {""}
     rules = {f["code"]: f["rule"] for f in candidate["families"]}
@@ -498,6 +607,7 @@ def test_the_candidate_list_is_a_review_draft_that_cannot_be_used_as_is() -> Non
         _parse(candidate)
     for family in candidate["families"]:  # once every entry is tied to a ruling it is exactly the list that passes
         family["ruling"] = "register v3244 D1"
+        family["scope"] = "production"
     assert _evaluate(_parse(candidate), run, census)["passed"] is True
     assert "inv-001" not in json.dumps(candidate)
 
@@ -505,19 +615,18 @@ def test_the_candidate_list_is_a_review_draft_that_cannot_be_used_as_is() -> Non
 # --- the CLI (SQLite stand-ins, as in test_importer_cli) --------------------------------------------------------------
 
 
-def _manifest(tmp_path: Path) -> Path:
+def _manifest(tmp_path: Path, purpose: str | None = "production") -> Path:
     path = tmp_path / "manifest.json"
-    path.write_text(
-        json.dumps(
-            {
-                "snapshot_sha256": SNAP,
-                "source_database": "legacy_snapshot_20261108",
-                "destination_database": "erp_v2_candidate",
-                "candidate_revision": REV,
-                "tenant_extent": ["11111111-1111-1111-1111-111111111111"],
-            }
-        )
-    )
+    document: dict[str, Any] = {
+        "snapshot_sha256": SNAP,
+        "source_database": "legacy_snapshot_20261108",
+        "destination_database": "erp_v2_candidate",
+        "candidate_revision": REV,
+        "tenant_extent": ["11111111-1111-1111-1111-111111111111"],
+    }
+    if purpose is not None:
+        document["purpose"] = purpose
+    path.write_text(json.dumps(document))
     return path
 
 
@@ -544,11 +653,15 @@ def populated_payment_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("ERP_IMPORT_APPROVED", "1")
     monkeypatch.setenv("ERP_IMPORT_APPLY_OK", "1")
 
-    def run(*extra: str, name: str = "r.json") -> tuple[int, dict[str, Any] | None, Path]:
+    def run(
+        *extra: str, name: str = "r.json", purpose: str | None = "production"
+    ) -> tuple[int, dict[str, Any] | None, Path]:
         monkeypatch.setenv("LEGACY_DATABASE_URL", source_url)  # the CLI takes (and removes) both on each run
         monkeypatch.setenv("MIGRATION_DATABASE_URL", dest_url)
         receipt = tmp_path / name
-        code = main(["execute", "--manifest", str(_manifest(tmp_path)), "--receipt", str(receipt), "--apply", *extra])
+        code = main(
+            ["execute", "--manifest", str(_manifest(tmp_path, purpose)), "--receipt", str(receipt), "--apply", *extra]
+        )
         return code, (json.loads(receipt.read_text()) if receipt.exists() else None), receipt
 
     return run
@@ -579,6 +692,7 @@ def test_cli_with_the_reviewed_list_passes_the_gate_and_a_changed_list_exits_4(p
     candidate = json.loads(path.with_name(path.name + ".allowed-rejections.candidate.json").read_text())
     for family in candidate["families"]:
         family["ruling"] = "register v3250 policy refusal"
+        family["scope"] = "production"
     listed = tmp_path / "allowed.json"
     listed.write_text(json.dumps(candidate))
     digest = hashlib.sha256(listed.read_bytes()).hexdigest()
@@ -605,6 +719,7 @@ def test_cli_refuses_a_wrong_sha_a_lone_flag_and_an_unbound_list_before_writing(
     candidate = json.loads(path.with_name(path.name + ".allowed-rejections.candidate.json").read_text())
     for family in candidate["families"]:
         family["ruling"] = "register v3250 policy refusal"
+        family["scope"] = "production"
     listed = tmp_path / "allowed.json"
     listed.write_text(json.dumps(candidate))
     digest = hashlib.sha256(listed.read_bytes()).hexdigest()
@@ -622,6 +737,64 @@ def test_cli_refuses_a_wrong_sha_a_lone_flag_and_an_unbound_list_before_writing(
         "--allowed-rejections", str(listed), "--allowed-rejections-sha256", digest, name="unbound.json"
     )
     assert code == 2 and receipt is None
+
+
+def test_cli_refuses_a_list_when_the_run_declares_no_purpose_or_production_with_a_rehearsal_list(
+    populated_payment_run, tmp_path
+):
+    _code, receipt, path = populated_payment_run(purpose="rehearsal")
+    assert receipt is not None and receipt["manifest"]["purpose"] == "rehearsal"
+    assert receipt["rejection_gate"]["purpose"] == "rehearsal"
+    candidate = json.loads(path.with_name(path.name + ".allowed-rejections.candidate.json").read_text())
+    assert candidate["purpose"] == "rehearsal" and {f["scope"] for f in candidate["families"]} == {""}
+    with pytest.raises(gate.AllowListError, match="scope"):
+        gate.parse_allow_list(
+            json.dumps(candidate).encode(), expected_sha256=hashlib.sha256(json.dumps(candidate).encode()).hexdigest()
+        )
+    for family in candidate["families"]:
+        family["ruling"] = "register v3250 policy refusal"
+        family["scope"] = "rehearsal"
+    listed = tmp_path / "allowed.json"
+    listed.write_text(json.dumps(candidate))
+    digest = hashlib.sha256(listed.read_bytes()).hexdigest()
+    flags = ("--allowed-rejections", str(listed), "--allowed-rejections-sha256", digest)
+
+    code, receipt, _ = populated_payment_run(
+        *flags, name="ok.json", purpose="rehearsal"
+    )  # the rehearsal run may use it
+    assert code == 5 and receipt is not None and receipt["rejection_gate"]["passed"] is True
+    # no declared purpose: refused before any write, whatever the list says
+    code, receipt, _ = populated_payment_run(*flags, name="none.json", purpose=None)
+    assert code == 2 and receipt is None
+    # a production run with a rehearsal-purpose list: refused before any write
+    code, receipt, _ = populated_payment_run(*flags, name="prod.json", purpose="production")
+    assert code == 2 and receipt is None
+    # a production list that holds a rehearsal entry cannot exist; the same entries rewritten as production pass
+    candidate["purpose"] = "production"
+    listed.write_text(json.dumps(candidate))
+    digest = hashlib.sha256(listed.read_bytes()).hexdigest()
+    code, receipt, _ = populated_payment_run(
+        "--allowed-rejections",
+        str(listed),
+        "--allowed-rejections-sha256",
+        digest,
+        name="mixed.json",
+        purpose="production",
+    )
+    assert code == 2 and receipt is None
+    for family in candidate["families"]:
+        family["scope"] = "production"
+    listed.write_text(json.dumps(candidate))
+    digest = hashlib.sha256(listed.read_bytes()).hexdigest()
+    code, receipt, _ = populated_payment_run(
+        "--allowed-rejections",
+        str(listed),
+        "--allowed-rejections-sha256",
+        digest,
+        name="prod2.json",
+        purpose="production",
+    )
+    assert code == 5 and receipt is not None and receipt["rejection_gate"]["passed"] is True
 
 
 # --- reaching `proven` and `accepted` through the real command (SQLite stand-ins) ------------------------------------
@@ -708,6 +881,7 @@ def _unread(table: str, count: int, code: str = "table_not_imported:unnamed") ->
         "rule": "all_source_rows",
         "count": count,
         "ruling": "register v3250 out of scope",
+        "scope": "production",
     }
 
 
@@ -845,6 +1019,7 @@ def test_a_minted_vehicle_register_entry_needs_a_ruling_before_the_run_is_accept
             "rule": "all_source_rows",
             "count": count,
             "ruling": "register v3250 M3",
+            "scope": "production",
         }
 
     code, receipt = clean_run(ruled("vehicle_asset_condition_assumed_good", 23), ruled("vehicle_asset_minted", 23))
@@ -894,6 +1069,7 @@ def test_a_list_bound_to_the_normalised_cutoff_matches_a_spaced_flag(populated_p
     candidate = json.loads(path.with_name(path.name + ".allowed-rejections.candidate.json").read_text())
     for family in candidate["families"]:
         family["ruling"] = "register v3250 policy refusal"
+        family["scope"] = "production"
     listed = tmp_path / "allowed.json"
     listed.write_text(json.dumps(candidate))
     digest = hashlib.sha256(listed.read_bytes()).hexdigest()

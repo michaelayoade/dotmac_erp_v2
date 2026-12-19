@@ -41,6 +41,8 @@ def _census(reports, **kwargs):
     kwargs.setdefault("named_tables", {})
     kwargs.setdefault("destination_before", {DST: 0})
     kwargs.setdefault("destination_after", {DST: 3})
+    # The landed-value check (importer fix 5) was taken and found nothing; its own tests are in test_importer_fix5_units
+    kwargs.setdefault("landed_values", {"checked": [], "unreadable": [], "unavailable": []})
     return census.build_table_census(reports=reports, **kwargs)
 
 
@@ -550,7 +552,8 @@ def test_superseded_orphans_counts_party_rows_without_a_person() -> None:
         census.SUPERSEDED_TABLES = {"main.parties": "x", "main.party_persons": "x"}  # type: ignore[misc]
         snapshot = {"main.parties": 3, "main.party_persons": 2, "main.people": 1}
         with engine.connect() as c:
-            assert census.superseded_orphans(c, snapshot) == {"main.parties": 1, "main.party_persons": 1}
+            # Addendum 1 N-1: no party-type filter, so the organisation party `o1` is an orphan too
+            assert census.superseded_orphans(c, snapshot) == {"main.parties": 2, "main.party_persons": 1}
             assert census.superseded_orphans(c, {"main.parties": 3, "main.party_persons": 2}) == {
                 "main.parties": None,
                 "main.party_persons": None,

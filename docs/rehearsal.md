@@ -545,9 +545,10 @@ approved list and its gate were approved with "Go: build the three PRs" (registe
   refused, has blockers or deliberately excluded Sub-origin rows (`mint_steps`; codes `mint_refused`, `mint_blocked`,
   `mint_excluded_sub_origin` plus `:<step>`) are gate families too.
 - **Allowed rejections.** `--allowed-rejections FILE --allowed-rejections-sha256 SHA` (both or neither; the go quotes
-  the sha). JSON `{version: 1, mode, snapshot_sha256, candidate_revision, history_cutoff, excluded: [...], families:
+  the sha). JSON `{version: 2, mode, purpose, snapshot_sha256, candidate_revision, history_cutoff, excluded: [...], families:
   [...]}`. A family is `{source_table, destination_table, column ("*" = any), code, rule, count, keys_sha256,
-  ruling}`; the ruling must read `register v<number> ...`. Rule `exact`: distinct row count and sha256 of the sorted
+  ruling, scope}`; the ruling must read `register v<number> ...` and the scope is `rehearsal` or `production`
+  (importer fix 5; see below). Rule `exact`: distinct row count and sha256 of the sorted
   keys must equal the entry. Rule `all_source_rows`: for a policy refusal, the count must equal every source row of the
   table; for a count-only family (skipped spec, unread table, missing source, mint step) the count must equal the
   entry (no digest). `excluded` lists, per pair, the non-zero excluded counts by kind, and `history_cutoff` the run's
@@ -564,3 +565,22 @@ approved list and its gate were approved with "Go: build the three PRs" (registe
 - Every run writes `<receipt>.allowed-rejections.candidate.json` (mode 600, rulings blank, so it cannot be used as is)
   for review. Production sequence: final extract into a scratch database first, compare with the last approved list,
   approve differences and the list's sha256, then the real apply must match exactly.
+
+### Importer fix 5: list scope, run purpose and the landed-value check
+
+- **Scope and purpose (format version 2).** Every list entry carries `scope`: `rehearsal` (the ruling holds only for a
+  rehearsal) or `production` (a permanent ruling). The list carries `purpose` (`rehearsal` or `production`); a
+  `production` list cannot hold a `rehearsal` entry. The run declares its own purpose in the snapshot manifest
+  (`"purpose": "rehearsal" | "production"`). With a list, a manifest that declares none is refused before any write
+  (fail closed: a run that does not say it is a rehearsal is treated as unable to use a list). The list's purpose must
+  equal the run's, and a production run refuses any `rehearsal` entry. The candidate list written for review carries the
+  run's purpose and a blank `scope` per entry, so it cannot be used as is. The version 1 format is refused.
+- **Landed-value check.** After the specs and mints, the destination columns whose value the owning Starter module reads
+  as a closed vocabulary (`landed_vocabulary.landed_vocabulary()`: project status and priority, project task status and
+  priority, ticket status and priority, item costing method; taken from the installed, locked module enums) are checked.
+  A row holding any other word makes `table_census.proven` false (`failures.landed_values_unreadable`; counts only, never
+  the word, in `table_census.landed_values`). It is not a gate family, so no ruling can accept it; a check that could not
+  run (`landed_values_check_unavailable`, `landed_values_check_not_run`) is unproven too.
+- **New closed maps** (`status_maps.py`): `project_status_by_legacy`, `project_priority_by_legacy`,
+  `ticket_status_by_legacy`, `ticket_priority_by_legacy`, `item_costing_method_by_legacy`. Project `start_date` and
+  `end_date` land as `starts_at` and `due_at`.
