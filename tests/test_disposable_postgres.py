@@ -126,5 +126,9 @@ def test_every_file_that_takes_the_url_goes_through_the_gate():
             gated.add(path.name)
         if again := len(re.findall(r"""environ\[\s*["']ERP_TEST_POSTGRES_URL""", source)):
             rereads[path.name] = again
+        named = sum(
+            isinstance(node, ast.Constant) and node.value == "ERP_TEST_POSTGRES_URL" for node in ast.walk(ast.parse(source))
+        )
+        assert named == takes + again, f"{path.name}: the URL is read in a form this test does not know"
     assert len(gated) == 10
     assert rereads == REREADS
