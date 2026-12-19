@@ -658,13 +658,16 @@ def payslip_line_basis(source: sa.Connection) -> tuple[dict[Any, dict[str, Any]]
     The payslip is judged as a whole (``payslip_lines.judge``): a payslip that is not POSTED or PAID, or sits in a run
     that is not POSTED, or whose lines do not add up to its recorded totals, has ALL its lines refused by name, and its
     totals still land as v1 recorded them (design 3.2). Nothing is adjusted. The counts (payslips, never values) are
-    gate families: the nets v1 rounded, the payslips whose totals land without lines, and payslips with no line at all.
+    gate families: the nets v1 rounded, the payslips whose lines a check refused (the payslip itself may still be
+    refused later for another reason, for example an employee that was not imported), those among them that held an
+    employer line, and payslips with no line at all.
     """
 
     mapping: dict[Any, dict[str, Any]] = {}
     counts = {
         payslip_lines.COUNT_NET_ROUNDED: 0,
         payslip_lines.COUNT_TOTALS_KEPT: 0,
+        payslip_lines.COUNT_EMPLOYER_DROPPED: 0,
         payslip_lines.COUNT_NO_LINES: 0,
     }
     for slip in payslip_lines.read_slips(source):
@@ -677,6 +680,9 @@ def payslip_line_basis(source: sa.Connection) -> tuple[dict[Any, dict[str, Any]]
                 counts[payslip_lines.COUNT_NO_LINES] += 1
             elif reason is not None:
                 counts[payslip_lines.COUNT_TOTALS_KEPT] += 1
+                # the payslip then lands with an employer cost of 0 although v1 held one: counted, never silent
+                if any(line.kind == "employer_liability" for line in slip.lines):
+                    counts[payslip_lines.COUNT_EMPLOYER_DROPPED] += 1
             elif verdict.net_rounded:
                 counts[payslip_lines.COUNT_NET_ROUNDED] += 1
         for line in slip.lines:

@@ -37,6 +37,7 @@ from test_posting_bridge_pg import engine as _bridge_engine  # noqa: F401  (host
 from erp_v2.importer.enrolment import EnrolmentMaps
 from erp_v2.importer.executor import execute_transform
 from erp_v2.importer.minting import MintContext
+from erp_v2.importer.payroll_reconciliation import reconcile_payroll
 from erp_v2.importer.wave2 import WAVE2_PAIRINGS
 from erp_v2.importer.waves36 import build_specs
 
@@ -101,6 +102,11 @@ COLUMNS = {
         "currency_code",
         "status",
         "created_at",
+        "employee_count",
+        "journal_entry_id",
+        "total_gross_pay",
+        "total_deductions",
+        "total_net_pay",
     ),
     "salary_slip": (
         "slip_id",
@@ -117,6 +123,8 @@ COLUMNS = {
         "total_deduction",
         "net_pay",
         "created_at",
+        "currency_code",
+        "amount_paid",
     ),
     "salary_slip_earning": (
         "line_id",
@@ -150,11 +158,14 @@ DDL = (
     "CREATE TABLE salary_structure_assignment (assignment_id uuid, organization_id uuid, employee_id uuid, "
     "structure_id uuid, from_date date, to_date date)",
     "CREATE TABLE payroll_entry (entry_id uuid, organization_id uuid, entry_number text, start_date date, "
-    "end_date date, currency_code text, status text, created_at timestamptz)",
+    "end_date date, currency_code text, status text, created_at timestamptz, employee_count integer, "
+    "journal_entry_id uuid, total_gross_pay numeric(18,2), total_deductions numeric(18,2), "
+    "total_net_pay numeric(18,2))",
     "CREATE TABLE salary_slip (slip_id uuid, organization_id uuid, employee_id uuid, structure_id uuid, "
     "payroll_entry_id uuid, status text, start_date date, end_date date, payment_days numeric, "
     "total_working_days numeric, gross_pay numeric(18,2), total_deduction numeric(18,2), net_pay numeric(18,2), "
-    "created_at timestamptz)",
+    "created_at timestamptz, currency_code text, amount_paid numeric(18,2))",
+    "CREATE TABLE journal_entry_line (journal_entry_id uuid, debit_amount numeric(18,2))",
     "CREATE TABLE salary_slip_earning (line_id uuid, slip_id uuid, component_id uuid, component_name text, "
     "amount numeric(18,2), year_to_date numeric(18,2), statistical_component boolean, "
     "do_not_include_in_total boolean, display_order integer)",
@@ -175,6 +186,15 @@ COMPONENTS = {
     "LOAN_REPAYMENT": ("DEDUCTION", "deduction"),
     "PENSION_EMPLOYER": ("DEDUCTION", "employer_liability"),  # v1 types it DEDUCTION; v2 holds an employer cost
 }
+OWED_TABLES = (
+    "mod_payroll.payroll_liabilities",
+    "mod_payroll.payroll_liability_settlements",
+    "erp_payroll_payout_batches",
+    "erp_payroll_payout_lines",
+    "mod_accounting.journal_entries",
+    "mod_accounting.journal_lines",
+    "outbox_events",
+)
 JAN = (date(2026, 1, 1), date(2026, 1, 31))
 FEB = (date(2026, 2, 1), date(2026, 2, 28))
 NOW = datetime(2026, 12, 19, tzinfo=timezone.utc)
@@ -206,11 +226,11 @@ def _seed_tenant_and_employees(engine, tenant: UUID, names: tuple[str, ...]) -> 
 
 def _land(engine) -> dict:
     tenant, schema = uuid4(), f"fix4_{uuid4().hex[:12]}"
-    employees = _seed_tenant_and_employees(engine, tenant, ("E1", "E2", "E3", "E4", "E5", "E6"))
+    employees = _seed_tenant_and_employees(engine, tenant, ("E1", "E2", "E3", "E4", "E5", "E6", "E7"))
     comp = {code: uuid4() for code in COMPONENTS}
     structure = uuid4()
     runs = {"jan": uuid4(), "feb": uuid4()}
-    slip = {n: uuid4() for n in ("s1", "s2", "s3", "s4", "s5", "s6", "s7")}
+    slip = {n: uuid4() for n in ("s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8")}
     line_ids: dict[str, UUID] = {}
 
     def line_id(name: str) -> UUID:
@@ -238,29 +258,23 @@ def _land(engine) -> dict:
             ("E4", date(2025, 1, 1)),
             ("E5", date(2025, 1, 1)),
             ("E6", date(2025, 1, 1)),
+            ("E7", date(2025, 1, 1)),
         ):
             c.execute(
                 sa.text("INSERT INTO salary_structure_assignment VALUES (:i, :t, :e, :s, :f, NULL)"),
                 {"i": uuid4(), "t": tenant, "e": employees[name], "s": structure, "f": start},
             )
-        for key, (period, status) in {"jan": (JAN, "POSTED"), "feb": (FEB, "DRAFT")}.items():
-            c.execute(
-                sa.text("INSERT INTO payroll_entry VALUES (:i, :t, :n, :s, :e, 'NGN', :st, :c)"),
-                {
-                    "i": runs[key],
-                    "t": tenant,
-                    "n": f"RUN-{key}",
-                    "s": period[0],
-                    "e": period[1],
-                    "st": status,
-                    "c": NOW,
-                },
-            )
+        totals = {"jan": [0, Decimal(0), Decimal(0), Decimal(0)], "feb": [0, Decimal(0), Decimal(0), Decimal(0)]}
 
         def add_slip(key, who, run, status, gross, deduction, net) -> None:
             period = JAN if run == "jan" else FEB
+            for position, amount in enumerate((1, gross, deduction, net)):  # the run header totals every slip it holds
+                totals[run][position] += Decimal(amount)
             c.execute(
-                sa.text("INSERT INTO salary_slip VALUES (:i, :t, :e, :s, :r, :st, :f, :te, 22, 22, :g, :d, :n, :c)"),
+                sa.text(
+                    "INSERT INTO salary_slip VALUES "
+                    "(:i, :t, :e, :s, :r, :st, :f, :te, 22, 22, :g, :d, :n, :c, 'NGN', 0)"
+                ),
                 {
                     "i": slip[key],
                     "t": tenant,
@@ -319,6 +333,34 @@ def _land(engine) -> dict:
         add_line("salary_slip_earning", "s6_BASIC", "s6", "BASIC", "1000.00", 1)
         add_slip("s7", "E6", "jan", "CANCELLED", "1000.00", "0.00", "1000.00")
         add_line("salary_slip_earning", "s7_BASIC", "s7", "BASIC", "1000.00", 1)
+        # s8: both tables and an employer line, and the lines do not add up (deduction 100 against 90 recorded): every
+        # line is refused, the totals land, and the employer cost it held is counted
+        add_slip("s8", "E7", "jan", "POSTED", "1000.00", "90.00", "910.00")
+        add_line("salary_slip_earning", "s8_BASIC", "s8", "BASIC", "1000.00", 1)
+        add_line("salary_slip_deduction", "s8_PAYE", "s8", "PAYE", "100.00", 10)
+        add_line("salary_slip_deduction", "s8_PENSION_EMPLOYER", "s8", "PENSION_EMPLOYER", "50.00", 20, excluded=True)
+        journal = uuid4()  # the January run's v1 journal: its debits equal the gross of every payslip of the run
+        for amount in (totals["jan"][1] - Decimal("1000"), Decimal("1000")):
+            c.execute(sa.text("INSERT INTO journal_entry_line VALUES (:j, :a)"), {"j": journal, "a": amount})
+        for key, (period, status) in {"jan": (JAN, "POSTED"), "feb": (FEB, "DRAFT")}.items():
+            count, gross_total, deduction_total, net_total = totals[key]
+            c.execute(
+                sa.text("INSERT INTO payroll_entry VALUES (:i, :t, :n, :s, :e, 'NGN', :st, :c, :k, :j, :g, :d, :nt)"),
+                {
+                    "i": runs[key],
+                    "t": tenant,
+                    "n": f"RUN-{key}",
+                    "s": period[0],
+                    "e": period[1],
+                    "st": status,
+                    "c": NOW,
+                    "k": int(count),
+                    "j": journal if key == "jan" else None,
+                    "g": gross_total,
+                    "d": deduction_total,
+                    "nt": net_total,
+                },
+            )
 
     pairings = [
         replace(p, source=f"{schema}.{p.source.rpartition('.')[2]}")
@@ -379,8 +421,13 @@ def _land(engine) -> dict:
                 "SELECT id, employee_ref, effective_from, effective_to, status, source_ref "
                 "FROM mod_payroll.employee_pay_assignments WHERE tenant_id = :t"
             )
-            out["liabilities"] = rows("SELECT id FROM mod_payroll.payroll_liabilities WHERE tenant_id = :t")
-            out["journals"] = rows("SELECT id FROM mod_accounting.journal_entries WHERE tenant_id = :t")
+            # every table a posting, a liability, a payout or an event would write to: exact counts for the tenant
+            out["owed"] = {
+                table: c.execute(sa.text(f"SELECT count(*) FROM {table} WHERE tenant_id = :t"), tid).scalar_one()  # noqa: S608
+                for table in OWED_TABLES
+            }
+            # the payroll reconciliation, on PostgreSQL, over what just landed (design 3.5; review M-3)
+            out["reconciliation"] = reconcile_payroll(src, c, tenant_extent=(tenant,), source_schema=schema)
     finally:
         with engine.begin() as c:
             c.exec_driver_sql(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
@@ -419,7 +466,7 @@ def test_a_run_that_is_not_posted_is_a_named_refusal(world) -> None:
 def test_payslips_land_with_their_totals_and_the_refused_ones_are_named(world) -> None:
     slip = world["slip"]
     landed = {k for k, v in slip.items() if v.hex in {str(x).replace("-", "") for x in world["calculations"]}}
-    assert landed == {"s1", "s2", "s3", "s4", "s5"}  # s5 keeps its totals although its line is refused
+    assert landed == {"s1", "s2", "s3", "s4", "s5", "s8"}  # s5 and s8 keep their totals, their lines are refused
     reasons = _reasons(_report(world, "mod_payroll.payroll_calculations"))
     assert reasons[str(slip["s6"])] == "transform_queue:payslip_run_not_posted"
     assert reasons[str(slip["s7"])] == "transform_queue:payslip_not_posted"
@@ -441,6 +488,20 @@ def test_one_payslip_with_all_nine_component_types_adds_up_by_kind(world) -> Non
         Decimal("13687.51"),
         Decimal("53812.99"),
         Decimal("6000.00"),
+    )
+    # every line, not only the sums: component, amount and order exactly as v1 recorded them
+    assert sorted((r[1], r[4], r[9]) for r in lines) == sorted(
+        [
+            ("BASIC", Decimal("50000.00"), 1),
+            ("HOUSING", Decimal("10000.00"), 2),
+            ("TRANSPORT", Decimal("5000.00"), 3),
+            ("OTHER", Decimal("2500.50"), 4),
+            ("PAYE", Decimal("6000.00"), 10),
+            ("PENSION", Decimal("5000.00"), 20),
+            ("NHF", Decimal("1687.51"), 30),
+            ("LOAN_REPAYMENT", Decimal("1000.00"), 40),
+            ("PENSION_EMPLOYER", Decimal("6000.00"), 50),
+        ]
     )
     employer_lines = [r for r in lines if r[1] == "PENSION_EMPLOYER"]
     assert [r[2] for r in employer_lines] == ["employer_liability"]  # an employer cost, never a staff deduction
@@ -468,13 +529,27 @@ def test_the_prorated_payslip_keeps_its_totals_and_its_single_line_is_refused_by
     assert reasons[line] == "transform_queue:payslip_lines_do_not_total"
     assert reasons[str(world["line_ids"]["s6_BASIC"])] == "transform_queue:payslip_run_not_posted"
     assert reasons[str(world["line_ids"]["s7_BASIC"])] == "transform_queue:payslip_not_posted"
-    assert set(reasons) == {line, str(world["line_ids"]["s6_BASIC"]), str(world["line_ids"]["s7_BASIC"])}
+    # s8 has lines in both tables and an employer line: ALL three are refused, none lands
+    s8_lines = [str(world["line_ids"][f"s8_{name}"]) for name in ("BASIC", "PAYE", "PENSION_EMPLOYER")]
+    assert {reasons[k] for k in s8_lines} == {"transform_queue:payslip_lines_do_not_total"}
+    assert not [r for r in world["lines"] if UUID(str(r[0])) == world["slip"]["s8"]]
+    calc8 = next(v for k, v in world["calculations"].items() if UUID(str(k)) == world["slip"]["s8"])
+    assert calc8[:4] == (Decimal("1000.00"), Decimal("90.00"), Decimal("910.00"), Decimal("0.000000"))  # totals kept
+    assert set(reasons) == {line, *s8_lines, str(world["line_ids"]["s6_BASIC"]), str(world["line_ids"]["s7_BASIC"])}
     counts = world["assumptions"]["payslip_line"]
     assert counts == {
         "payslip_net_rounded": 1,  # s4
-        "payslip_totals_kept_lines_refused": 1,  # s5
+        "payslip_totals_kept_lines_refused": 2,  # s5, s8
+        "payslip_employer_cost_dropped": 1,  # s8 held an employer line that now reads 0
         "payslip_without_source_lines": 0,
     }
+
+
+def test_the_payslip_v1_rounded_keeps_its_recorded_net(world) -> None:
+    s4 = world["slip"]["s4"]
+    calc = next(v for k, v in world["calculations"].items() if UUID(str(k)) == s4)
+    assert calc[:3] == (Decimal("10000.40"), Decimal("0.00"), Decimal("10000.00"))  # net as paid, not recomputed
+    assert [r[4] for r in world["lines"] if UUID(str(r[0])) == s4] == [Decimal("10000.40")]
 
 
 def test_a_payslip_without_an_assignment_gets_a_closed_imported_one_and_the_starter_matches_by_overlap(world) -> None:
@@ -488,8 +563,8 @@ def test_a_payslip_without_an_assignment_gets_a_closed_imported_one_and_the_star
     assert UUID(str(employee_ref)) == world["employees"]["E3"]
     assert (effective_from, effective_to) == JAN  # only the payslip's period
     assert source_ref == f"legacy-payslip-history:{world['slip']['s3'].hex}"
-    # six assignments: five imported (active) and the one made
-    assert sorted(a[4] for a in world["assignments"]) == ["active"] * 5 + ["ended"]
+    # seven assignments: six imported (active) and the one made
+    assert sorted(a[4] for a in world["assignments"]) == ["active"] * 6 + ["ended"]
     by_slip = {UUID(str(k)): v for k, v in world["calculations"].items()}
     assert by_slip[world["slip"]["s3"]][4] == ended[0][0]  # the payslip is tied to the made assignment
     starter_assignment = {UUID(str(a[1])): a[0] for a in world["assignments"] if a[4] == "active"}[
@@ -499,5 +574,46 @@ def test_a_payslip_without_an_assignment_gets_a_closed_imported_one_and_the_star
 
 
 def test_nothing_is_posted_or_owed(world) -> None:
-    assert world["liabilities"] == []  # no liability, so no payout candidate
-    assert world["journals"] == []  # no journal from payroll
+    # exact zero in every table a posting, a liability, a payout or an event would write to, for the landed tenant
+    assert world["owed"] == dict.fromkeys(OWED_TABLES, 0)
+
+
+def test_the_payroll_reconciliation_runs_on_postgresql_over_the_landed_data(world) -> None:
+    result = world["reconciliation"]
+    counts = dict(result.counts)
+    kinds = {f.kind for f in result.findings}
+    assert (counts["source_runs"], counts["target_runs"], counts["source_slips"]) == (2, 1, 8)
+    assert (counts["target_calculations"], counts["matched_calculations"]) == (6, 6)
+    # 18 source lines: 12 landed, 6 refused by name (s5, s6, s7 and the three of s8)
+    assert (counts["matched_earning_lines"], counts["matched_deduction_lines"]) == (7, 5)
+    assert counts["missing_target_line"] == 6
+    # the lines that landed agree with v1 on every field, amount and kind
+    for clean in (
+        "line_amount_mismatch",
+        "line_field_mismatch",
+        "component_field_mismatch",
+        "line_component_snapshot_mismatch",
+        "calculation_amount_mismatch",
+        "employee_identity_mismatch",
+        "run_journal_gross_mismatch",
+        "source_run_total_mismatch",
+        "source_run_slip_count_mismatch",
+        "ytd_preservation_gap",
+        "extra_target_run",
+        "extra_target_calculation",
+        "extra_target_line",
+    ):
+        assert clean not in kinds, clean
+    # the employer pension of s1 is preserved as an employer cost; only the refused employer line of s8 is a gap
+    assert counts["source_line_flag_preservation_gap"] == 2
+    # known by design: the payslips whose lines were refused, v1's rounded net, the Feb run (not posted, no journal)
+    assert counts["target_calculation_without_lines"] == 2
+    assert counts["source_slip_arithmetic_mismatch"] == 1
+    assert {
+        "target_line_total_mismatch",
+        "run_without_linked_journal",
+        "unmapped_source_run_status",
+        "missing_target_run",
+        "historical_obligation_evidence_unknown",
+        "missing_target_liability_evidence",
+    } <= kinds

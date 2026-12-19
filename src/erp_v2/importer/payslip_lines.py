@@ -43,6 +43,7 @@ REASON_RUN_NOT_POSTED: Final = "payslip_run_not_posted"
 REASON_TOTALS: Final = "payslip_lines_do_not_total"
 REASON_NET: Final = "payslip_net_unexplained"
 REASON_FLAG: Final = "payslip_line_flag_conflict"
+REASON_KIND: Final = "payslip_line_kind_conflict"
 REASON_SEQUENCE: Final = "payslip_sequence_collision"
 REASON_COMPONENT_TYPE: Final = "pay_component_type_unmapped"
 REASON_STATUTORY_RULE: Final = "pay_rule_statutory_not_convertible"
@@ -50,6 +51,8 @@ REASON_STATUTORY_RULE: Final = "pay_rule_statutory_not_convertible"
 # Counted conditions (never refusals, never values): each reaches the census and becomes a gate family needing a ruling.
 COUNT_NET_ROUNDED: Final = "payslip_net_rounded"  # lines land; v1 rounded the net to whole naira (differs by < 0.50)
 COUNT_TOTALS_KEPT: Final = "payslip_totals_kept_lines_refused"  # payslips whose totals land and whose lines do not
+# lines refused although v1 held an employer line: the payslip then lands with an employer cost of 0
+COUNT_EMPLOYER_DROPPED: Final = "payslip_employer_cost_dropped"
 COUNT_NO_LINES: Final = "payslip_without_source_lines"  # a payslip that would land, with no v1 line at all
 COUNT_EMPLOYER_COST: Final = "pay_component_employer_cost_from_deduction"  # components v1 types DEDUCTION, v2 employer
 
@@ -213,6 +216,11 @@ def judge(slip: Slip) -> Verdict:
         if slip.net != slip.net.to_integral_value() or abs(difference) >= _NET_ROUNDING_LIMIT:
             return Verdict(REASON_NET)
         rounded = True
+    # A line lands by its component's kind but was added up by its v1 table: the two must agree, except for the employer
+    # pension, the one ruled exception (it lands as an employer cost from the deduction table).
+    for line in slip.lines:
+        if line.kind != "employer_liability" and line.kind != line.origin:
+            return Verdict(REASON_KIND)
     for line in slip.lines:  # a flagged line is an employer cost, and every employer cost is flagged
         if line.excluded is None or line.excluded != (line.kind == "employer_liability"):
             return Verdict(REASON_FLAG)
@@ -320,6 +328,7 @@ def read_slips(source: sa.Connection) -> list[Slip]:
 
 __all__ = [
     "COUNT_EMPLOYER_COST",
+    "COUNT_EMPLOYER_DROPPED",
     "COUNT_HISTORY_ASSIGNMENT",
     "COUNT_HISTORY_PEOPLE",
     "COUNT_NET_ROUNDED",
@@ -332,6 +341,7 @@ __all__ = [
     "LINE_METHOD",
     "REASON_COMPONENT_TYPE",
     "REASON_FLAG",
+    "REASON_KIND",
     "REASON_NET",
     "REASON_RUN_NOT_POSTED",
     "REASON_SEQUENCE",

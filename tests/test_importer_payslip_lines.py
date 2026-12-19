@@ -118,6 +118,27 @@ def test_every_check_refuses_the_whole_payslip_by_name(slip, reason) -> None:
     assert judge(slip) == Verdict(reason)
 
 
+def test_a_line_that_would_land_on_the_other_side_of_the_totals_refuses_the_payslip() -> None:
+    # M-1: the lines are added up by the v1 table they sit in, but they land by their component's kind
+    earning_on_deduction_component = _slip(
+        [_line("earning", "60", 1), _line("deduction", "40", 2, origin="earning")], gross="100", net="100"
+    )
+    assert judge(earning_on_deduction_component) == Verdict("payslip_line_kind_conflict")
+    deduction_on_earning_component = _slip(
+        [_line("earning", "100", 1), _line("earning", "10", 10, origin="deduction")], deduction="10", net="90"
+    )
+    assert judge(deduction_on_earning_component) == Verdict("payslip_line_kind_conflict")
+    information = _slip([_line("earning", "60", 1), _line("information", "40", 2, origin="earning")])
+    assert judge(information) == Verdict("payslip_line_kind_conflict")
+    unknown = _slip([_line("earning", "100", 1), _line(None, "0", 2, origin="deduction")])
+    assert judge(unknown) == Verdict("payslip_line_kind_conflict")
+
+
+def test_the_employer_pension_is_the_one_ruled_exception_and_still_lands_as_an_employer_cost() -> None:
+    lines = [_line("earning", "100", 1), _line("employer_liability", "7", 10, excluded=True, origin="deduction")]
+    assert judge(_slip(lines)) == Verdict(None)
+
+
 def test_a_net_v1_rounded_to_whole_naira_under_fifty_kobo_passes_and_is_counted() -> None:
     assert judge(_slip([_line("earning", "100", 1)], net="100")).net_rounded is False
     assert judge(_slip([_line("earning", "100.49", 1)], gross="100.49", net="100")) == Verdict(None, net_rounded=True)
@@ -234,6 +255,7 @@ def test_every_line_lands_as_input_and_a_failing_payslip_refuses_all_its_lines_b
     assert maps.assumptions()["payslip_line"] == {
         "payslip_net_rounded": 1,
         "payslip_totals_kept_lines_refused": 1,
+        "payslip_employer_cost_dropped": 0,
         "payslip_without_source_lines": 1,
     }
 
@@ -506,6 +528,7 @@ def test_a_refusal_of_a_line_is_a_stable_code_the_gate_counts_by_row() -> None:
         "payslip_lines_do_not_total",
         "payslip_net_unexplained",
         "payslip_line_flag_conflict",
+        "payslip_line_kind_conflict",
         "payslip_sequence_collision",
         "payslip_not_posted",
         "payslip_run_not_posted",
@@ -534,3 +557,44 @@ def test_the_pairings_read_the_new_maps_and_no_old_one() -> None:
     }
     assert not {"payroll_line_method", "pay_component_kind_by_legacy"} & used
     assert not {"payroll_line_method", "pay_component_kind_by_legacy"} & set(MAP_BUILDERS)
+
+
+def test_a_payslip_that_lost_its_employer_cost_with_its_lines_is_counted() -> None:
+    src = _conn(
+        (
+            *_BASE,
+            _slip_row("a", "e1", gross=100, ded=10, net=90),
+            _earning("la", "a", 100),
+            "INSERT INTO public.salary_slip_deduction VALUES ('ld','a','c-pen',99,10,0,0)",  # does not add up
+            "INSERT INTO public.salary_slip_deduction VALUES ('le','a','c-emp',7,20,1,1)",
+            _slip_row("b", "e2", gross=100, ded=0, net=100),  # fails too, but held no employer line
+            _earning("lb", "b", 90),
+        )
+    )
+    maps = EnrolmentMaps(src, _conn(()))
+    assert maps.get("payslip_line")["le"] == {"_refusal": "payslip_lines_do_not_total"}
+    counts = maps.assumptions()["payslip_line"]
+    assert counts["payslip_totals_kept_lines_refused"] == 2
+    assert counts["payslip_employer_cost_dropped"] == 1
+    found = census.collect_assumptions(maps.assumptions(), [])
+    assert {a["code"]: a["count"] for a in found if "dropped" in a["code"]} == {"payslip_employer_cost_dropped": 1}
+    families = rejection_gate.collect_families([], {"assumptions": found})
+    assert any(key[3] == "assumption:payslip_employer_cost_dropped" for key in families)
+
+
+def test_a_statutory_rule_gets_no_basis_rows_because_the_import_refuses_the_rule() -> None:
+    src = _conn(
+        (
+            *_BASE,
+            "UPDATE public.salary_component SET abbr = 'PEN' WHERE component_id = 'c-pen'",
+            "CREATE TABLE public.salary_structure (structure_id TEXT, organization_id TEXT)",
+            "INSERT INTO public.salary_structure VALUES ('st1','t1')",
+            # PENSION (statutory) at 8% of BSC, and an ordinary component at 10% of BSC
+            "INSERT INTO public.salary_structure_deduction VALUES ('d1','st1','c-pen',NULL,1,'BSC * 0.08',NULL)",
+            "INSERT INTO public.salary_structure_earning VALUES ('e1','st1','c-odd',NULL,1,'BSC * 0.1',NULL)",
+        )
+    )
+    dst = _conn(("CREATE TABLE mod_payroll.pay_rule_bases (id TEXT, tenant_id TEXT, rule_id TEXT, component_id TEXT)",))
+    result = run_mint_step("pay_rule_bases", src, dst, CTX)
+    assert result.created == 1 and result.blockers == []
+    assert dst.execute(sa.text("SELECT rule_id FROM mod_payroll.pay_rule_bases")).scalars().all() == ["e1"]

@@ -123,7 +123,7 @@ def reconcile_payroll(
     Missing rows are findings, never numeric zero evidence. Aggregate totals are
     None when a cohort is absent or any amount is invalid. Liability inventory
     cannot prove historical settlement, even when rows exist or residual is zero.
-    YTD is counted as a preservation gap and is never selected or summed.
+    YTD is read only to learn whether it is zero (a gap when it is not); it is never summed or output.
     Reflection uses read-only metadata queries (SQLite uses PRAGMA).
     """
     if (

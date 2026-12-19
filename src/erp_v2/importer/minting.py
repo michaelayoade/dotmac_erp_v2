@@ -646,9 +646,17 @@ def mint_pay_rule_bases(source: sa.Connection, dest: sa.Connection, ctx: MintCon
     result = MintResult("pay_rule_bases")
     components = list(
         source.execute(
-            sa.text("SELECT component_id, organization_id, abbr FROM salary_component WHERE abbr IS NOT NULL")
+            sa.text(
+                "SELECT component_id, organization_id, abbr, component_code, is_statutory "
+                "FROM salary_component WHERE abbr IS NOT NULL"
+            )
         ).mappings()
     )
+    # a rule of a statutory component is refused by the import (design F-3), so it gets no basis rows either
+    statutory = {
+        _norm(c["component_id"]): payslip_lines.is_statutory_component(c["component_code"], c["is_statutory"])
+        for c in components
+    }
     abbr_component = {(_norm(c["organization_id"]), str(c["abbr"])): _norm(c["component_id"]) for c in components}
     known_abbrs = {str(c["abbr"]) for c in components}
     existing = {
@@ -663,7 +671,8 @@ def mint_pay_rule_bases(source: sa.Connection, dest: sa.Connection, ctx: MintCon
     for table, pk in (("salary_structure_earning", "earning_id"), ("salary_structure_deduction", "deduction_id")):
         legacy = source.execute(
             sa.text(
-                f"SELECT {pk} AS rule_id, structure_id, amount, amount_based_on_formula, formula, condition "  # noqa: S608
+                f"SELECT {pk} AS rule_id, structure_id, component_id, amount, amount_based_on_formula, formula, "  # noqa: S608
+                "condition "
                 f"FROM {table}"
             )
         ).mappings()
@@ -676,6 +685,8 @@ def mint_pay_rule_bases(source: sa.Connection, dest: sa.Connection, ctx: MintCon
                 known_abbrs=known_abbrs,
             )
             if conversion is None or conversion.method != "percentage":
+                continue
+            if statutory.get(_norm(row["component_id"])):
                 continue
             tenant = tenant_by_structure.get(_norm(row["structure_id"]))
             rule_id = _norm(row["rule_id"])
@@ -1287,7 +1298,11 @@ def mint_pay_assignment_history(source: sa.Connection, dest: sa.Connection, ctx:
     structure's v1 revision minted). A payslip whose employee has an assignment on ANOTHER structure in that period is
     not covered: the assignment is a fact v1 recorded, so the payslip stays a named refusal. Ids are derived from the
     payslip id (re-runs are byte-identical) and an entry already present is counted ``existing``. The counts reach the
-    receipt's assumptions, so the gate must list them."""
+    receipt's assumptions, so the gate must list them.
+
+    "No assignment" is judged on the assignments that LANDED in the destination, not on v1's table: a v1 assignment
+    that was itself refused leaves its payslip uncovered by v1's own record yet covered here, so the gate count would
+    then differ from the expected one and the run cannot pass unseen."""
 
     if ctx.tenant_id is None:
         raise MintRefusal("pay_assignment_history minting requires MintContext.tenant_id (assignments are per tenant)")

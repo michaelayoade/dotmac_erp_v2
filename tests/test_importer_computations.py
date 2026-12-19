@@ -99,6 +99,7 @@ def test_payroll_computation_maps() -> None:
     assert maps.assumptions()["payslip_line"] == {
         "payslip_net_rounded": 0,
         "payslip_totals_kept_lines_refused": 0,
+        "payslip_employer_cost_dropped": 0,
         "payslip_without_source_lines": 0,
     }
 
