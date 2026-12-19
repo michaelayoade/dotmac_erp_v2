@@ -75,7 +75,7 @@ LEGACY_COLUMNS = {
         "requisition_number",
         "requisition_date",
         "requester_id",
-        "created_by_id",
+        "created_by_user_id",
         "urgency",
         "justification",
         "currency_code",
