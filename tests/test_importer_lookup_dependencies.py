@@ -104,6 +104,7 @@ def test_blocked_map_producer_blocks_consumers_and_fk_descendants():
         "children", metadata, sa.Column("line_id", sa.String, sa.ForeignKey(f"{LINES}.id")), schema="mod_procurement"
     )
     producer, consumer, child = _spec(ITEMS), _spec(LINES, lookup=True), _spec("mod_procurement.children")
+    child = replace(child, column_map={"id": "id", "line_id": "line_id"})  # the link is filled (B-1)
     all_specs = (child, consumer, producer)
     tables = {LINES: lines, child.destination_table: children}
     assert partition_parent_blocked(all_specs, (child, consumer), tables) == ((), (child, consumer))

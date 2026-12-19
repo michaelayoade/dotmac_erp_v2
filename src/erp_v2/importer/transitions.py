@@ -51,7 +51,7 @@ import sqlalchemy as sa
 from erp_v2.importer.executor import RowException
 from erp_v2.importer.history_cutoff import REFUSAL_REQUIRED, HistoryCutoffRefused, bind, not_landed_predicate
 from erp_v2.importer.ledger_complete import NO_MODULE_STATUS_REASON
-from erp_v2.importer.receipt_detail import safe_detail
+from erp_v2.importer.receipt_detail import TRIGGER_REFUSAL_REASON, is_trigger_refusal, safe_detail
 from erp_v2.importer.spec import TransformSpec
 from erp_v2.importer.unique_winner import superseded_keys
 
@@ -155,7 +155,19 @@ def _update_batch(
         with dest.begin_nested():
             result = dest.execute(sql, rows)
         return int(result.rowcount or 0)
-    except (sa.exc.IntegrityError, sa.exc.DataError) as exc:
+    except (sa.exc.IntegrityError, sa.exc.DataError, sa.exc.ProgrammingError) as exc:
+        if isinstance(exc, sa.exc.ProgrammingError) and not is_trigger_refusal(exc):
+            raise  # B-3: only a trigger's own refusal (P0001) is a refused row; any other fault stops the run
+        if len(rows) == 1 and is_trigger_refusal(exc):
+            outcome.exceptions.append(
+                RowException(
+                    source_table=spec.source_table,
+                    source_key=str(rows[0]["row_id"]),
+                    column="status",
+                    reason=f"transition to {target_status} refused: {TRIGGER_REFUSAL_REASON}",
+                )
+            )
+            return 0
         if len(rows) == 1:
             outcome.exceptions.append(
                 RowException(
