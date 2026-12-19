@@ -885,16 +885,26 @@ WAVE56_PAIRINGS: Final[tuple[Pairing, ...]] = (
         "public.inventory_transaction",
         renames={
             "movement_group_id": "transaction_id",
-            "kind": "transaction_type",
-            "quantity_delta": "quantity",
-            "value_delta": "total_cost",
             "occurred_at": "transaction_date",
             "actor_ref": "created_by_user_id",
         },
-        note="value_after stays MISSING by design: movements replay "
-        "through the inventory costing engine in transaction order and "
-        "value_after is its output (parity-checked against the legacy "
-        "WAC ledger); copying any legacy column here would fake costing",
+        lookups={
+            "kind": ("stock_movement_basis", "id", "kind"),
+            "quantity_delta": ("stock_movement_basis", "id", "quantity_delta"),
+            "unit_cost": ("stock_movement_basis", "id", "unit_cost"),
+            "value_delta": ("stock_movement_basis", "id", "value_delta"),
+            "quantity_after": ("stock_movement_basis", "id", "quantity_after"),
+            "value_after": ("stock_movement_basis", "id", "value_after"),
+        },
+        note="importer fix 7 (design c0-asset-stock-design 2.2): every v1 movement lands or is named by id once. The "
+        "histories (item at warehouse) are judged as a whole (enrolment map stock_movement_basis, importer/"
+        "stock_history.py): the change is v1's quantity after minus before (never the stored quantity), a count sets "
+        "the level, v1's valuation order is replayed (ERPNext name, date, creation, id) and value_after is the "
+        "replay's running value (goods in at the recorded cost, out at the recorded cost or the running average, never "
+        "more than the value left, zero at zero quantity); kind follows the landed change (closed map, no return or "
+        "sale kind). A movement that changes nothing, a history whose v1 on-hand is negative and an unusable field are "
+        "named refusals. The opening and cutover lines are minted (step stock_history_lines), never copied; the stock "
+        "balances are rebuilt by the module. Nothing is posted",
     ),
     Pairing("mod_inventory.movement_serials", "public.inventory_serial_movement"),
     Pairing("mod_inventory.stock_reservations", "public.stock_reservation"),

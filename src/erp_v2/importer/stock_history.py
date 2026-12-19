@@ -1,0 +1,1082 @@
+"""Stock history (importer-fix PR 7, design c0-asset-stock-design section 2, Michael's rulings of 2026-12-19).
+
+v1 ``inv.inventory_transaction`` becomes ``mod_inventory.stock_movements``. Every movement lands or is listed by id
+once; nothing is dropped to make a history add up. This module holds the pure rules, so the import map, the named
+lines, the receipt and the reconciliation judge a history the same way.
+
+The rule (design 2.2), checked against the v1 code (``wac_valuation.py``, ``balance.py``, ``count.py``):
+
+1. **Land every movement.** The change is v1's quantity after minus before (never the stored quantity, whose sign
+   depends on the type). A break between two neighbouring rows never refuses anything.
+2. **Order** is v1's own valuation order: the ERPNext name of the movement (v1 ``sync_entity``, else the row's own
+   ``erpnext_id``; movements without one last), then the movement date, then the creation time, then the id. Only the
+   code-point order of the names is used (v1 follows the database collation): the order can only change whether a
+   history goes below zero and the costs, never the final quantity of plain movements.
+3. **A stock count sets the level.** A count is a COUNT_ADJUSTMENT, or an ADJUSTMENT whose before equals its after
+   (v1's valuation treats exactly those as "set the level"). Its counted level is its quantity after; the change that
+   lands is the counted level minus v2's running level. A count that changes nothing is listed, not landed, because
+   v2 refuses a zero movement. Any other movement with before = after is listed the same way (v1 would infer a sign
+   from the stored quantity; here that is never guessed).
+4. **Starting stock.** If a history starts above zero (its first movement's quantity before, and no movement of it
+   starts from an empty shelf: otherwise times are swapped) or would go below zero before its first count, ONE
+   named opening line is added before its first movement, just large enough.
+5. **End check.** v2's end must equal v1's on-hand (v1 ``get_on_hand``: the stored quantity, signed by type, plus the
+   stock a history started with, which that sum cannot see). If not,
+   ONE named line at the cutover covers the difference. The cutover is the latest movement date of the extract (the
+   manifest holds no other date), so the line is deterministic.
+6. **Refuse by name only where v1's on-hand is itself negative** (the whole history is listed, and the census cannot
+   be proven while any such history exists: that cannot be ruled away).
+
+Named lines are ``adjustment`` movements with the source reference ``legacy-stock-line:<reason>:<item>:<warehouse>``
+(reason ``opening_line`` or ``cutover_line``); they are never a receipt, an issue or a sale. Their quantity is the
+whole of what they carry: the history is the (item, warehouse) in the reference.
+
+Value (design 2.4): goods in at the recorded cost; goods out at the recorded cost, or at the running average where v1
+recorded none, never more than the value left; at zero quantity the value is zero. A named opening line takes the
+history's first recorded cost, a cutover line the running average. Nothing is posted and no ledger line changes. The
+reconciliation splits the gap to ledger account 1300 into named causes and an unexplained rest that is never plugged.
+
+Counts, ids, codes and names only: no value reaches a refusal reason or a count."""
+
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from typing import Any, Final
+
+import sqlalchemy as sa
+
+MAP_NAME: Final = "stock_movement_basis"
+STEP: Final = "stock_history_lines"
+LINE_SOURCE_PREFIX: Final = "legacy-stock-line:"
+LINE_KIND: Final = "adjustment"  # a named line is never a receipt, an issue or a sale
+LEDGER_ACCOUNT: Final = "1300"  # the v1 inventory control account (design 2.4)
+ERPNEXT_SYSTEM: Final = "erpnext"
+ERPNEXT_DOCTYPE: Final = "Stock Ledger Entry"
+
+REASON_OPENING: Final = "opening_line"
+REASON_CUTOVER: Final = "cutover_line"
+
+# Named refusals (stable codes; the census and the gate count them as ``transform_queue:<code>``).
+REFUSE_NEGATIVE_ON_HAND: Final = "stock_history_v1_on_hand_negative"
+REFUSE_NEGATIVE_AFTER_COUNT: Final = "stock_history_negative_after_count"
+REFUSE_NO_CHANGE: Final = "stock_movement_no_change"
+REFUSE_COUNT_NO_CHANGE: Final = "stock_count_no_change"
+REFUSE_TYPE: Final = "stock_transaction_type_unmapped"
+REFUSE_QUANTITY: Final = "stock_movement_quantity_unusable"
+REFUSE_COST: Final = "stock_movement_cost_unusable"
+REFUSE_DATE: Final = "stock_movement_date_unusable"
+REFUSALS: Final = (
+    REFUSE_NEGATIVE_ON_HAND,
+    REFUSE_NEGATIVE_AFTER_COUNT,
+    REFUSE_NO_CHANGE,
+    REFUSE_COUNT_NO_CHANGE,
+    REFUSE_TYPE,
+    REFUSE_QUANTITY,
+    REFUSE_COST,
+    REFUSE_DATE,
+)
+# Reconciliation only: named by the destination's own foreign key guard (the item, warehouse or lot did not land).
+REFUSE_PARENT_NOT_LANDED: Final = "stock_parent_not_landed"
+
+# Counted conditions of the rows that WILL land (never refusals, never values): each reaches the census and becomes a
+# gate family that needs a ruling.
+COUNT_COUNT_LANDED: Final = "stock_count_landed_as_computed_change"
+COUNT_RETURN_DECREASE: Final = "stock_return_landed_as_decrease"
+COUNT_COST_ESTIMATED: Final = "stock_movement_cost_estimated"
+COUNT_COST_CAPPED: Final = "stock_movement_cost_capped"
+COUNT_VALUE_RELEASED: Final = "stock_movement_value_released_at_zero"
+COUNT_RECEIPT_COST_MISSING: Final = "stock_movement_receipt_cost_missing"
+COUNT_ORDER_WITHOUT_NAME: Final = "stock_order_without_erpnext_name"
+COUNTS: Final = (
+    COUNT_COUNT_LANDED,
+    COUNT_RETURN_DECREASE,
+    COUNT_COST_ESTIMATED,
+    COUNT_COST_CAPPED,
+    COUNT_VALUE_RELEASED,
+    COUNT_RECEIPT_COST_MISSING,
+    COUNT_ORDER_WITHOUT_NAME,
+)
+# Mint step details (counts of lines made and what they could not be costed with).
+DETAIL_OPENING: Final = "stock_opening_line_minted"
+DETAIL_CUTOVER: Final = "stock_cutover_line_minted"
+DETAIL_LINE_COST_MISSING: Final = "stock_named_line_cost_missing"
+DETAIL_PARENT_NOT_LANDED: Final = "stock_line_history_parent_not_landed"
+
+ZERO: Final = Decimal(0)
+_SCALE: Final = Decimal("0.000001")
+_EPOCH: Final = datetime.min.replace(tzinfo=UTC)
+
+# v1 get_on_hand sign of the stored quantity: in, out, and "everything else adds" (TRANSFER rows are signed already).
+_SIGN: Final[Mapping[str, int]] = {
+    "RECEIPT": 1,
+    "RETURN": 1,
+    "ASSEMBLY": 1,
+    "ISSUE": -1,
+    "SALE": -1,
+    "SCRAP": -1,
+    "DISASSEMBLY": -1,
+    "TRANSFER": 1,
+    "ADJUSTMENT": 1,
+    "COUNT_ADJUSTMENT": 1,
+}
+# v1 type -> (kind when the landed change is above zero, kind when it is below zero). Closed: any other type is a named
+# refusal. dotmac_inventory MovementKind has no return kind: a return in is a receipt, a return out is an issue.
+KIND_BY_TYPE: Final[Mapping[str, tuple[str, str]]] = {
+    "RECEIPT": ("receipt", "adjustment"),
+    "RETURN": ("receipt", "issue"),
+    "ASSEMBLY": ("receipt", "adjustment"),
+    "ISSUE": ("adjustment", "issue"),
+    "SALE": ("adjustment", "issue"),
+    "SCRAP": ("adjustment", "issue"),
+    "DISASSEMBLY": ("adjustment", "issue"),
+    "TRANSFER": ("transfer_in", "transfer_out"),
+    "ADJUSTMENT": ("adjustment", "adjustment"),
+    "COUNT_ADJUSTMENT": ("adjustment", "adjustment"),
+}
+_COUNT_TYPES: Final = frozenset({"ADJUSTMENT", "COUNT_ADJUSTMENT"})
+
+
+def q6(value: Decimal) -> Decimal:
+    """The module's six-decimal quantity and money scale (Starter valuation.quantize)."""
+
+    return value.quantize(_SCALE, rounding=ROUND_HALF_UP)
+
+
+def canonical(value: object) -> str:
+    """One spelling for an id: 32 lowercase hex characters (UUID objects, dashed and hex text meet)."""
+
+    return str(value).replace("-", "").lower()
+
+
+def _dec(value: object) -> Decimal | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return None
+    return number if number.is_finite() else None
+
+
+def _utc(value: object) -> datetime | None:
+    """A v1 timestamp as an aware UTC instant (naive values are read as UTC); None when it cannot be read."""
+
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        moment = value
+    else:
+        try:
+            moment = datetime.fromisoformat(str(value))
+        except ValueError:
+            return None
+    return moment.replace(tzinfo=UTC) if moment.tzinfo is None else moment.astimezone(UTC)
+
+
+@dataclass(frozen=True)
+class SourceMovement:
+    key: str  # canonical movement id
+    item: str  # canonical item id
+    warehouse: str  # canonical warehouse id
+    lot: str | None  # canonical lot id
+    type: object
+    occurred_at: datetime | None
+    created_at: datetime | None
+    quantity: Decimal | None
+    before: Decimal | None
+    after: Decimal | None
+    unit_cost: Decimal | None
+    total_cost: Decimal | None
+    currency: str | None = None
+    journal: bool = False  # v1 posted a journal for this movement
+    name: str | None = None  # the ERPNext name, when v1 knows it
+
+
+@dataclass(frozen=True)
+class RowPlan:
+    """What one v1 movement becomes: a landed change (``refusal`` None) or a named refusal."""
+
+    refusal: str | None
+    kind: str | None = None
+    quantity_delta: Decimal = ZERO
+    unit_cost: Decimal = ZERO
+    value_delta: Decimal = ZERO
+    quantity_after: Decimal = ZERO
+    value_after: Decimal = ZERO
+    is_count: bool = False
+    return_decrease: bool = False
+    cost_estimated: bool = False
+    cost_capped: bool = False
+    value_released: bool = False
+    receipt_cost_missing: bool = False
+    recorded_value: Decimal = ZERO  # v1's own signed value of the change (the cost reasons below compare with it)
+    capped_amount: Decimal = ZERO  # value v1 recorded as going out that the value left could not cover
+    released_amount: Decimal = ZERO  # value left over when the quantity reached zero (released with the last unit)
+    journal: bool = False
+
+    def as_entry(self) -> dict[str, Any]:
+        """The enrolment map entry (the executor's lookups read these fields)."""
+
+        if self.refusal is not None:
+            return {"_refusal": self.refusal}
+        return {
+            "kind": self.kind,
+            "quantity_delta": self.quantity_delta,
+            "unit_cost": self.unit_cost,
+            "value_delta": self.value_delta,
+            "quantity_after": self.quantity_after,
+            "value_after": self.value_after,
+        }
+
+
+@dataclass(frozen=True)
+class NamedLine:
+    reason: str
+    quantity_delta: Decimal
+    unit_cost: Decimal
+    value_delta: Decimal
+    quantity_after: Decimal
+    value_after: Decimal
+    occurred_at: datetime
+    cost_missing: bool = False
+
+    def source_ref(self, item: str, warehouse: str) -> str:
+        return f"{LINE_SOURCE_PREFIX}{self.reason}:{item}:{warehouse}"
+
+
+@dataclass(frozen=True)
+class HistoryPlan:
+    item: str
+    warehouse: str
+    movements: int
+    refusal: str | None  # the whole history is listed (v1's on-hand is negative, or a count leaves it below zero)
+    v1_on_hand: Decimal  # v1's end figure: get_on_hand over every movement (plus the stock its own chain started with)
+    v2_end: Decimal  # v2's quantity after every landed movement and named line (zero when refused)
+    starts_above_zero: bool = False
+    goes_negative: bool = False
+    counts: int = 0  # count rows that land
+    no_change: int = 0  # movements listed because they change nothing
+    returns_decreasing: int = 0
+    currency: str | None = None
+    opening: NamedLine | None = None
+    cutover: NamedLine | None = None
+    last_value: Decimal = ZERO  # value after the last landed movement or line
+
+    @property
+    def lines(self) -> tuple[NamedLine, ...]:
+        return tuple(line for line in (self.opening, self.cutover) if line is not None)
+
+    @property
+    def affected(self) -> bool:
+        """A history the store should look at: a named line, a refusal, a count, or a movement that changed nothing."""
+
+        return bool(self.lines) or self.refusal is not None or bool(self.counts) or bool(self.no_change)
+
+
+@dataclass
+class StockPlan:
+    rows: dict[str, RowPlan] = field(default_factory=dict)
+    histories: tuple[HistoryPlan, ...] = ()
+    name_source: str = "none"  # sync_entity, erpnext_id, both, none
+    cutover_at: datetime | None = None
+    source_movements: int = 0
+    movements: dict[str, SourceMovement] = field(default_factory=dict)
+
+    def counts(self) -> dict[str, int]:
+        """Counted conditions of the movements that WILL land (a listed movement is a named refusal)."""
+
+        landing = [r for r in self.rows.values() if r.refusal is None]
+        return {
+            COUNT_COUNT_LANDED: sum(r.is_count for r in landing),
+            COUNT_RETURN_DECREASE: sum(r.return_decrease for r in landing),
+            COUNT_COST_ESTIMATED: sum(r.cost_estimated for r in landing),
+            COUNT_COST_CAPPED: sum(r.cost_capped for r in landing),
+            COUNT_VALUE_RELEASED: sum(r.value_released for r in landing),
+            COUNT_RECEIPT_COST_MISSING: sum(r.receipt_cost_missing for r in landing),
+            COUNT_ORDER_WITHOUT_NAME: self.source_movements if self.name_source == "none" else 0,
+        }
+
+    @property
+    def blocking_histories(self) -> int:
+        """Histories whose v1 on-hand is negative: the census is never proven while one exists."""
+
+        return sum(h.refusal == REFUSE_NEGATIVE_ON_HAND for h in self.histories)
+
+    def by_reason(self) -> dict[str, int]:
+        return dict(sorted(Counter(r.refusal for r in self.rows.values() if r.refusal is not None).items()))
+
+
+# --- reading v1 ---------------------------------------------------------------------------------------------------
+
+
+def _probe(source: sa.Connection, sql: str, params: Mapping[str, Any] | None = None) -> list[Any] | None:
+    """The rows of a read-only query, or None when the table or a column is not in the extract (a savepoint keeps the
+    source transaction usable). The source search_path holds several legacy schemas, so a probe by SQL is used, never
+    the inspector (which only looks in the first schema)."""
+
+    try:
+        with source.begin_nested():
+            return list(source.execute(sa.text(sql), dict(params or {})))
+    except sa.exc.SQLAlchemyError:
+        return None
+
+
+def _erpnext_names(source: sa.Connection) -> tuple[dict[str, str], str]:
+    """(movement id -> ERPNext name, where the names came from). v1's own valuation reads ``sync_entity`` (source
+    system erpnext, document type Stock Ledger Entry); the row's own ``erpnext_id`` names any movement it does not."""
+
+    names: dict[str, str] = {}
+    synced = _probe(
+        source,
+        "SELECT target_id, MIN(source_name) FROM sync_entity WHERE source_system = :s AND source_doctype = :d "
+        "AND target_id IS NOT NULL AND source_name IS NOT NULL GROUP BY target_id",
+        {"s": ERPNEXT_SYSTEM, "d": ERPNEXT_DOCTYPE},
+    )
+    for r in synced or ():
+        names[canonical(r[0])] = str(r[1])
+    own = _probe(source, "SELECT transaction_id, erpnext_id FROM inventory_transaction WHERE erpnext_id IS NOT NULL")
+    for r in own or ():
+        names.setdefault(canonical(r[0]), str(r[1]))
+    where = {(True, True): "both", (True, False): "sync_entity", (False, True): "erpnext_id"}.get(
+        (synced is not None, own is not None), "none"
+    )
+    return names, where
+
+
+def read_movements(source: sa.Connection) -> tuple[list[SourceMovement], str]:
+    """Every v1 movement, in key order, with its ERPNext name; and where the names came from. Bare table names: the
+    source search_path holds the legacy schemas."""
+
+    names, name_source = _erpnext_names(source)
+    rows = source.execute(
+        sa.text(
+            "SELECT transaction_id, item_id, warehouse_id, lot_id, transaction_type, transaction_date, created_at, "
+            "quantity, quantity_before, quantity_after, unit_cost, total_cost, currency_code, journal_entry_id "
+            "FROM inventory_transaction ORDER BY transaction_id"
+        )
+    ).mappings()
+    out = [
+        SourceMovement(
+            key=canonical(r["transaction_id"]),
+            item=canonical(r["item_id"]),
+            warehouse=canonical(r["warehouse_id"]),
+            lot=canonical(r["lot_id"]) if r["lot_id"] is not None else None,
+            type=r["transaction_type"],
+            occurred_at=_utc(r["transaction_date"]),
+            created_at=_utc(r["created_at"]),
+            quantity=_dec(r["quantity"]),
+            before=_dec(r["quantity_before"]),
+            after=_dec(r["quantity_after"]),
+            unit_cost=_dec(r["unit_cost"]),
+            total_cost=_dec(r["total_cost"]),
+            currency=str(r["currency_code"]) if r["currency_code"] is not None else None,
+            journal=r["journal_entry_id"] is not None,
+            name=names.get(canonical(r["transaction_id"])),
+        )
+        for r in rows
+    ]
+    return out, name_source
+
+
+# --- the rules ----------------------------------------------------------------------------------------------------
+
+
+def _order_key(m: SourceMovement) -> tuple[Any, ...]:
+    """v1's own valuation order (wac_valuation.compute_rebuild_rows): ERPNext name (none last), date, creation, id."""
+
+    return (m.name is None, m.name or "", m.occurred_at or _EPOCH, m.created_at or _EPOCH, m.key)
+
+
+def _word(m: SourceMovement) -> str | None:
+    return m.type if isinstance(m.type, str) and m.type in KIND_BY_TYPE else None
+
+
+def is_count(m: SourceMovement) -> bool:
+    """A stock count: v1 sets the level (COUNT_ADJUSTMENT, or an ADJUSTMENT whose before equals its after)."""
+
+    word = _word(m)
+    return word in _COUNT_TYPES and (word == "COUNT_ADJUSTMENT" or m.before == m.after)
+
+
+def v1_signed_quantity(m: SourceMovement) -> Decimal:
+    """What v1's on-hand figure adds for this movement (the stored quantity, signed by type)."""
+
+    word = _word(m)
+    return ZERO if word is None or m.quantity is None else _SIGN[word] * m.quantity
+
+
+def _row_refusal(m: SourceMovement) -> str | None:
+    if _word(m) is None:
+        return REFUSE_TYPE
+    if m.quantity is None or m.before is None or m.after is None:
+        return REFUSE_QUANTITY
+    if any(c is not None and c < 0 for c in (m.unit_cost, m.total_cost)):
+        return REFUSE_COST
+    if m.occurred_at is None:
+        return REFUSE_DATE
+    return None
+
+
+def _recorded_unit(m: SourceMovement) -> Decimal:
+    unit = m.unit_cost or ZERO
+    if unit > 0:
+        return unit
+    total = m.total_cost or ZERO
+    if total > 0 and m.quantity:
+        return q6(total / abs(m.quantity))
+    return ZERO
+
+
+def _recorded_value(m: SourceMovement, change: Decimal) -> Decimal:
+    """v1's own value of this change: its total cost for the quantity it was costed on, else at its unit cost."""
+
+    total = m.total_cost or ZERO
+    if total > 0 and m.quantity is not None and abs(change) == abs(m.quantity):
+        return q6(total)
+    return q6(abs(change) * _recorded_unit(m))
+
+
+@dataclass
+class _State:
+    quantity: Decimal = ZERO
+    value: Decimal = ZERO
+
+    @property
+    def average(self) -> Decimal:
+        return q6(self.value / self.quantity) if self.quantity > 0 else ZERO
+
+
+def _take_out(state: _State, quantity: Decimal, unit: Decimal, raw_value: Decimal) -> tuple[Decimal, Decimal, Decimal]:
+    """(value out, capped amount, released amount): never more than the value left; at zero quantity nothing is left."""
+
+    value = raw_value
+    capped = ZERO
+    if value > state.value:
+        capped = value - state.value
+        value = state.value
+    released = ZERO
+    if state.quantity - quantity == 0 and value < state.value:
+        released = state.value - value
+        value = state.value
+    return value, capped, released
+
+
+def _plan_history(
+    item: str, warehouse: str, ordered: Sequence[SourceMovement], cutover_at: datetime | None
+) -> tuple[HistoryPlan, dict[str, RowPlan]]:
+    refusals = {m.key: _row_refusal(m) for m in ordered}
+    eligible = [m for m in ordered if refusals[m.key] is None]
+    on_hand = sum((v1_signed_quantity(m) for m in ordered if _word(m) is not None and m.quantity is not None), ZERO)
+    currency = next((m.currency for m in ordered if m.currency), None)
+
+    def refused(reason: str) -> tuple[HistoryPlan, dict[str, RowPlan]]:
+        return (
+            HistoryPlan(item, warehouse, len(ordered), reason, on_hand, ZERO, currency=currency),
+            {m.key: RowPlan(reason) for m in ordered},
+        )
+
+    if on_hand < 0:
+        return refused(REFUSE_NEGATIVE_ON_HAND)
+    # --- the opening quantity: stock that existed before the first movement, or what the history needs to stay at or
+    # above zero before its first count (a count sets the level, so an opening line cannot help after it).
+    first = eligible[0] if eligible else None
+    # A history starts above zero only when NO movement of it starts from an empty shelf: with swapped or equal times
+    # the recorded first movement can be a later one, whose quantity before is not stock from before the history.
+    from_empty = any(m.before == 0 for m in eligible if not is_count(m))
+    started = first is not None and not is_count(first) and (first.before or ZERO) > 0 and not from_empty
+    running = ZERO
+    lowest = ZERO
+    for m in eligible:
+        if is_count(m):
+            break
+        running += (m.after or ZERO) - (m.before or ZERO)
+        lowest = min(lowest, running)
+    start = (first.before or ZERO) if started and first is not None else ZERO
+    opening_quantity = max(start, -lowest)
+    # v1's figure for the end check: its on-hand (the stored quantities, signed by type) plus the stock its own chain
+    # started with (v1's on-hand sums movements and cannot see stock that existed before the first one).
+    target = on_hand + start
+    # --- quantity replay with the opening in place
+    level = opening_quantity
+    quantity: dict[str, Decimal] = {}
+    listed: dict[str, str] = {}
+    for m in eligible:
+        if is_count(m):
+            counted = m.after or ZERO
+            if counted < 0:
+                return refused(REFUSE_NEGATIVE_AFTER_COUNT)
+            change = counted - level
+            if change == 0:
+                listed[m.key] = REFUSE_COUNT_NO_CHANGE
+                continue
+        else:
+            change = (m.after or ZERO) - (m.before or ZERO)
+            if change == 0:
+                listed[m.key] = REFUSE_NO_CHANGE
+                continue
+        level += change
+        if level < 0:
+            return refused(REFUSE_NEGATIVE_AFTER_COUNT)
+        quantity[m.key] = change
+    end = level
+    # --- value replay: opening line, the movements in order, the cutover line
+    state = _State()
+    rows: dict[str, RowPlan] = {}
+    opening: NamedLine | None = None
+    stamp_first = min((m.occurred_at for m in eligible if m.occurred_at is not None), default=None)
+    if opening_quantity > 0 and stamp_first is not None:
+        unit = next((u for u in (_recorded_unit(m) for m in eligible) if u > 0), ZERO)
+        value = q6(opening_quantity * unit)
+        state = _State(opening_quantity, value)
+        opening = NamedLine(
+            REASON_OPENING,
+            opening_quantity,
+            unit,
+            value,
+            opening_quantity,
+            value,
+            stamp_first - timedelta(microseconds=1),
+            cost_missing=unit == 0,
+        )
+    counts = no_change = returns_decreasing = 0
+    for m in ordered:
+        reason = listed.get(m.key) or refusals[m.key]
+        if reason is not None:
+            rows[m.key] = RowPlan(reason)
+            no_change += m.key in listed
+            continue
+        change = quantity[m.key]
+        counted = is_count(m)
+        word = str(_word(m))
+        kind = KIND_BY_TYPE[word][0 if change > 0 else 1]
+        recorded_unit = _recorded_unit(m)
+        recorded = _recorded_value(m, change)
+        estimated = capped_flag = released_flag = missing = False
+        capped = released = ZERO
+        if change > 0:
+            unit, value = recorded_unit, recorded
+            missing = recorded_unit == 0
+            state = _State(q6(state.quantity + change), q6(state.value + value))
+            signed = value
+        else:
+            amount = -change
+            if recorded_unit > 0:
+                unit, raw = recorded_unit, recorded
+            else:
+                estimated = True
+                unit = state.average
+                raw = q6(amount * unit)
+            value, capped, released = _take_out(state, amount, unit, raw)
+            capped_flag, released_flag = capped > 0, released > 0
+            new_quantity = q6(state.quantity - amount)
+            state = _State(new_quantity, ZERO if new_quantity == 0 else q6(state.value - value))
+            signed = -value
+        decreasing = word == "RETURN" and change < 0
+        counts += counted
+        returns_decreasing += decreasing
+        rows[m.key] = RowPlan(
+            None,
+            kind=LINE_KIND if counted else kind,
+            quantity_delta=q6(change),
+            unit_cost=q6(unit),
+            value_delta=signed,
+            quantity_after=state.quantity,
+            value_after=state.value,
+            is_count=counted,
+            return_decrease=decreasing,
+            cost_estimated=estimated,
+            cost_capped=capped_flag,
+            value_released=released_flag,
+            receipt_cost_missing=missing,
+            recorded_value=(recorded if change > 0 else -recorded),
+            capped_amount=capped,
+            released_amount=released,
+            journal=m.journal,
+        )
+    cutover: NamedLine | None = None
+    gap = target - end
+    if gap != 0 and cutover_at is not None:
+        average = state.average
+        if gap > 0:
+            value = q6(gap * average)
+            state = _State(q6(state.quantity + gap), q6(state.value + value))
+            signed = value
+        else:
+            value, _capped, _released = _take_out(state, -gap, average, q6(-gap * average))
+            new_quantity = q6(state.quantity + gap)
+            state = _State(new_quantity, ZERO if new_quantity == 0 else q6(state.value - value))
+            signed = -value
+        cutover = NamedLine(
+            REASON_CUTOVER, q6(gap), average, signed, state.quantity, state.value, cutover_at, cost_missing=average == 0
+        )
+    plan = HistoryPlan(
+        item,
+        warehouse,
+        len(ordered),
+        None,
+        target,
+        q6(end + (gap if cutover is not None else ZERO)),
+        starts_above_zero=started,
+        goes_negative=-lowest > 0,
+        counts=counts,
+        no_change=no_change,
+        returns_decreasing=returns_decreasing,
+        currency=currency,
+        opening=opening,
+        cutover=cutover,
+        last_value=state.value,
+    )
+    return plan, rows
+
+
+def plan_movements(
+    movements: Iterable[SourceMovement], *, name_source: str = "sync_entity", cutover_at: datetime | None = None
+) -> StockPlan:
+    """The plan of every history (an item at a warehouse), over the WHOLE source."""
+
+    every = list(movements)
+    if cutover_at is None:
+        cutover_at = max((m.occurred_at for m in every if m.occurred_at is not None), default=None)
+    grouped: dict[tuple[str, str], list[SourceMovement]] = defaultdict(list)
+    for m in every:
+        grouped[(m.item, m.warehouse)].append(m)
+    plan = StockPlan(name_source=name_source, cutover_at=cutover_at, source_movements=len(every))
+    plan.movements = {m.key: m for m in every}
+    histories: list[HistoryPlan] = []
+    for (item, warehouse), rows in sorted(grouped.items()):
+        history, row_plans = _plan_history(item, warehouse, sorted(rows, key=_order_key), cutover_at)
+        histories.append(history)
+        plan.rows.update(row_plans)
+    plan.histories = tuple(histories)
+    return plan
+
+
+def build_plan(source: sa.Connection) -> StockPlan:
+    movements, name_source = read_movements(source)
+    return plan_movements(movements, name_source=name_source)
+
+
+def basis(source: sa.Connection) -> tuple[dict[Any, dict[str, Any]], dict[str, int], StockPlan]:
+    """The ``stock_movement_basis`` enrolment map (key = movement id), its counted conditions and the whole plan.
+
+    An entry is the landed fields (kind, change, unit cost, value, quantity and value after) or a named refusal."""
+
+    plan = build_plan(source)
+    return {key: row.as_entry() for key, row in plan.rows.items()}, plan.counts(), plan
+
+
+# --- the named lines (mint step) ----------------------------------------------------------------------------------
+
+
+def line_rows(plan: StockPlan, *, tenant: Any, mint_id: Any, actor: str | None) -> list[dict[str, Any]]:
+    """Every named line of the plan as a destination row (``mint_id(natural key)`` gives the deterministic id)."""
+
+    rows: list[dict[str, Any]] = []
+    for history in plan.histories:
+        for line in history.lines:
+            ref = line.source_ref(history.item, history.warehouse)
+            line_id = mint_id(ref)
+            rows.append(
+                {
+                    "id": line_id,
+                    "tenant_id": tenant,
+                    "movement_group_id": line_id,
+                    "kind": LINE_KIND,
+                    "item_id": history.item,
+                    "warehouse_id": history.warehouse,
+                    "lot_id": None,
+                    "quantity_delta": line.quantity_delta,
+                    "unit_cost": line.unit_cost,
+                    "value_delta": line.value_delta,
+                    "cost_variance": ZERO,
+                    "quantity_after": line.quantity_after,
+                    "value_after": line.value_after,
+                    "currency_code": history.currency,
+                    "source_ref": ref,
+                    "actor_ref": actor,
+                    "occurred_at": line.occurred_at,
+                    "created_at": line.occurred_at,
+                    "updated_at": line.occurred_at,
+                }
+            )
+    return rows
+
+
+# --- receipt detail (root only: item and warehouse codes, never in a log) -----------------------------------------
+
+
+def _codes(source: sa.Connection, table: str, key: str, code: str) -> dict[str, str]:
+    try:
+        with source.begin_nested():
+            return {canonical(r[0]): str(r[1]) for r in source.execute(sa.text(f"SELECT {key}, {code} FROM {table}"))}  # noqa: S608
+    except sa.exc.SQLAlchemyError:
+        return {}
+
+
+def histories_detail(plan: StockPlan, source: sa.Connection | None = None) -> dict[str, Any]:
+    """The affected histories for the store to count (mode-600 side file): v1 item and warehouse codes (the ids when
+    a code cannot be read), movement counts, what each history needs, and every listed movement id by reason."""
+
+    items = _codes(source, "item", "item_id", "item_code") if source is not None else {}
+    warehouses = _codes(source, "warehouse", "warehouse_id", "warehouse_code") if source is not None else {}
+    affected = []
+    for h in plan.histories:
+        if not h.affected:
+            continue
+        affected.append(
+            {
+                "item": items.get(h.item, h.item),
+                "warehouse": warehouses.get(h.warehouse, h.warehouse),
+                "item_id": h.item,
+                "warehouse_id": h.warehouse,
+                "movements": h.movements,
+                "refusal": h.refusal,
+                "v1_on_hand": format(h.v1_on_hand, "f"),
+                "v2_end": format(h.v2_end, "f"),
+                "starts_above_zero": h.starts_above_zero,
+                "goes_below_zero": h.goes_negative,
+                "counts_landed": h.counts,
+                "movements_listed_no_change": h.no_change,
+                "returns_landed_as_decrease": h.returns_decreasing,
+                "opening_line": None if h.opening is None else format(h.opening.quantity_delta, "f"),
+                "cutover_line": None if h.cutover is None else format(h.cutover.quantity_delta, "f"),
+            }
+        )
+    listed: dict[str, list[str]] = defaultdict(list)
+    for key, row in plan.rows.items():
+        if row.refusal is not None:
+            listed[row.refusal].append(key)
+    return {
+        "name_source": plan.name_source,
+        "cutover_at": plan.cutover_at.isoformat() if plan.cutover_at is not None else None,
+        "source_movements": plan.source_movements,
+        "histories": len(plan.histories),
+        "affected": affected,
+        "listed_movement_ids": {reason: sorted(keys) for reason, keys in sorted(listed.items())},
+    }
+
+
+def summary(plan: StockPlan) -> dict[str, Any]:
+    """Counts only, for the receipt body (no code, no id)."""
+
+    return {
+        "name_source": plan.name_source,
+        "source_movements": plan.source_movements,
+        "histories": len(plan.histories),
+        "histories_affected": sum(h.affected for h in plan.histories),
+        "landing_movements": sum(r.refusal is None for r in plan.rows.values()),
+        "listed_by_reason": plan.by_reason(),
+        "opening_lines": sum(h.opening is not None for h in plan.histories),
+        "cutover_lines": sum(h.cutover is not None for h in plan.histories),
+        "negative_on_hand_histories": plan.blocking_histories,
+        "counted": plan.counts(),
+    }
+
+
+# --- reconciliation (SELECT only) ---------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, order=True)
+class Finding:
+    kind: str
+    scope: str = ""  # an item and warehouse id, or a movement id; never a code, a name or a value
+
+
+@dataclass(frozen=True)
+class ValueGap:
+    """The gap between the landed movements and ledger account 1300, split into named causes (design 2.4). Nothing here
+    is posted. ``unexplained`` is what the named causes leave; it is shown, never plugged. Causes are exclusive:
+    each landed movement is in exactly one bucket, and the ledger side is only entries no landed movement cites."""
+
+    movements_value: Decimal
+    ledger_balance: Decimal
+    gap: Decimal
+    counts: Decimal  # landed count rows
+    no_journal: Decimal  # landed v1 movements v1 never posted (and are not counts)
+    named_lines: Decimal  # the opening and cutover lines (v2 only; never posted)
+    cost_adjusted: Decimal  # landed posted movements: the landed value minus v1's own recorded value
+    ledger_without_movement: Decimal  # 1300 entries no landed movement cites (negative: they lower the gap)
+    unexplained: Decimal
+
+
+@dataclass(frozen=True)
+class Reconciliation:
+    source_movements: int
+    landed: int  # v1 movements present in the destination
+    listed: int  # absent, each with a named reason
+    by_reason: tuple[tuple[str, int], ...]
+    histories: int
+    named_lines: tuple[tuple[str, int], ...]  # reason -> lines in the destination
+    quantity_histories_checked: int
+    lots_differing: int  # (item, warehouse, lot) whose v2 quantity differs from v1's, explained or not
+    value: ValueGap | None
+    findings: tuple[Finding, ...] = ()
+
+    @property
+    def balanced(self) -> bool:
+        """Every v1 movement id is landed or listed with a reason, once, and nothing differs."""
+
+        return not self.findings and self.source_movements == self.landed + self.listed
+
+
+def _sum(values: Iterable[Decimal]) -> Decimal:
+    return q6(sum(values, ZERO))
+
+
+def _ledger(source: sa.Connection, landed_journals: set[str]) -> tuple[Decimal, Decimal] | None:
+    """(balance of account 1300, of which entries no landed movement cites); None without v1's ledger."""
+
+    rows = _probe(
+        source,
+        "SELECT journal_entry_id, debit_amount, credit_amount FROM posted_ledger_line WHERE account_code = :a",
+        {"a": LEDGER_ACCOUNT},
+    )
+    if rows is None:
+        return None
+    balance = without = ZERO
+    for journal, debit, credit in rows:
+        net = (_dec(debit) or ZERO) - (_dec(credit) or ZERO)
+        balance += net
+        if journal is None or canonical(journal) not in landed_journals:
+            without += net
+    return q6(balance), q6(without)
+
+
+def _journal_ids(source: sa.Connection) -> dict[str, str]:
+    """Movement id -> its v1 journal id, for the movements v1 posted."""
+
+    return {
+        canonical(r[0]): canonical(r[1])
+        for r in source.execute(
+            sa.text(
+                "SELECT transaction_id, journal_entry_id FROM inventory_transaction WHERE journal_entry_id IS NOT NULL"
+            )
+        )
+    }
+
+
+def reconcile(
+    source: sa.Connection,
+    destination: sa.Connection,
+    *,
+    movement_table: str = "mod_inventory.stock_movements",
+    item_table: str = "mod_inventory.items",
+    warehouse_table: str = "mod_inventory.warehouses",
+    lot_table: str = "mod_inventory.lots",
+    tenant: Any = None,
+) -> Reconciliation:
+    """SELECT-only comparison of the v1 movements with what landed (design tests 2.5 numbers 7 and 8's inputs).
+
+    Every v1 movement id is landed or has a named reason (the plan's refusals, or an item, warehouse or lot that did not
+    land); any other absent movement is a finding. Per history the landed quantity (named lines included) must equal
+    v1's on-hand. Ids and counts only. ``tenant`` limits every destination read to one tenant (a shared destination)."""
+
+    scope, args = (" WHERE tenant_id = :tenant", {"tenant": tenant}) if tenant is not None else ("", {})
+    plan = build_plan(source)
+    landed_rows: dict[str, tuple[str, str, str | None, Decimal, Decimal]] = {}
+    line_totals: Counter[str] = Counter()
+    by_history: dict[tuple[str, str], Decimal] = defaultdict(lambda: ZERO)
+    value_by_history: dict[tuple[str, str], Decimal] = defaultdict(lambda: ZERO)
+    by_lot: dict[tuple[str, str, str], Decimal] = defaultdict(lambda: ZERO)
+    for row in destination.execute(
+        sa.text(
+            "SELECT id, item_id, warehouse_id, lot_id, quantity_delta, value_delta, source_ref "  # noqa: S608
+            f"FROM {movement_table}{scope}"
+        ),
+        args,
+    ):
+        key, item, warehouse = canonical(row[0]), canonical(row[1]), canonical(row[2])
+        lot = canonical(row[3]) if row[3] is not None else None
+        delta, value = _dec(row[4]) or ZERO, _dec(row[5]) or ZERO
+        ref = str(row[6] or "")
+        if ref.startswith(LINE_SOURCE_PREFIX):
+            line_totals[ref[len(LINE_SOURCE_PREFIX) :].partition(":")[0]] += 1
+        elif key in plan.movements:
+            landed_rows[key] = (item, warehouse, lot, delta, value)
+        by_history[(item, warehouse)] += delta
+        value_by_history[(item, warehouse)] += value
+        if lot is not None and not ref.startswith(LINE_SOURCE_PREFIX):
+            by_lot[(item, warehouse, lot)] += delta
+    items = {canonical(r[0]) for r in destination.execute(sa.text(f"SELECT id FROM {item_table}{scope}"), args)}  # noqa: S608
+    warehouses = {
+        canonical(r[0])
+        for r in destination.execute(sa.text(f"SELECT id FROM {warehouse_table}{scope}"), args)  # noqa: S608
+    }
+    lots = {canonical(r[0]) for r in destination.execute(sa.text(f"SELECT id FROM {lot_table}{scope}"), args)}  # noqa: S608
+    findings: list[Finding] = []
+    by_reason: Counter[str] = Counter()
+    landed = listed = 0
+    missing_parent: set[tuple[str, str]] = set()
+    for key, movement in sorted(plan.movements.items()):
+        row = plan.rows[key]
+        present = key in landed_rows
+        if present:
+            landed += 1
+            if row.refusal is not None:
+                findings.append(Finding("landed_but_listed", key))
+            continue
+        if row.refusal is not None:
+            reason = row.refusal
+        elif (
+            movement.item not in items
+            or movement.warehouse not in warehouses
+            or (movement.lot is not None and movement.lot not in lots)
+        ):
+            reason = REFUSE_PARENT_NOT_LANDED
+            missing_parent.add((movement.item, movement.warehouse))
+        else:
+            findings.append(Finding("movement_missing_without_a_reason", key))
+            continue
+        listed += 1
+        by_reason[reason] += 1
+    # per history: the landed quantity (lines included) equals v1's on-hand, and the value ends where the plan says
+    checked = 0
+    explained_lot_histories: set[tuple[str, str]] = set()
+    for history in plan.histories:
+        pair = (history.item, history.warehouse)
+        if history.refusal is not None:
+            if by_history.get(pair, ZERO) != 0:
+                findings.append(Finding("refused_history_has_landed_quantity", f"{history.item}:{history.warehouse}"))
+            continue
+        if history.affected:
+            explained_lot_histories.add(pair)
+        if pair in missing_parent:
+            continue
+        checked += 1
+        scope = f"{history.item}:{history.warehouse}"
+        if q6(by_history.get(pair, ZERO)) != q6(history.v1_on_hand):
+            findings.append(Finding("history_quantity_differs", scope))
+        if q6(value_by_history.get(pair, ZERO)) != q6(history.last_value):
+            findings.append(Finding("history_value_differs", scope))
+    # per lot: v1's own sum of the stored quantities by lot against what landed; a difference is explained only when the
+    # history has a count, a listed movement, a decreasing return or a named line
+    v1_by_lot: dict[tuple[str, str, str], Decimal] = defaultdict(lambda: ZERO)
+    for m in plan.movements.values():
+        if m.lot is not None:
+            v1_by_lot[(m.item, m.warehouse, m.lot)] += v1_signed_quantity(m)
+    differing = 0
+    for lot_key in sorted(set(v1_by_lot) | set(by_lot)):
+        if q6(v1_by_lot.get(lot_key, ZERO)) != q6(by_lot.get(lot_key, ZERO)):
+            differing += 1
+            if lot_key[:2] not in explained_lot_histories and lot_key[:2] not in missing_parent:
+                findings.append(Finding("lot_quantity_differs", ":".join(lot_key)))
+    value = _value_gap(source, plan, landed_rows, line_totals, destination, movement_table, scope, args)
+    return Reconciliation(
+        source_movements=len(plan.movements),
+        landed=landed,
+        listed=listed,
+        by_reason=tuple(sorted(by_reason.items())),
+        histories=len(plan.histories),
+        named_lines=tuple(sorted(line_totals.items())),
+        quantity_histories_checked=checked,
+        lots_differing=differing,
+        value=value,
+        findings=tuple(sorted(findings)),
+    )
+
+
+def _value_gap(
+    source: sa.Connection,
+    plan: StockPlan,
+    landed_rows: Mapping[str, tuple[str, str, str | None, Decimal, Decimal]],
+    line_totals: Mapping[str, int],
+    destination: sa.Connection,
+    movement_table: str,
+    scope: str = "",
+    args: Mapping[str, Any] | None = None,
+) -> ValueGap | None:
+    """The 1300 gap split into named causes. None when v1's ledger is not in the extract (it is then never guessed)."""
+
+    journals = _journal_ids(source)
+    cited = {journals[key] for key in landed_rows if key in journals}
+    ledger = _ledger(source, cited)
+    if ledger is None:
+        return None
+    balance, without = ledger
+    total = _sum(
+        _dec(r[0]) or ZERO
+        for r in destination.execute(sa.text(f"SELECT value_delta FROM {movement_table}{scope}"), dict(args or {}))  # noqa: S608
+    )
+    counts = no_journal = cost_adjusted = ZERO
+    movements_of_v1 = ZERO
+    for key, (_item, _warehouse, _lot, _delta, value) in landed_rows.items():
+        movements_of_v1 += value
+        row = plan.rows[key]
+        if row.is_count:
+            counts += value
+        elif not row.journal:
+            no_journal += value
+        else:
+            cost_adjusted += value - row.recorded_value
+    named = total - movements_of_v1
+    gap = q6(total - balance)
+    explained = counts + no_journal + named + cost_adjusted - without
+    return ValueGap(
+        movements_value=total,
+        ledger_balance=balance,
+        gap=gap,
+        counts=q6(counts),
+        no_journal=q6(no_journal),
+        named_lines=q6(named),
+        cost_adjusted=q6(cost_adjusted),
+        ledger_without_movement=q6(-without),
+        unexplained=q6(gap - explained),
+    )
+
+
+__all__ = [
+    "COUNTS",
+    "COUNT_COST_CAPPED",
+    "COUNT_COST_ESTIMATED",
+    "COUNT_COUNT_LANDED",
+    "COUNT_ORDER_WITHOUT_NAME",
+    "COUNT_RECEIPT_COST_MISSING",
+    "COUNT_RETURN_DECREASE",
+    "COUNT_VALUE_RELEASED",
+    "DETAIL_CUTOVER",
+    "DETAIL_LINE_COST_MISSING",
+    "DETAIL_OPENING",
+    "DETAIL_PARENT_NOT_LANDED",
+    "KIND_BY_TYPE",
+    "LEDGER_ACCOUNT",
+    "LINE_KIND",
+    "LINE_SOURCE_PREFIX",
+    "MAP_NAME",
+    "REASON_CUTOVER",
+    "REASON_OPENING",
+    "REFUSALS",
+    "REFUSE_COST",
+    "REFUSE_COUNT_NO_CHANGE",
+    "REFUSE_DATE",
+    "REFUSE_NEGATIVE_AFTER_COUNT",
+    "REFUSE_NEGATIVE_ON_HAND",
+    "REFUSE_NO_CHANGE",
+    "REFUSE_PARENT_NOT_LANDED",
+    "REFUSE_QUANTITY",
+    "REFUSE_TYPE",
+    "STEP",
+    "Finding",
+    "HistoryPlan",
+    "NamedLine",
+    "Reconciliation",
+    "RowPlan",
+    "SourceMovement",
+    "StockPlan",
+    "ValueGap",
+    "basis",
+    "build_plan",
+    "canonical",
+    "histories_detail",
+    "is_count",
+    "line_rows",
+    "plan_movements",
+    "q6",
+    "read_movements",
+    "reconcile",
+    "summary",
+    "v1_signed_quantity",
+]

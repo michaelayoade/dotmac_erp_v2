@@ -947,7 +947,6 @@ def test_wave36_rulings_narrow_missing_to_named_decisions() -> None:
         "mod_expenses.expense_lifecycle_events": ("actor_reference",),
         "mod_procurement.bid_evaluations": ("content_sha256",),
         "mod_expenses.expense_requests": ("needed_by",),
-        "mod_inventory.stock_movements": ("value_after",),
         "mod_documents.documents": ("sensitivity", "handling_instructions"),
     }
     for dest, spec in by_dest.items():

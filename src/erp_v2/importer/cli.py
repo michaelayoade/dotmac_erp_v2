@@ -37,7 +37,7 @@ import sqlalchemy as sa
 from sqlalchemy.pool import NullPool
 
 from erp_v2.importer import census as table_census
-from erp_v2.importer import legacy_quotes
+from erp_v2.importer import legacy_quotes, stock_history
 from erp_v2.importer import rejection_gate as gate
 from erp_v2.importer.destination_guard import (
     INCOMPLETE_CODE,
@@ -809,7 +809,7 @@ def _mint_context(args: argparse.Namespace, run_constants: dict[str, object]) ->
 # these two tuples plus the MAP_MINTS values (lazy, before the consuming spec) cover
 # them all, and tests/test_importer_cli.py asserts it.
 EXECUTE_PRE_MINTS = ("kernel_tenants", "functional_currency_settings")  # tenants first; FK parent
-EXECUTE_POST_MINTS = ("pay_rule_bases", "tax_rules", "payee_bank_instructions")
+EXECUTE_POST_MINTS = ("pay_rule_bases", "tax_rules", "payee_bank_instructions", "stock_history_lines")
 
 
 def _void_governance(manifest) -> VoidGovernance | None:
@@ -1044,6 +1044,29 @@ def _history_cutoff_side_file(reports, receipt_path: Path) -> str | None:
     path = receipt_path.with_name(receipt_path.name + ".history_cutoff.json")
     write_side_file(path, body)
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+STOCK_HISTORY_FILE_SUFFIX = ".stock-histories.json"
+
+
+def _stock_history_receipt(
+    enrolment: EnrolmentMaps, source_conn: sa.Connection, receipt_path: Path
+) -> dict[str, object]:
+    """Importer fix 7: the stock histories' counts for the receipt, and the AFFECTED histories (item and warehouse
+    codes, what each needs, every listed movement id) in a mode-600 side file for the store to count. The codes never
+    reach the receipt body or a log. ``{"ran": False}`` when the run did not build the stock movement map."""
+
+    plan = enrolment.stock_plan()
+    if plan is None:
+        return {"ran": False}
+    section: dict[str, object] = {"ran": True, **stock_history.summary(plan)}
+    side = receipt_path.with_name(receipt_path.name + STOCK_HISTORY_FILE_SUFFIX)
+    try:
+        section["side_file"] = side.name
+        section["side_file_sha256"] = write_private_json(side, stock_history.histories_detail(plan, source_conn))
+    except OSError as exc:
+        section["side_file_error"] = type(exc).__name__
+    return section
 
 
 def _guard_destination(
@@ -1322,6 +1345,8 @@ def cmd_execute(args: argparse.Namespace) -> int:
             # row they reference is imported (same caller transaction;
             # dry-run rollback below covers them).
             post_mints = tuple(enrolment.mint(step) for step in EXECUTE_POST_MINTS)
+        # Importer fix 7: the affected stock histories (read from the source while it is still open).
+        stock_section = _stock_history_receipt(enrolment, source_conn, Path(args.receipt))
         # Census CHECK 2: the destination counted again after every spec and mint, before the lifecycle transitions
         # (which update statuses of rows already counted).
         try:
@@ -1370,6 +1395,7 @@ def cmd_execute(args: argparse.Namespace) -> int:
         and not sub_origin["incomplete"]
         and not transforms_incomplete
         and cutoff_side_error is None
+        and "side_file_error" not in stock_section
         and not resolution.get("refusal_sources_incomplete")
         and not destination_guard.not_empty
     )
@@ -1423,6 +1449,7 @@ def cmd_execute(args: argparse.Namespace) -> int:
             ],
             superseded_orphans=superseded_orphans,
             landed_values=landed_values,
+            stock_history_blocks=(enrolment.stock_plan().blocking_histories if enrolment.stock_plan() else 0),
         )
         gate_families = gate.collect_families(attributed, census_section)
         gate_section = gate.evaluate(
@@ -1516,6 +1543,7 @@ def cmd_execute(args: argparse.Namespace) -> int:
         "exceptions": _exception_rows(attributed, (*result.exceptions, *transition_exceptions)),
         "sub_origin": sub_origin,
         "legacy_quotes": legacy_quotes.receipt_section(result.reports, dry_run=not args.apply),
+        "stock_history": stock_section,
         "destination_guard": destination_guard.as_dict(),
         # Top level, an ISO date or null: B-9r requires it and refuses a mismatch with the opening as-of date.
         "history_cutoff": cutoff_section.get("history_cutoff"),

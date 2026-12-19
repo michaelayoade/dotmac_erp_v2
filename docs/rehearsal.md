@@ -120,7 +120,7 @@ including an old receipt without those fields, is a stop. `complete` stays an F8
 8. **Parity verification** before any flip discussion:
    GL balances by account/period, AR/AP open positions, payroll
    run totals + year-to-date liabilities, inventory
-   quantities/valuation (costing replay for `value_after`),
+   quantities/valuation (the importer's stock history replay, fix 7: `value_after`),
    per-table read/written vs receipt, exception decisions
    recorded per row class. Record total duration
    (dump + restore + genesis + transform + verification) as the
@@ -130,12 +130,12 @@ including an old receipt without those fields, is a stop. `complete` stays an F8
    destination (`ERP_WEB_ENABLED` per packet), sign in, load
    People/Finance/Payroll/Inventory workspaces.
 
-## Known blocked specs at rehearsal start (5)
+## Known blocked specs at rehearsal start (4)
 
 `tax_returns` (regenerate-vs-archive ruling), expense lifecycle
-`actor_reference`, expense request `needed_by`, inventory
-`value_after` (costing replay), HR document
-sensitivity/handling (classification ruling). Their rows stay in
+`actor_reference`, expense request `needed_by`, HR document
+sensitivity/handling (classification ruling). (Inventory `value_after`
+was the fifth: importer fix 7 replays it, see below.) Their rows stay in
 legacy as the system of record until ruled — they block Gate 5,
 not Gate 4 findings collection.
 
@@ -635,3 +635,57 @@ approved list and its gate were approved with "Go: build the three PRs" (registe
   the snapshot.
 - **Dates.** `starts_at`, `due_at` and `completed_at` are dates at 00:00 UTC (the UTC session pin of fix 5; `completed_at`
   is written as an explicit UTC midnight, so it does not depend on the session). Compare as dates.
+
+### Importer fix 7: stock history
+
+Design `c0-asset-stock-design` section 2, Michael's go of 2026-12-19 (register v3334, rulings v3328: named correcting
+lines). v1 `inventory_transaction` (8,702 movements) lands in `mod_inventory.stock_movements`. **Nothing is posted and no
+ledger line changes.** Every movement lands or is listed by id once; nothing is dropped for an opening balance.
+
+- **The rule** (`importer/stock_history.py`, checked against the v1 code: `wac_valuation`, `balance`, `count`).
+  (1) The landed change is v1's quantity after minus before, never the stored quantity (whose sign depends on the type),
+  so a break between neighbours refuses nothing. (2) Order is v1's own valuation order: the ERPNext name (v1
+  `sync_entity`, else the row's `erpnext_id`; unnamed last), then date, creation time, id. (3) A stock count (a
+  COUNT_ADJUSTMENT, or an ADJUSTMENT whose before equals its after) sets the level: it lands as counted level minus the
+  running level, or is listed (`stock_count_no_change`) when that is zero. (4) A history that starts above zero, or would
+  go below zero before its first count, gets ONE named opening line. (5) If v2's end differs from v1's on-hand, ONE named
+  cutover line covers the difference. (6) Only a history whose v1 on-hand is itself negative is refused, whole, by name.
+- **Where the code differs from the design (the stricter reading is taken).** The design says "ERPNext rows by name, then
+  v1's own rows by creation time"; v1's code sorts by name (nulls last), then date, then creation time, then id, and so
+  does the import. v1 infers a sign from the stored quantity when a movement's before equals its after; here such a
+  movement (other than a count) is listed (`stock_movement_no_change`), never guessed. v1's valuation treats only
+  before = after as "set the level"; design test 4 needs a COUNT_ADJUSTMENT with before not equal to after to set it too,
+  so both are counts. v1's on-hand (`get_on_hand`) adds every RETURN and ignores counts and the stock a history started
+  with: the end figure used is that sum plus the history's starting stock, so a supplier return that lowered stock, and a
+  count the store has not posted in v1, each leave one named cutover line (twice the returned quantity, resp. the
+  count's difference) until the store counts in v1. Names are ordered by code point, not the database collation.
+- **Named lines** are `adjustment` movements (never a receipt, issue or sale) with `source_ref`
+  `legacy-stock-line:<opening_line|cutover_line>:<item id>:<warehouse id>`, deterministic ids (uuid5 of the step, tenant
+  and reference), no lot, `created_at = updated_at = occurred_at`. The opening line is dated one microsecond before the
+  history's first movement and takes the history's first recorded cost; the cutover line is dated at the latest movement
+  date of the extract (the manifest holds no cutover date) and takes the running average. They are made by the mint step
+  `stock_history_lines` (post mint, runs with `--mint`, after the movements), a reference already present is `existing`.
+- **Refused by name** (`transform_queue:<code>`, one family each in the census and gate):
+  `stock_history_v1_on_hand_negative` (also sets `failures.stock_history_negative_on_hand`, so the census is never proven
+  and the run is never accepted: no ruling can accept it), `stock_history_negative_after_count`, `stock_movement_no_change`,
+  `stock_count_no_change`, `stock_transaction_type_unmapped`, `stock_movement_quantity_unusable`,
+  `stock_movement_cost_unusable`, `stock_movement_date_unusable`. `kind` is checked after landing
+  (`landed_vocabulary`, `MovementKind`: the module has no database check).
+- **Counted conditions** (gate families `assumption:<code>`, each needs a ruling): `stock_count_landed_as_computed_change`,
+  `stock_return_landed_as_decrease`, `stock_movement_cost_estimated`, `stock_movement_cost_capped`,
+  `stock_movement_value_released_at_zero`, `stock_movement_receipt_cost_missing`, `stock_order_without_erpnext_name`, and
+  from the mint `stock_opening_line_minted`, `stock_cutover_line_minted`, `stock_named_line_cost_missing`,
+  `stock_line_history_parent_not_landed`.
+- **Receipt.** `stock_history` holds counts only. The affected histories (item and warehouse codes, what each needs, every
+  listed movement id by reason) are in the mode-600 side file `<receipt>.stock-histories.json` (sha256 in the receipt),
+  for the store to count; codes never reach a log. A dry run lists them too.
+- **Reconciliation** (`stock_history.reconcile(source, destination)`, SELECT only, ids and counts): every v1 movement id is
+  landed or listed with a reason once (`balanced`); per history the landed quantity (named lines included) equals v1's
+  figure and the landed value ends where the replay says; per lot, v1's sum against landed (a difference is explained
+  only by a count, a listed movement, a decreasing return or a named line). The gap to ledger account 1300 is split into
+  named causes (`counts`, `no_journal`, `named_lines`, `cost_adjusted`, `ledger_without_movement`) and `unexplained`,
+  which is shown and never plugged. Not wired into `execute`.
+- **Open points.** (a) `stock_balances` is a projection the module rebuilds (`rebuild_balance`, needs its native sum);
+  nothing in this importer calls it, so the packet must rebuild each history after landing. (b) Named lines carry no lot,
+  so a lot whose v1 quantity differs from v2's is reported, not fixed. (c) The cutover date is derived from the extract.
+  (d) No part of this has been run on a host: hosted CI is the first run.
