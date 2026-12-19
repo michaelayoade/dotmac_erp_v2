@@ -91,6 +91,12 @@ V1_LABELS = {
 }
 
 
+# closed maps whose answer is read through the per-document draft-first basis, not as a rewrite map of a pairing
+DRAFT_FIRST_STATUS_MAPS = frozenset(
+    {"requisition_status_by_legacy", "rfq_status_by_legacy", "quotation_status_by_legacy"}
+)
+
+
 def _labels(name: str) -> tuple[set[str], set[str]]:
     _reason, mapped, refused = sm.STATUS_MAP_SPECS[name]
     return set(mapped), set(refused)
@@ -196,6 +202,10 @@ def test_requisition_values_are_starter_statuses() -> None:
 
 def test_builders_are_registered_and_return_the_closed_maps() -> None:
     for name in sm.STATUS_MAP_SPECS:
+        if name in DRAFT_FIRST_STATUS_MAPS:
+            # read only through the draft-first basis of the document (importer/draft_first.py), never as a rewrite
+            assert name not in MAP_BUILDERS
+            continue
         assert MAP_BUILDERS[name](None, None) == sm.status_map(name)
 
 
@@ -244,10 +254,9 @@ def test_pairings_declare_the_ruled_maps() -> None:
     assert cases.fk_rewrites == {"status": "case_status_by_legacy", "severity": "case_severity_by_legacy"}
     assert _pairing("hr_attendance_requests").fk_rewrites == {"status": "attendance_request_status_by_legacy"}
     assert _pairing("fleet_maintenance_records").fk_rewrites == {"status": "maintenance_status_by_legacy"}
-    assert _pairing("mod_procurement.purchase_requisitions").fk_rewrites == {
-        "status": "requisition_status_by_legacy",
-        "urgency": "requisition_urgency_by_legacy",
-    }
+    requisitions = _pairing("mod_procurement.purchase_requisitions")
+    assert requisitions.fk_rewrites == {"urgency": "requisition_urgency_by_legacy"}
+    assert requisitions.lookups == {"status": ("requisition_basis", "id", "status")}  # draft first (design B-2)
 
 
 def _land(labels, name="applicant_status_by_legacy"):

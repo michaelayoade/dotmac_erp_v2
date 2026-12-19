@@ -43,6 +43,8 @@ import sqlalchemy as sa
 from erp_v2.importer import (
     asset_register,
     claims,
+    disposals,
+    draft_first,
     legacy_quotes,
     payslip_lines,
     project_tasks,
@@ -198,8 +200,16 @@ def _case_severity_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict
     return status_maps.status_map("case_severity_by_legacy")
 
 
-def _requisition_status_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
-    return status_maps.status_map("requisition_status_by_legacy")
+def _rfq_method_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map("rfq_method_by_legacy")
+
+
+def _evaluation_status_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map("evaluation_status_by_legacy")
+
+
+def _asset_disposal_method_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map("asset_disposal_method_by_legacy")
 
 
 def _requisition_urgency_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
@@ -348,6 +358,18 @@ def _claim_landed(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
 
 def _claim_action_basis(source: sa.Connection, dest: sa.Connection) -> dict[Any, dict[str, Any]]:
     return claims.claim_action_basis(source)
+
+
+def _draft_first_basis(family: draft_first.Family) -> Any:
+    return lambda source, dest: draft_first.basis(source, family)
+
+
+def _draft_first_landed(family: draft_first.Family) -> Any:
+    return lambda source, dest: draft_first.landed(source, family)
+
+
+def _asset_disposal_basis(source: sa.Connection, dest: sa.Connection) -> dict[Any, dict[str, Any]]:
+    return disposals.basis(source)
 
 
 def _customer_status_by_active_flag(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
@@ -1519,6 +1541,9 @@ MAP_BUILDERS: Final[Mapping[str, Any]] = {
     "task_priority_by_legacy": _task_priority_by_legacy,
     "task_status_by_legacy": _task_status_by_legacy,
     "ticket_comment_basis": _ticket_comment_basis,
+    **{f.basis_map: _draft_first_basis(f) for f in draft_first.FAMILIES.values()},
+    **{f.landed_map: _draft_first_landed(f) for f in draft_first.FAMILIES.values()},
+    disposals.MAP_NAME: _asset_disposal_basis,
     claims.STATUS_MAP: _claim_status_basis,
     claims.LANDED_MAP: _claim_landed,
     claims.ACTION_MAP: _claim_action_basis,
@@ -1531,7 +1556,9 @@ MAP_BUILDERS: Final[Mapping[str, Any]] = {
     "ticket_status_by_legacy": _ticket_status_by_legacy,
     "maintenance_status_by_legacy": _maintenance_status_by_legacy,
     "offer_status_by_legacy": _offer_status_by_legacy,
-    "requisition_status_by_legacy": _requisition_status_by_legacy,
+    "rfq_method_by_legacy": _rfq_method_by_legacy,
+    "evaluation_status_by_legacy": _evaluation_status_by_legacy,
+    "asset_disposal_method_by_legacy": _asset_disposal_method_by_legacy,
     "requisition_urgency_by_legacy": _requisition_urgency_by_legacy,
     "form_version_status_by_legacy": _form_version_status_by_legacy,
     "legacy_lowercase_status": _legacy_lowercase_status,

@@ -18,7 +18,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Final
 
-from erp_v2.importer import claims
+from erp_v2.importer import claims, disposals, draft_first
 from erp_v2.importer.spec import (
     SourceRowRefusal,
     TransformSpec,
@@ -472,12 +472,12 @@ WAVE3_PAIRINGS: Final[tuple[Pairing, ...]] = (
         "mod_procurement.purchase_requisitions",
         "public.purchase_requisition",
         renames={"requested_on": "requisition_date"},
-        fk_rewrites={
-            "status": "requisition_status_by_legacy",
-            "urgency": "requisition_urgency_by_legacy",
-        },
+        fk_rewrites={"urgency": "requisition_urgency_by_legacy"},
+        lookups={"status": (draft_first.REQUISITIONS.basis_map, "id", "status")},
         note="legacy requisition has no organization column: tenant comes from the run extent; status/urgency are "
-        "closed total maps (importer/status_maps.py), CONVERTED is a named refusal (v2 sourced is not the same fact)",
+        "closed total maps (importer/status_maps.py), CONVERTED is a named refusal (v2 sourced is not the same fact). "
+        "Design B-2: a requisition lands draft (its lines are refused once it has left draft) and the status walk "
+        "(transitions) moves it to the mapped word (draft_first.py)",
     ),
     Pairing(
         "mod_procurement.purchase_requisition_lines",
@@ -487,6 +487,8 @@ WAVE3_PAIRINGS: Final[tuple[Pairing, ...]] = (
             "estimated_unit_cost": "estimated_unit_price",
             "estimated_total": "estimated_amount",
         },
+        fk_rewrites={"requisition_id": draft_first.REQUISITIONS.landed_map},
+        note="a line of a requisition that does not land is a named refusal, requisition_not_landed",
     ),
     Pairing(
         "mod_procurement.sourcing_events",
@@ -501,21 +503,31 @@ WAVE3_PAIRINGS: Final[tuple[Pairing, ...]] = (
             "estimated_amount": "estimated_value",
             "created_by_ref": "created_by_user_id",
         },
-        note="tenant from the run extent (legacy RFQ carries no org column)",
+        fk_rewrites={"method": "rfq_method_by_legacy"},
+        lookups={"status": (draft_first.RFQS.basis_map, "id", "status")},
+        note="tenant from the run extent (legacy RFQ carries no org column). Design 5 and B-2: the method is a closed "
+        "map (lower case), the RFQ lands draft (invitations are refused once it has published) and the status walk "
+        "moves it to its mapped word",
     ),
     Pairing(
         "mod_procurement.sourcing_invitations",
         "public.rfq_invitation",
         renames={"event_id": "rfq_id"},
-        note="tenant/invited_by from the run extent",
+        fk_rewrites={"event_id": draft_first.RFQS.landed_map},
+        note="tenant/invited_by from the run extent; an invitation to an RFQ that does not land is a named refusal, "
+        "rfq_not_landed",
     ),
     Pairing(
         "mod_procurement.bid_submissions",
         "public.quotation_response",
         row_hash_columns=("content_sha256",),
         renames={"event_id": "rfq_id", "source_event_id": "response_id"},
+        fk_rewrites={"event_id": draft_first.RFQS.landed_map},
+        lookups={"status": (draft_first.QUOTATIONS.basis_map, "id", "status")},
         note="source_event_id is the legacy response's own id in the source "
-        "system; content_sha256 computes over the imported row",
+        "system; content_sha256 computes over the imported row. Design 5 and B-2: RECEIVED/UNDER_EVALUATION/"
+        "ACCEPTED/REJECTED -> submitted/under_evaluation/selected/rejected; the bid lands draft (its lines are refused "
+        "once it has been submitted) and the status walk moves it",
     ),
     Pairing(
         "mod_procurement.bid_lines",
@@ -525,7 +537,10 @@ WAVE3_PAIRINGS: Final[tuple[Pairing, ...]] = (
             "sourcing_line_id": "requisition_line_id",
             "line_total": "line_amount",
         },
-        fk_rewrites={"sourcing_line_id": "sourcing_line_by_requisition_line"},
+        fk_rewrites={
+            "sourcing_line_id": "sourcing_line_by_requisition_line",
+            "bid_id": draft_first.QUOTATIONS.landed_map,
+        },
         lookups={"event_id": ("bid_submission", "bid_id", "event_id")},
         note="sourcing lines are GENERATED snapshots of requisition lines - "
         "the rewrite map binds them; event via the parent bid lookup",
@@ -539,13 +554,15 @@ WAVE3_PAIRINGS: Final[tuple[Pairing, ...]] = (
             "evaluated_at": "evaluation_date",
             "evaluated_by_ref": "evaluated_by_user_id",
         },
+        fk_rewrites={"status": "evaluation_status_by_legacy", "event_id": draft_first.RFQS.landed_map},
         lookups={
             "scores_json": ("bid_scores", "id", "scores_json"),
             "selected_total_score": ("bid_scores", "id", "selected_total_score"),
         },
         note="scores assemble at enrolment from legacy bid_evaluation_score "
         "rows (criterion codes slugified from criterion_name; weighted "
-        "totals sum the legacy weighted_score column)",
+        "totals sum the legacy weighted_score column). Design 5: COMPLETED/APPROVED land as the same words in lower "
+        "case; DRAFT and IN_PROGRESS are refused, evaluation_not_finished (v2 holds only finished evaluations)",
     ),
     Pairing(
         "mod_procurement.purchase_orders",
@@ -555,13 +572,20 @@ WAVE3_PAIRINGS: Final[tuple[Pairing, ...]] = (
             "order_number": "po_number",
             "ordered_on": "po_date",
             "terms": "terms_and_conditions",
+            "created_by_ref": "created_by_user_id",
         },
-        note="source requisition/evaluation links resolve via procurement evidence at rehearsal",
+        lookups={"status": (draft_first.ORDERS.basis_map, "id", "status")},
+        note="design 4: the v1 word maps by word (orders.py), a received word must agree with the line quantities, and "
+        "v1's created_by_user_id is the creator. Every order is REFUSED BY NAME, order_outside_source_unavailable, "
+        "until "
+        "Starter procurement 0.1.0a2 lets an order name an outside source (ck_purchase_orders_source_required: v1 has "
+        "no requisition or evaluation link); the importer never fills the link, so B-1 lets the table run",
     ),
     Pairing(
         "mod_procurement.purchase_order_lines",
         "public.purchase_order_line",
         renames={"order_id": "po_id"},
+        fk_rewrites={"order_id": draft_first.ORDERS.landed_map},
         lookups={"unit": ("inventory_item", "item_ref", "base_uom")},
         note="unit from the item's base_uom via the enrolment item map; "
         "free-text lines without item_id exception for a unit ruling",
@@ -688,16 +712,21 @@ WAVE3_PAIRINGS: Final[tuple[Pairing, ...]] = (
             "requested_on": "disposal_date",
             "requested_by_id": "created_by_user_id",
             "reason": "disposal_reason",
-            "disposed_on": "disposal_date",
             "approved_by_id": "approved_by_user_id",
             "recipient_ref": "buyer_reference",
             "external_authorization_ref": "authorization_reference",
             "external_finance_ref": "journal_entry_id",
         },
-        constants={"status": "completed"},
-        note="legacy disposal rows are completed facts (DisposalStatus); "
-        "tenant from the run extent (no org column); proceeds/gain-loss "
-        "amounts are finance consequences, not registry columns",
+        fk_rewrites={"method": "asset_disposal_method_by_legacy"},
+        lookups={
+            "status": (disposals.MAP_NAME, "id", "status"),
+            "disposed_on": (disposals.MAP_NAME, "id", "disposed_on"),
+        },
+        note="design c0-status-words 6: a v1 disposal exists before it is approved and only approval retires the "
+        "asset, so approved -> completed with the date of disposal, not approved -> requested with NO date of disposal "
+        "(disposals.py; an empty reason, a half approval and two open requests for one asset are named refusals); the "
+        "method is a closed map (SCRAPPING -> scrap, INSURANCE_CLAIM -> insurance); tenant from the run extent (no "
+        "org column); proceeds/gain-loss amounts are finance consequences, not registry columns",
     ),
     Pairing(
         "mod_assets.asset_lifecycle_events",

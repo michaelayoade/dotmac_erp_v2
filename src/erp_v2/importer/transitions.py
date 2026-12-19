@@ -48,7 +48,7 @@ from uuid import UUID
 
 import sqlalchemy as sa
 
-from erp_v2.importer import claims
+from erp_v2.importer import claims, draft_first
 from erp_v2.importer.executor import RowException
 from erp_v2.importer.history_cutoff import REFUSAL_REQUIRED, HistoryCutoffRefused, bind, not_landed_predicate
 from erp_v2.importer.ledger_complete import NO_MODULE_STATUS_REASON
@@ -94,6 +94,10 @@ _INITIAL_STATUS: dict[str, str] = {
     "mod_accounting.fiscal_periods": "FUTURE",
     "mod_expenses.expense_claims": claims.INITIAL,
 }
+# Procurement documents (design B-2): land draft, get their lines, then one step to the word the closed map chose.
+for _family in draft_first.FAMILIES.values():
+    _LIFECYCLES[_family.destination] = draft_first.DirectPaths()
+    _INITIAL_STATUS[_family.destination] = draft_first.INITIAL
 
 # Extra SET clause applied on the journal DRAFT->POSTED step.
 # Source = legacy journal ID (UUIDs are preserved, so `id` IS the
@@ -425,6 +429,11 @@ def _run_family(
         for claim_id, final in claims.final_statuses(source).items():
             by_status.setdefault(final, []).append(claim_id)
         select_sql = None
+    elif spec.destination_table in draft_first.FAMILIES:
+        # Same for procurement documents: the closed map decides, and a refused document is not walked.
+        for doc_id, final in draft_first.final_statuses(source, draft_first.FAMILIES[spec.destination_table]).items():
+            by_status.setdefault(final, []).append(doc_id)
+        select_sql = None
     # A loser of a declared unique winner was refused at the executor ("duplicate_key_superseded:..."): it was never
     # imported, so it has no status to walk and must not get a second, false "row imported" exception.
     superseded = superseded_keys(source, spec, id_source) if spec.unique_winner is not None else frozenset()
@@ -678,6 +687,7 @@ def run_transitions(
         "mod_accounting.journal_entries",
         "mod_payables.supplier_invoices",
         claims.CLAIM_TABLE,
+        *draft_first.FAMILIES,
     ):
         spec = by_dest.get(dest_table)
         if spec is None:

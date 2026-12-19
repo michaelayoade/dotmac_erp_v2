@@ -127,6 +127,45 @@ REQUISITION_STATUS_MAPPED: Final[Mapping[str, str]] = {
 }
 REQUISITION_STATUS_REFUSED: Final = ("CONVERTED",)
 
+# v1 RFQStatus -> sourcing_events.status (procurement_sourcing_status): the same words, lower case (design 5).
+RFQ_STATUS_MAPPED: Final[Mapping[str, str]] = {
+    "DRAFT": "draft",
+    "PUBLISHED": "published",
+    "CLOSED": "closed",
+    "EVALUATED": "evaluated",
+    "AWARDED": "awarded",
+    "CANCELLED": "cancelled",
+}
+# v1 ProcurementMethod -> sourcing_events.method (procurement_sourcing_method): the same words, lower case.
+RFQ_METHOD_MAPPED: Final[Mapping[str, str]] = {
+    "DIRECT": "direct",
+    "SELECTIVE": "selective",
+    "OPEN_COMPETITIVE": "open_competitive",
+}
+# v1 QuotationResponseStatus -> bid_submissions.status (procurement_bid_status).
+QUOTATION_STATUS_MAPPED: Final[Mapping[str, str]] = {
+    "RECEIVED": "submitted",
+    "UNDER_EVALUATION": "under_evaluation",
+    "ACCEPTED": "selected",
+    "REJECTED": "rejected",
+}
+# v1 EvaluationStatus -> bid_evaluations.status (procurement_evaluation_status). v2 only holds finished evaluations, so
+# DRAFT and IN_PROGRESS are refused by their own name, `evaluation_not_finished`.
+EVALUATION_STATUS_MAPPED: Final[Mapping[str, str]] = {"COMPLETED": "completed", "APPROVED": "approved"}
+EVALUATION_NOT_FINISHED: Final = "evaluation_not_finished"
+EVALUATION_NOT_FINISHED_WORDS: Final = ("DRAFT", "IN_PROGRESS")
+# v1 DisposalType -> asset_disposals.method (ck_asset_disposals_method): lower case, SCRAPPING -> scrap and
+# INSURANCE_CLAIM -> insurance (design 6).
+DISPOSAL_METHOD_MAPPED: Final[Mapping[str, str]] = {
+    "SALE": "sale",
+    "SCRAPPING": "scrap",
+    "DONATION": "donation",
+    "THEFT": "theft",
+    "INSURANCE_CLAIM": "insurance",
+    "TRADE_IN": "trade_in",
+    "TRANSFER": "transfer",
+}
+
 # v1 UrgencyLevel; purchase_requisitions.urgency is free text in v2 whose default is "normal".
 REQUISITION_URGENCY_MAPPED: Final[Mapping[str, str]] = {
     "NORMAL": "normal",
@@ -361,6 +400,15 @@ STATUS_MAP_SPECS: Final[Mapping[str, tuple[str, Mapping[Any, str], tuple[Any, ..
         REQUISITION_STATUS_MAPPED,
         REQUISITION_STATUS_REFUSED,
     ),
+    "rfq_status_by_legacy": ("sourcing_event_status_unmapped", RFQ_STATUS_MAPPED, ()),
+    "rfq_method_by_legacy": ("sourcing_event_method_unmapped", RFQ_METHOD_MAPPED, ()),
+    "quotation_status_by_legacy": ("bid_submission_status_unmapped", QUOTATION_STATUS_MAPPED, ()),
+    "evaluation_status_by_legacy": (
+        "bid_evaluation_status_unmapped",
+        EVALUATION_STATUS_MAPPED,
+        EVALUATION_NOT_FINISHED_WORDS,
+    ),
+    "asset_disposal_method_by_legacy": ("asset_disposal_method_unmapped", DISPOSAL_METHOD_MAPPED, ()),
     "requisition_urgency_by_legacy": ("purchase_requisition_urgency_unmapped", REQUISITION_URGENCY_MAPPED, ()),
     "maintenance_status_by_legacy": ("maintenance_record_status_unmapped", MAINTENANCE_MAPPED, ()),
     "attendance_request_status_by_legacy": (
@@ -412,7 +460,11 @@ def status_map(name: str) -> dict[Any, Any]:
     """The closed total map registered under ``name`` (a fresh dict per call)."""
 
     reason, mapped, refused = STATUS_MAP_SPECS[name]
-    return build_map(reason, mapped, refused, null_ok=name in NULL_PASSES)
+    result = build_map(reason, mapped, refused, null_ok=name in NULL_PASSES)
+    if name == "evaluation_status_by_legacy":
+        for word in EVALUATION_NOT_FINISHED_WORDS:  # a v1 evaluation that is not finished has its own name
+            result[word] = {REFUSAL_KEY: EVALUATION_NOT_FINISHED}
+    return result
 
 
 __all__ = [
