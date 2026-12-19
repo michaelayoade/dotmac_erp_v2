@@ -291,6 +291,7 @@ class Finding:
 
 REASON_PROJECT_NOT_LANDED: Final = "project_not_landed"  # reconciliation only: named by the foreign key guard
 FINDING_MISSING: Final = "task_missing_without_a_reason"
+FINDING_ASSIGNEE_ROW_FOR_ABSENT_PERSON: Final = "assignee_row_for_person_not_landed"
 
 
 @dataclass(frozen=True)
@@ -307,6 +308,10 @@ class Reconciliation:
     assignee_rows: int  # landed assignee rows that belong to a landed v1 task
     residue_hours: Decimal  # the exact fractional hours of the tasks that landed (never landed itself)
     findings: tuple[Finding, ...] = field(default_factory=tuple)
+    # Landed tasks whose assignee's person never landed as a party (importer small fixes 7, N-2): the executor refuses
+    # that assignee row by name, so no row is expected. Counted and named by task id (never a person or a title).
+    assignee_person_not_landed: int = 0
+    assignee_person_not_landed_tasks: tuple[str, ...] = field(default_factory=tuple)
 
     @property
     def balanced(self) -> bool:
@@ -371,6 +376,7 @@ def reconcile(
     status_total: Counter[str] = Counter()
     status_landed: Counter[str] = Counter()
     landed = judged = refused = assigned_source = assigned_landed = 0
+    person_not_landed: list[str] = []
     residue = Decimal(0)
     source_keys = {t.key for t in tasks}
     for t in tasks:
@@ -419,7 +425,12 @@ def reconcile(
             if assignee_people.get(t.key, {person}) != {person}:
                 findings.append(Finding("assignee_differs", t.project))
         elif t.assignee is not None:
-            pass  # the person never landed: the executor refused this row by name (soft parent)
+            # The person never landed (or the employee has no person): the executor refuses this row by name (soft
+            # parent), so none is expected. It is counted and named here, and a row that exists anyway is a finding:
+            # without this, one lost row plus one wrong extra row would cancel out in the totals.
+            person_not_landed.append(t.key)
+            if t.key in assignee_tasks:
+                findings.append(Finding(FINDING_ASSIGNEE_ROW_FOR_ABSENT_PERSON, t.project))
         elif t.key in assignee_tasks:
             findings.append(Finding("assignee_differs", t.project))
     assignee_rows = sum(n for key, n in assignee_tasks.items() if key in source_keys and key in landed_rows)
@@ -442,6 +453,8 @@ def reconcile(
         assignee_rows=assignee_rows,
         residue_hours=residue,
         findings=tuple(sorted(findings)),
+        assignee_person_not_landed=len(person_not_landed),
+        assignee_person_not_landed_tasks=tuple(sorted(person_not_landed)),
     )
 
 
@@ -450,6 +463,7 @@ __all__ = [
     "COUNT_DONE_WITHOUT_DATE",
     "COUNT_END_DATE_NOT_COMPLETION",
     "COUNT_HOURS_FRACTION",
+    "FINDING_ASSIGNEE_ROW_FOR_ABSENT_PERSON",
     "FINDING_MISSING",
     "MAP_NAME",
     "REASON_HOURS",

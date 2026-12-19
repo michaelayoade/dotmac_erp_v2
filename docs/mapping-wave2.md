@@ -32,12 +32,14 @@ consumes (e2/adapter/retire by rehearsal ruling).
 
 ## public.salary_component -> mod_payroll.pay_components
 - executable: True; mapped: 9; missing: none
-- residue (10): abbr, component_type, depends_on_payment_days, display_order, do_not_include_in_total, exempted_from_income_tax, is_active, is_statutory, is_tax_applicable, statistical_component
+- status comes from v1 `is_active` through the closed map `pay_catalogue_status_by_active_flag` (true `active`, false `retired`, NULL `retired` too, because v1 treats NULL as off; anything else a named refusal `transform_queue:pay_catalogue_active_flag_unmapped`); it is no longer the constant `active` (importer small fixes 7)
+- residue (9): abbr, component_type, depends_on_payment_days, display_order, do_not_include_in_total, exempted_from_income_tax, is_statutory, is_tax_applicable, statistical_component
 - `kind` is not copied from `component_type`: the `pay_component_kind` map decides it by component (importer-fix PR 4). The employer pension (`PENSION_EMPLOYER`, v1 type DEDUCTION) is an `employer_liability`; a type nobody ruled is a named refusal.
 
 ## public.salary_structure -> mod_payroll.pay_structures
 - executable: True; mapped: 7; missing: none
-- residue (3): description, is_active, payroll_frequency
+- status comes from v1 `is_active` through the closed map `pay_catalogue_status_by_active_flag` (true `active`, false `retired`, NULL `retired` too, because v1 treats NULL as off; anything else a named refusal `transform_queue:pay_catalogue_active_flag_unmapped`); it is no longer the constant `active` (importer small fixes 7)
+- residue (2): description, payroll_frequency
 
 ## public.salary_structure_earning -> mod_payroll.pay_structure_rules
 - executable: True; mapped: 4; missing: none
@@ -70,11 +72,14 @@ consumes (e2/adapter/retire by rehearsal ruling).
 
 ## public.tax_jurisdiction -> mod_tax.tax_jurisdictions
 - executable: True; mapped: 10; missing: none
-- residue (19): current_tax_expense_account_id, current_tax_payable_account_id, current_tax_rate, deferred_tax_asset_account_id, deferred_tax_expense_account_id, deferred_tax_liability_account_id, description, extension_months, filing_due_months, fiscal_year_end_month, future_rate_effective_from, future_tax_rate, has_reduced_rate, is_active, reduced_rate, reduced_rate_threshold, tax_authority_name, tax_id_number, tax_rate_effective_from
+- status comes from v1 `is_active` through the closed map `active_retired_status_by_active_flag` (true `active`, false `retired`, NULL or anything else a named refusal `transform_queue:active_flag_unmapped`); it is no longer the constant `active` (importer small fixes 7). A retired v1 jurisdiction must not land active: `tax_seed` stops with `single_active_jurisdiction_required`
+  unless exactly one jurisdiction per tenant is `active`, so after this change the retired ones no longer count
+- residue (18): current_tax_expense_account_id, current_tax_payable_account_id, current_tax_rate, deferred_tax_asset_account_id, deferred_tax_expense_account_id, deferred_tax_liability_account_id, description, extension_months, filing_due_months, fiscal_year_end_month, future_rate_effective_from, future_tax_rate, has_reduced_rate, reduced_rate, reduced_rate_threshold, tax_authority_name, tax_id_number, tax_rate_effective_from
 
 ## public.tax_code -> mod_tax.tax_codes
 - executable: True; mapped: 9; missing: none
-- residue (16): applies_to_purchases, applies_to_sales, effective_from, effective_to, is_active, is_compound, is_fixed_amount, is_inclusive, is_recoverable, recovery_rate, reporting_code, tax_collected_account_id, tax_expense_account_id, tax_paid_account_id, tax_rate, tax_return_box
+- status comes from v1 `is_active` through the closed map `active_retired_status_by_active_flag` (true `active`, false `retired`, NULL or anything else a named refusal `transform_queue:active_flag_unmapped`); it is no longer the constant `active` (importer small fixes 7)
+- residue (15): applies_to_purchases, applies_to_sales, effective_from, effective_to, is_compound, is_fixed_amount, is_inclusive, is_recoverable, recovery_rate, reporting_code, tax_collected_account_id, tax_expense_account_id, tax_paid_account_id, tax_rate, tax_return_box
 
 ## public.tax_return -> mod_tax.tax_returns
 - executable: False; mapped: 8; missing: ['report_id', 'obligation_id', 'report_amount', 'adjustment_amount', 'payable_amount', 'currency_code']

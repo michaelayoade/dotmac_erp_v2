@@ -631,7 +631,43 @@ approved list and its gate were approved with "Go: build the three PRs" (registe
   landed: a task that is absent for no reason is the finding `task_missing_without_a_reason` and `balanced` is false.
   Landed tasks are also compared on project, status word, parent link (`parent_link_differs`) and assignee through the
   v1 employee's person id (`assignee_differs`); an assignee whose person never landed as a party is refused by name
-  (soft parent) and is not expected. It is not wired into `execute`; the packet runs it over the landed destination and
+  (soft parent) and is not expected. Such tasks are counted and named by task id
+  (`assignee_person_not_landed`, `assignee_person_not_landed_tasks`; small fixes 7), and an assignee row that exists for
+  one of them anyway is the finding `assignee_row_for_person_not_landed`, so one lost row plus one wrong extra row can
+  no longer cancel out in the totals. It is not wired into `execute`; the packet runs it over the landed destination and
   the snapshot.
 - **Dates.** `starts_at`, `due_at` and `completed_at` are dates at 00:00 UTC (the UTC session pin of fix 5; `completed_at`
   is written as an explicit UTC midnight, so it does not depend on the session). Compare as dates.
+
+### Importer small fixes 7
+
+- **Deleted ticket comments.** v1 deletes a comment by setting `is_active` false (NOT NULL, default true; the row stays).
+  The `ticket_comment_basis` map refuses those by name, `transform_queue:comment_deleted_in_v1`, one row each in the census
+  and the gate; they never land. The map reads only the two flags, never the text. Other v1 tables whose `is_active` stays
+  residue are listed in the PR text; only ticket comments are changed here.
+- **Asset custodian.** An asset assignment whose custodian never landed as a party is refused by name
+  (`foreign key parent absent in destination parties (soft_parent:custodian_id)`), like a task assignee. The v2 asset
+  has no custodian column, so the asset still lands without that holding.
+- **Task reconcile.** See the reconciliation paragraph above: tasks whose person never landed are counted and named.
+- **Statutory component without an abbreviation.** Its percentage rule is refused by the rule map and now gets no basis
+  rows either (the statutory list is read over every component, not only those with an abbreviation).
+
+#### Importer small fixes 7, second part (activity flags of the v1 review)
+
+- **Customers** (`customer_status_by_active_flag`). v1 `is_active` true lands `ACTIVE`, false `SUSPENDED`; nothing lands
+  `PROSPECT` and nothing is `CLOSED`. An inactive customer is never refused (the AR opening needs the account). The map
+  alone does not block invoicing a `SUSPENDED` customer in v2; that is an ERP v2 follow-up to land before AR goes live.
+  After the import, customers by status must equal v1's active and inactive counts and no row may be `PROSPECT`.
+- **Five reference tables** (`active_retired_status_by_active_flag`): pay components, pay structures, tax jurisdictions,
+  tax codes and bank institutions land `active` or `retired` from v1 `is_active`. A NULL is possible in v1 only for pay
+  components and pay structures (nullable columns), and v1 treats NULL as off, so for those two a NULL lands `retired`
+  (`pay_catalogue_status_by_active_flag`; a refusal would have taken the structure's assignments and payslips with it);
+  for the other three a NULL is the named refusal `transform_queue:active_flag_unmapped`. Retired counts must equal v1's
+  inactive counts (for pay components and structures: rows where `is_active` is not true), and this is checked before `tax_seed`, which needs exactly one `active` jurisdiction per tenant: a
+  tenant whose v1 has none active, or more than one, still stops there by design.
+- **Warehouses** keep their receiving and shipping switches (`allows_receipts`, `allows_issues`).
+- **Deleted qualifications and vehicle incidents** are refused by name, `qualification_deleted_in_v1` and
+  `incident_deleted_in_v1` (maps `qualification_basis`, `vehicle_incident_basis`; no text is read), like
+  `comment_deleted_in_v1`. Each count must equal the count of inactive rows in v1. All three codes need the gate ruling at
+  rehearsal.
+- Out of this change: the asset assignment status and condition words (draft #122), and the review's follow-ups.

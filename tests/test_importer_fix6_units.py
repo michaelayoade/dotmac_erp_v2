@@ -794,3 +794,31 @@ def test_a_changed_status_and_a_changed_project_are_findings() -> None:
     dst.execute(sa.text("UPDATE mod_projects.project_tasks SET status = 'done' WHERE id = :i"), {"i": _id(1)})
     dst.execute(sa.text("UPDATE mod_projects.project_tasks SET project_id = :p WHERE id = :i"), {"p": P2, "i": _id(2)})
     assert _kinds(project_tasks.reconcile(src, dst)) == {"status_changed", "project_changed"}
+
+
+def test_an_assigned_task_whose_person_never_landed_is_counted_and_named_and_a_wrong_row_is_a_finding() -> None:
+    # importer small fixes 7 (#120 review N-2): this branch used to skip such a task without a count, so one lost row
+    # plus one wrong extra row for that person cancelled out in the totals
+    src, dst = _world(
+        [_task(1, assigned_to_id="e1"), _task(2, assigned_to_id="e2")],
+        milestones=[],
+        employees=(("e1", "p1"), ("e2", "p9")),  # p9 never landed as a party
+    )
+    _run(src, dst)
+    rec = project_tasks.reconcile(src, dst)
+    assert rec.balanced  # the executor refused that row by name: nothing is expected, nothing differs
+    assert rec.assignee_person_not_landed == 1
+    assert rec.assignee_person_not_landed_tasks == (_id(2),)
+    assert (rec.assigned_source, rec.assigned_landed, rec.assignee_rows) == (2, 1, 1)
+    # one row lost (task 1) and one wrong row added for the absent person (task 2): the totals still agree (1 = 1)
+    dst.execute(sa.text("DELETE FROM mod_projects.project_task_assignees WHERE task_id = :i"), {"i": _id(1)})
+    dst.execute(
+        sa.text(
+            "INSERT INTO mod_projects.project_task_assignees VALUES ('x', :t, :p, :i, 'p9', '2026-01-01', '2026-01-01')"
+        ),
+        {"t": TENANT, "p": P1, "i": _id(2)},
+    )
+    broken = project_tasks.reconcile(src, dst)
+    assert not broken.balanced
+    assert project_tasks.FINDING_ASSIGNEE_ROW_FOR_ABSENT_PERSON in _kinds(broken)
+    assert broken.assignee_person_not_landed_tasks == (_id(2),)

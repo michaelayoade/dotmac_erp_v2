@@ -59,7 +59,7 @@ DEST_TABLES = {
     "mod_payroll.payroll_calculation_lines": PayrollCalculationLine.__table__,
 }
 # The source columns each pairing reads. NOT NULL destination columns without a server default and where they come
-# from: pay_components id/tenant_id/component_code/name/kind(map)/status(constant); pay_structures also
+# from: pay_components id/tenant_id/component_code/name/kind(map)/status(map of v1 is_active); pay_structures also
 # currency_code and minor_units (run constant); assignments employee_ref/revision_id/effective_from/source_ref/
 # source_version/status; runs run_ref/period_*/currency_code/minor_units/status/created_by_id (run constants)/
 # created_at; calculations run_id/employee_ref/assignment_id/revision_id/revision_version/proration_factor/four
@@ -77,6 +77,7 @@ COLUMNS = {
         "liability_account_id",
         "is_statutory",
         "depends_on_payment_days",
+        "is_active",
     ),
     "salary_structure": (
         "structure_id",
@@ -85,6 +86,7 @@ COLUMNS = {
         "structure_name",
         "currency_code",
         "created_at",
+        "is_active",
     ),
     "salary_structure_assignment": (
         "assignment_id",
@@ -153,9 +155,9 @@ COLUMNS = {
 DDL = (
     "CREATE TABLE salary_component (component_id uuid, organization_id uuid, component_code text, "
     "component_name text, abbr text, component_type text, description text, expense_account_id uuid, "
-    "liability_account_id uuid, is_statutory boolean, depends_on_payment_days boolean)",
+    "liability_account_id uuid, is_statutory boolean, depends_on_payment_days boolean, is_active boolean)",
     "CREATE TABLE salary_structure (structure_id uuid, organization_id uuid, structure_code text, "
-    "structure_name text, currency_code text, created_at timestamptz)",
+    "structure_name text, currency_code text, created_at timestamptz, is_active boolean)",
     "CREATE TABLE salary_structure_assignment (assignment_id uuid, organization_id uuid, employee_id uuid, "
     "structure_id uuid, from_date date, to_date date)",
     "CREATE TABLE payroll_entry (entry_id uuid, organization_id uuid, entry_number text, start_date date, "
@@ -245,11 +247,21 @@ def _land(engine) -> dict:
             c.exec_driver_sql(statement)
         for code, (ctype, _kind) in COMPONENTS.items():
             c.execute(
-                sa.text("INSERT INTO salary_component VALUES (:i, :t, :c, :n, :c, :y, NULL, NULL, NULL, :s, false)"),
-                {"i": comp[code], "t": tenant, "c": code, "n": code.title(), "y": ctype, "s": ctype == "DEDUCTION"},
+                sa.text(
+                    "INSERT INTO salary_component VALUES (:i, :t, :c, :n, :c, :y, NULL, NULL, NULL, :s, false, :a)"
+                ),
+                {
+                    "i": comp[code],
+                    "t": tenant,
+                    "c": code,
+                    "n": code.title(),
+                    "y": ctype,
+                    "s": ctype == "DEDUCTION",
+                    "a": None if code == "OTHER" else True,  # a NULL flag lands retired (importer small fixes 7, N-1)
+                },
             )
         c.execute(
-            sa.text("INSERT INTO salary_structure VALUES (:i, :t, 'STD', 'Standard', 'NGN', :n)"),
+            sa.text("INSERT INTO salary_structure VALUES (:i, :t, 'STD', 'Standard', 'NGN', :n, NULL)"),
             {"i": structure, "t": tenant, "n": NOW},
         )
         # E1 full assignment, E2 a mid-month starter (assigned from 15 January), E3 none (ruling P2), E4/E5/E6 full
@@ -405,6 +417,12 @@ def _land(engine) -> dict:
             out["components"] = dict(
                 rows("SELECT component_code, kind FROM mod_payroll.pay_components WHERE tenant_id = :t")
             )
+            out["component_status"] = dict(
+                rows("SELECT component_code, status FROM mod_payroll.pay_components WHERE tenant_id = :t")
+            )
+            out["structure_status"] = [
+                r[0] for r in rows("SELECT status FROM mod_payroll.pay_structures WHERE tenant_id = :t")
+            ]
             out["runs"] = dict(rows("SELECT run_ref, status FROM mod_payroll.payroll_runs WHERE tenant_id = :t"))
             out["calculations"] = {
                 r[0]: r[1:]
@@ -459,6 +477,10 @@ def _reasons(report) -> dict[str, str]:
 def test_every_spec_ran_and_the_components_hold_the_employer_pension_as_an_employer_cost(world) -> None:
     assert world["components"] == {code: kind for code, (_t, kind) in COMPONENTS.items()}
     assert world["components"]["PENSION_EMPLOYER"] == "employer_liability"
+    # a NULL active flag is off in v1: the component and the structure land retired, and OTHER's payslip line (below)
+    # still lands, because nothing is refused
+    assert world["component_status"] == {code: "retired" if code == "OTHER" else "active" for code in COMPONENTS}
+    assert world["structure_status"] == ["retired"]
     assert _report(world, "mod_payroll.pay_components").exceptions == []
     assert world["assumptions"]["pay_component_kind"] == {"pay_component_employer_cost_from_deduction": 1}
 

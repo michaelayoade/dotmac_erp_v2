@@ -419,7 +419,10 @@ def test_wave2_payroll_tax_rulings_narrow_missing_to_named_decisions() -> None:
     # Jurisdictions became executable: authority via level rewrite map.
     (jurisdictions,) = by_dest["mod_tax.tax_jurisdictions"]
     assert jurisdictions.executable
-    assert jurisdictions.fk_rewrites == {"authority_id": "tax_authority_by_level"}
+    assert jurisdictions.fk_rewrites == {
+        "authority_id": "tax_authority_by_level",
+        "status": "active_retired_status_by_active_flag",
+    }
 
     # Rules are executable: method/rate/fixed_amount resolve from the
     # enrolment formula conversion (unconvertible rows exception).

@@ -6,8 +6,14 @@ The `public.quote` and `public.quote_line` sections below were edited by hand (2
 status ruling; the rest is as generated. Regenerate from the code when the destination models move.
 
 ## public.customer -> mod_customers.customer_accounts
-- executable: True; mapped: 6; missing: none
-- residue (39): ar_control_account_id, bank_details, billing_address, created_by_user_id, credit_hold, credit_limit, credit_terms_days, currency_code, customer_group_id, customer_type, default_revenue_account_id, default_tax_code_id, default_wht_code_id, dotmac_sub_id, dotmac_sub_metrics, dotmac_sub_reseller_id, erpnext_id, is_active, is_related_party, is_vat_exempt, is_wht_applicable, parent_customer_id, payment_terms_id, price_list_id ...
+- executable: True; mapped: 7 (status added); missing: none
+- importer small fixes 7: `status` comes from v1 `is_active` through the closed map `customer_status_by_active_flag`: true
+  `ACTIVE`, false `SUSPENDED`. Never `PROSPECT` (the module default, which every customer used to land with) and never
+  `CLOSED` (final; v1 deactivation is reversible). An inactive customer is never refused, because the AR opening needs the
+  account (`customer_not_imported`); only a NULL flag (impossible in v1: NOT NULL) is a named refusal,
+  `transform_queue:customer_active_flag_unmapped`. `credit_hold` is stored in v1 but never enforced and stays residue. The map
+  alone does not stop invoicing a `SUSPENDED` customer in v2: that is an ERP v2 follow-up before AR goes live
+- residue (38): ar_control_account_id, bank_details, billing_address, created_by_user_id, credit_hold, credit_limit, credit_terms_days, currency_code, customer_group_id, customer_type, default_revenue_account_id, default_tax_code_id, default_wht_code_id, dotmac_sub_id, dotmac_sub_metrics, dotmac_sub_reseller_id, erpnext_id, is_related_party, is_vat_exempt, is_wht_applicable, parent_customer_id, payment_terms_id, price_list_id ...
 
 ## public.customer -> mod_customers.customer_profiles
 - executable: True; mapped: 5; missing: none
