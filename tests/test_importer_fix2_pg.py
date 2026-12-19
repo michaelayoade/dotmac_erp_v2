@@ -165,7 +165,7 @@ def _create_source(c, schema: str, seeded: dict) -> None:
     )
     c.exec_driver_sql(
         "CREATE TABLE purchase_requisition (requisition_id uuid, requisition_number text, requisition_date date, "
-        "requester_id text, created_by_id text, urgency text, justification text, currency_code text, "
+        "requester_id text, created_by_user_id text, urgency text, justification text, currency_code text, "
         "total_estimated_amount numeric, status text, created_at timestamptz, updated_at timestamptz)"
     )
     for i, (status, _landed) in enumerate(ATTENDANCE_REQUESTS):
