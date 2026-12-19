@@ -237,3 +237,46 @@ def test_a_second_decision_carries_the_date_of_the_second_not_the_first() -> Non
         steps = claims.claim_action_basis(conn)
     assert steps["a1"]["occurred_at"] == "2026-03-01T09:00:00"  # not the final word: the action row's own time
     assert steps["a2"]["occurred_at"].isoformat() == "2026-05-20T09:00:00+00:00"  # the rejection the claim ended on
+
+
+def test_a_temporary_refusal_cannot_be_ruled_for_production() -> None:
+    """Review S1: the refusals that wait for a Starter release hold for a rehearsal only."""
+
+    import pytest
+    from test_importer_rejection_gate import _document, _entry, _parse
+
+    from erp_v2.importer import rejection_gate as gate
+
+    for reason in (
+        "claim_paid_state_unavailable",
+        "claim_submit_step_needs_receipts",
+        "order_outside_source_unavailable",
+        "order_submit_step_unavailable",
+        "requisition_submit_step_unavailable",
+    ):
+        code = f"transform_queue:{reason}"
+        assert code in gate.REHEARSAL_ONLY_CODES
+        with pytest.raises(gate.AllowListError, match="temporary refusal"):
+            _parse(_document(_entry(code, column="*", rule="all_source_rows", keys=["a"], scope="production")))
+        # even a rehearsal list may not claim it holds for production
+        with pytest.raises(gate.AllowListError, match="temporary refusal"):
+            _parse(
+                _document(
+                    _entry(code, column="*", rule="all_source_rows", keys=["a"], scope="production"),
+                    purpose="rehearsal",
+                )
+            )
+    # a rehearsal-scope entry for it is fine in a rehearsal list; a permanent refusal is unaffected
+    ok = _parse(
+        _document(
+            _entry(
+                "transform_queue:claim_paid_state_unavailable",
+                column="*",
+                rule="all_source_rows",
+                keys=["a"],
+                scope="rehearsal",
+            ),
+            purpose="rehearsal",
+        )
+    )
+    assert ok.families[0].scope == "rehearsal"
