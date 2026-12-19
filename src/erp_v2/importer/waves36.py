@@ -949,14 +949,44 @@ WAVE56_PAIRINGS: Final[tuple[Pairing, ...]] = (
         "mod_projects.project_tasks",
         "public.milestone",
         constants={"priority": "medium"},
-        note="priority is a declared enrolment value (Priority.MEDIUM) - "
-        "legacy milestones carry none; legacy task estate re-ruled "
-        "per-file at rehearsal; project finance stays e2",
+        fk_rewrites={"status": "milestone_status_by_legacy"},
+        note="priority is a declared enrolment value (Priority.MEDIUM) - legacy milestones carry none; status is a "
+        "closed total map (importer/status_maps.py: PENDING todo, ACHIEVED done, CANCELLED canceled, MISSED a named "
+        "refusal); the project finance stays e2. A milestone id and a task id never clash: a task whose id is also a "
+        "milestone id is refused by name (project_task_id_collides_with_milestone)",
+    ),
+    Pairing(
+        "mod_projects.project_tasks",
+        "public.task",
+        renames={"title": "task_name", "starts_at": "start_date", "due_at": "due_date"},
+        fk_rewrites={"status": "task_status_by_legacy", "priority": "task_priority_by_legacy"},
+        lookups={
+            "effort_hours": ("project_task_basis", "id", "effort_hours"),
+            "completed_at": ("project_task_basis", "id", "completed_at"),
+        },
+        deferred=("parent_task_id",),
+        note="importer fix 6 (plan 3.2): status/priority are closed total maps (importer/status_maps.py); the tasks "
+        "are judged as a whole before landing (enrolment map project_task_basis: a parent in another project, a "
+        "missing parent, a parent cycle, a refused parent and a milestone id clash are named refusals); parent links "
+        "are set AFTER all tasks land (deferred); effort_hours is the whole-hour part of v1's fractional estimate, the "
+        "fraction is counted, never rounded; completed_at is the actual end date of a COMPLETED task at 00:00 UTC; "
+        "starts_at/due_at are dates at 00:00 UTC; task code, actual hours, percent done, actual start date, ticket "
+        "link and the assignee stay residue here (the assignee has its own pairing; the rest stays in the v1 archive)",
+    ),
+    Pairing(
+        "mod_projects.project_task_assignees",
+        "public.task",
+        renames={"assignee_id": "assigned_to_id"},
+        fk_rewrites={"assignee_id": "employee_party"},
+        require_columns=("assigned_to_id",),
+        note="importer fix 6 (plan 3.2): one row per v1 task that has an assignee (v1 holds at most one), through the "
+        "employee-to-person map; the row id is the task id; an unassigned task is counted as not applicable, never "
+        "refused; an assignee row of a refused task is refused as a foreign key parent absent",
     ),
     *_generated(
         "mod_projects",
-        ("project_task_dependencies", "project_task_assignees"),
-        "GENERATED/split from legacy task rows at rehearsal",
+        ("project_task_dependencies",),
+        "GENERATED/split from legacy task_dependency rows at rehearsal",
     ),
     # ticketing (mod_tkt, tenant plane)
     Pairing(
@@ -1145,6 +1175,7 @@ def build_specs(
                 history_cutoff=pairing.history_cutoff,
                 unique_winner=pairing.unique_winner,
                 soft_parents=pairing.soft_parents,
+                require_columns=pairing.require_columns,
             )
         )
     return tuple(specs), tuple(generated)

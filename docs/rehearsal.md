@@ -531,8 +531,9 @@ approved list and its gate were approved with "Go: build the three PRs" (registe
 - **`table_census`.** One entry per (source table, destination table) pair that ran, one per spec that was skipped
   (`non_executable`, `unsupplied_run_constants` or `parent_not_imported`, with its snapshot row count and
   `reason_code` `spec_skipped:<reason>`), and one per snapshot table with no spec (`unpaired_tables`). CHECK 1 per
-  pair: `source_rows = imported + sum(excluded) + distinct refused rows` (`source_rows` is its own `count(*)` before
-  the first row is read; `excluded` = sub_origin, history_cutoff, straddle, unbalanced_unit). CHECK 2 per destination
+  pair: `source_rows = imported + sum(excluded) + not_applicable + distinct refused rows` (`source_rows` is its own
+  `count(*)` before the first row is read; `excluded` = sub_origin, history_cutoff, straddle, unbalanced_unit;
+  `not_applicable` = rows with no value in a column the spec requires, importer fix 6). CHECK 2 per destination
   table: `rows after = rows before + imported + minted` (counted by separate queries; mint steps report their own
   per-table rows). `proven` is true only on an apply where every check holds, no count was unreadable and no
   non-empty table is ambiguous. A dry run is never proven.
@@ -606,3 +607,26 @@ approved list and its gate were approved with "Go: build the three PRs" (registe
   it, so the value does not depend on the server default. Compare these as dates, never as instants.
 - **Excluded counts carry no scope.** The list's `excluded` block is bound by exact count, so it cannot drift, but the scope
   rule does not cover it: the reviewer reads it for a production list.
+
+### Importer fix 6: project tasks
+
+- **What lands.** v1 `pm.task` lands in `mod_projects.project_tasks` next to the v1 milestones (two sources, one
+  destination), and each assigned task gets one `mod_projects.project_task_assignees` row through the employee-to-person
+  map. Task code, actual hours, percent done, actual start date and the ticket link stay in the v1 archive.
+- **Judged as a whole before landing** (`project_task_basis`). Refused by name (`transform_queue:<code>`, one row each in the
+  census and the gate): `project_task_parent_other_project`, `project_task_parent_missing`, `project_task_parent_cycle`,
+  `project_task_parent_refused` (a task whose parent was refused, down the subtree), `project_task_title_unusable`,
+  `project_task_hours_unusable`, `project_task_id_collides_with_milestone`, plus the closed word maps
+  (`project_task_status_unmapped`, `project_task_priority_unmapped`, `project_milestone_status_unmapped`: v1 `MISSED`
+  milestones, unknown, lower-case and NULL words). A task whose project did not land is refused by the foreign key guard
+  on an apply. Parent links are set after every task has landed.
+- **Counted conditions** (gate families `assumption:<code>`, each needs a ruling): `task_hours_fraction_kept_as_residue`
+  (the whole-hour part lands; the fraction is never rounded and is kept as residue), `task_end_date_not_carried` (an actual
+  end date on a task that is not COMPLETED), `task_done_without_end_date`. The census entry of the assignee pairing carries
+  `not_applicable` (tasks with no assignee): `source_rows = imported + not_applicable + distinct refused rows`.
+- **Reconciliation** (`project_tasks.reconcile(source, destination)`, SELECT only; ids, counts and status words): source
+  tasks = landed + refused, per project and per v1 status word (landed with the mapped v2 word), assigned v1 tasks =
+  assignee rows of the tasks that landed, and the exact fractional hours that were not landed. Any difference is a named
+  finding. It is not wired into `execute`; the packet runs it over the landed destination and the snapshot.
+- **Dates.** `starts_at`, `due_at` and `completed_at` are dates at 00:00 UTC (the UTC session pin of fix 5; `completed_at`
+  is written as an explicit UTC midnight, so it does not depend on the session). Compare as dates.

@@ -84,6 +84,9 @@ MAP_ASSUMPTION_TABLES: Final[Mapping[str, tuple[str, str]]] = {
     # net was rounded, whose totals land without lines, or that have no line at all.
     "pay_component_kind": ("public.salary_component", "mod_payroll.pay_components"),
     "payslip_line": ("public.salary_slip", "mod_payroll.payroll_calculation_lines"),
+    # Project tasks (plan 3.2): tasks whose fractional hours land as whole hours (the fraction is residue), end dates
+    # that are not a completion time, completed tasks that have no end date.
+    "project_task_basis": ("public.task", "mod_projects.project_tasks"),
 }
 MINT_ASSUMPTION_TABLES: Final[Mapping[str, tuple[str, str]]] = {
     "vehicle_assets": ("public.vehicle", "mod_assets.assets"),
@@ -341,7 +344,7 @@ def _entry_for_report(report: TransformReport, *, apply: bool, snapshot: Mapping
         "unbalanced_unit": report.history_cutoff_unit_refused,
     }
     imported = report.written
-    accounted = imported + sum(excluded.values()) + len(refused_rows)
+    accounted = imported + sum(excluded.values()) + len(refused_rows) + report.not_applicable
     source_rows = report.source_total
     snapshot_rows = snapshot.get(report.source_table)
     check1 = report.source_error is None and source_rows is not None and source_rows == accounted
@@ -351,6 +354,8 @@ def _entry_for_report(report: TransformReport, *, apply: bool, snapshot: Mapping
         "disposition": "executed",
         "source_rows": source_rows,
         "excluded": excluded,
+        # Rows with no value in a required source column (an unassigned task has no assignee row): counted, not refused.
+        "not_applicable": report.not_applicable,
         "refused_rows": len(refused_rows),
         "refused": {code: len(keys) for code, keys in sorted(by_code.items())},
         "imported": imported,
@@ -373,6 +378,7 @@ def _entry_for_skipped(skipped: SkippedSpec, *, snapshot: Mapping[str, int | Non
         "reason_code": f"{SKIPPED_CODE_PREFIX}{skipped.reason}",
         "source_rows": rows,
         "excluded": dict.fromkeys(EXCLUDED_KINDS, 0),
+        "not_applicable": 0,
         "refused_rows": 0,
         "refused": {},
         "imported": 0,

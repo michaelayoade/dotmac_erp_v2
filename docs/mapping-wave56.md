@@ -61,7 +61,49 @@ legacy census and released module models. Same reading rules as mapping-wave2.md
 
 ## public.milestone -> mod_projects.project_tasks
 - executable: True; mapped: 8; missing: none
+- status goes through the closed map `milestone_status_by_legacy` (importer fix 6): PENDING todo, ACHIEVED done, CANCELLED
+  canceled; MISSED has no v2 meaning and is a named refusal (`project_milestone_status_unmapped`); priority is the
+  constant `medium`
 - residue (4): actual_date, linked_task_id, milestone_code, target_date
+
+## public.task -> mod_projects.project_tasks (importer fix 6, plan 3.2)
+- executable: True; mapped: 13 (+ effort_hours and completed_at from the `project_task_basis` map, + is_active default);
+  missing: none; parent_task_id is DEFERRED (set after all tasks landed)
+- status and priority go through the closed maps `task_status_by_legacy` / `task_priority_by_legacy`: OPEN todo,
+  IN_PROGRESS in_progress, PENDING_REVIEW review, COMPLETED done, CANCELLED canceled, ON_HOLD blocked; LOW low, MEDIUM
+  medium, HIGH high, URGENT urgent. Unknown, lower-case and NULL words are named refusals
+  (`project_task_status_unmapped`, `project_task_priority_unmapped`)
+- dates: start_date -> starts_at and due_date -> due_at, date only, stored as 00:00 UTC (the execute step pins the session
+  to UTC); completed_at is the actual end date of a COMPLETED task at 00:00 UTC (the Starter service sets completed_at
+  only for `done`); an end date on a task that is not COMPLETED is not carried and is counted
+- effort_hours is the WHOLE-hour part of v1's estimated hours (v2 stores whole hours); the fraction is never rounded
+  silently: it is counted (`task_hours_fraction_kept_as_residue`) and the reconciliation reports the exact residue
+- the whole source is judged before landing (`project_task_basis`, `importer/project_tasks.py`); each task is refused by
+  name for: a parent in another project (`project_task_parent_other_project`; v2 ties a parent to its child by
+  tenant, project and id), a parent that is not in the extract (`..._parent_missing`), a parent cycle or a task that is
+  its own parent (`..._parent_cycle`), a parent that was itself refused (`..._parent_refused`, down the whole subtree),
+  a blank or over-long title (`..._title_unusable`), negative, non-numeric or oversized hours (`..._hours_unusable`),
+  and a task id that is also a milestone id (`..._id_collides_with_milestone`). A task whose project did not land is
+  refused by the foreign key guard, never orphaned
+- counted conditions (census assumptions and gate families `assumption:<code>`, source `public.task`, destination
+  `mod_projects.project_tasks`): `task_hours_fraction_kept_as_residue`, `task_end_date_not_carried`,
+  `task_done_without_end_date`
+- residue (11): actual_end_date, actual_hours, actual_start_date, assigned_to_id, erpnext_id, estimated_hours,
+  last_synced_at, progress_percent, task_code, ticket_id, updated_by_id. Task code, actual hours, percent done and the
+  ticket link stay in the v1 archive; estimated_hours and actual_end_date are read by the basis map, assigned_to_id by
+  the assignee pairing below. Comments and time entries have no v2 home. created_by_id is v1's person id (the party id)
+  copied as an opaque reference
+- ids: a task keeps its v1 id as the v2 id, so a task and a milestone could only clash on an identical UUID; that case
+  is refused on the task side by name. Task codes and milestone codes are not carried (v2 has no code on a task)
+
+## public.task -> mod_projects.project_task_assignees (importer fix 6, plan 3.2)
+- executable: True; mapped: 7; missing: none; `require_columns = (assigned_to_id,)`
+- one row per v1 task that has an assignee (v1 holds at most one); assignee_id goes through the existing
+  employee-to-person map `employee_party` (an unknown employee is a named refusal); the row id is the task id
+- a task without an assignee is out of scope, not a refusal: the census counts it in `not_applicable`
+  (source = landed + not applicable + refused)
+- the assignee row of a refused task is refused as a foreign key parent absent (named; no orphan row)
+- residue (18): everything but task_id, organization_id, project_id, assigned_to_id, created_at, updated_at
 
 ## public.ticket -> mod_tkt.tickets
 - executable: True; mapped: 10; missing: none

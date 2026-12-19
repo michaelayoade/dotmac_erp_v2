@@ -31,15 +31,18 @@ def test_no_destination_paired_to_conflicting_sources() -> None:
             by_dest.setdefault(pairing.destination, set()).add(pairing.source)
     # Multi-source destinations are deliberate splits of one concept.
     multi = {d: s for d, s in by_dest.items() if len(s) > 1}
-    assert set(multi) == {"mod_customers.customer_accounts"} or set(multi) <= {
+    assert set(multi) <= {
         "mod_customers.customer_accounts",
         "mod_customers.customer_profiles",
+        # importer fix 6: v1 milestones and v1 tasks are two sources of one concept (a unit of project work)
+        "mod_projects.project_tasks",
     }
+    assert multi["mod_projects.project_tasks"] == {"public.milestone", "public.task"}
 
 
 def test_wave_pairing_counts() -> None:
     assert len(WAVE3_PAIRINGS) == 73
-    assert len(WAVE56_PAIRINGS) == 58
+    assert len(WAVE56_PAIRINGS) == 59  # fix 6: the task source and the assignee rows replace one generated pairing
     assert len(ALL_WAVE_PAIRINGS) == len(WAVE3_PAIRINGS) + len(WAVE4_PAIRINGS) + len(WAVE56_PAIRINGS)
 
 
@@ -758,6 +761,32 @@ RULED_LEGACY = {
         "created_at",
         "updated_at",
     ),
+    "public.task": (
+        "task_id",
+        "organization_id",
+        "project_id",
+        "parent_task_id",
+        "ticket_id",
+        "task_code",
+        "task_name",
+        "description",
+        "status",
+        "priority",
+        "assigned_to_id",
+        "start_date",
+        "due_date",
+        "actual_start_date",
+        "actual_end_date",
+        "estimated_hours",
+        "actual_hours",
+        "progress_percent",
+        "created_at",
+        "updated_at",
+        "created_by_id",
+        "updated_by_id",
+        "erpnext_id",
+        "last_synced_at",
+    ),
     "public.hr_document": (
         "document_id",
         "organization_id",
@@ -907,6 +936,12 @@ def test_wave36_rulings_narrow_missing_to_named_decisions() -> None:
     specs, _ = build_specs(pairings, RULED_LEGACY, _dest_tables())
     by_dest = {s.destination_table: s for s in specs}
     assert set(by_dest) == _RULED_DESTS
+    # importer fix 6: the milestone source and the task source both land in project_tasks, and both are executable
+    assert sorted(s.source_table for s in specs if s.destination_table == "mod_projects.project_tasks") == [
+        "public.milestone",
+        "public.task",
+    ]
+    assert all(s.executable for s in specs if s.destination_table == "mod_projects.project_tasks")
 
     expected_missing = {
         "mod_expenses.expense_lifecycle_events": ("actor_reference",),

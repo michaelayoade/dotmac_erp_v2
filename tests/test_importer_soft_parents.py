@@ -237,6 +237,7 @@ def test_every_real_pairing_builds_a_spec_that_carries_its_declarations() -> Non
         columns = {c.name for c in tables[pairing.destination].columns}
         columns |= set(pairing.renames.values())
         columns |= {entry.partition(":")[0] for entry in pairing.source_order}
+        columns |= set(pairing.require_columns)
         if pairing.unique_winner is not None:
             columns |= set(pairing.unique_winner.keys) | {"created_at", "is_active"}
             columns |= {entry.partition(":")[0] for entry in pairing.unique_winner.order}
@@ -247,5 +248,6 @@ def test_every_real_pairing_builds_a_spec_that_carries_its_declarations() -> Non
         assert isinstance(spec, TransformSpec)
         assert spec.unique_winner == pairing.unique_winner, pairing.destination
         assert dict(spec.soft_parents) == dict(pairing.soft_parents), pairing.destination
+        assert spec.require_columns == pairing.require_columns, pairing.destination
         built += 1
     assert built > 50

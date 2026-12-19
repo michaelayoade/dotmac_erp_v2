@@ -207,6 +207,37 @@ PROJECT_PRIORITY_MAPPED: Final[Mapping[str, str]] = {
     "CRITICAL": "critical",
 }
 
+# --- project tasks (importer fix 6, plan section 3.2) -----------------------------------------------------------------
+#
+# v1 pm.TaskStatus -> dotmac_projects TaskStatus (the plan's table). ON_HOLD -> blocked: v2 has no `on_hold` task word,
+# and `blocked` is the one that keeps the task from moving to `done`, as v1's hold did. `backlog` has no v1 source.
+TASK_STATUS_MAPPED: Final[Mapping[str, str]] = {
+    "OPEN": "todo",
+    "IN_PROGRESS": "in_progress",
+    "PENDING_REVIEW": "review",
+    "COMPLETED": "done",
+    "CANCELLED": "canceled",
+    "ON_HOLD": "blocked",
+}
+
+# v1 pm.TaskPriority -> dotmac_projects Priority (a superset: the same four words, lower case).
+TASK_PRIORITY_MAPPED: Final[Mapping[str, str]] = {
+    "LOW": "low",
+    "MEDIUM": "medium",
+    "HIGH": "high",
+    "URGENT": "urgent",
+}
+
+# v1 pm.MilestoneStatus -> the task status a milestone lands with (milestones land in project_tasks too). MISSED has no
+# v2 meaning (v2 has no state for "target date passed, not achieved"; `blocked` or `canceled` would state something
+# v1 did not), so it is a named refusal and never guessed.
+MILESTONE_STATUS_MAPPED: Final[Mapping[str, str]] = {
+    "PENDING": "todo",
+    "ACHIEVED": "done",
+    "CANCELLED": "canceled",
+}
+MILESTONE_STATUS_REFUSED: Final = ("MISSED",)
+
 # v1 TicketStatus -> dotmac_ticketing Status. REPLIED -> open is Michael's ruling of 2026-12-19 (projects-c0, review
 # c0-pr-fix5-review.md M-1): v1 uses REPLIED for two things (staff "we replied" and Sub's "in progress"), the importer
 # cannot tell them apart, and `waiting_on_customer` would pause the service clock on tickets that are being worked.
@@ -304,6 +335,13 @@ STATUS_MAP_SPECS: Final[Mapping[str, tuple[str, Mapping[str, str], tuple[str, ..
     "asset_event_type_by_legacy": ("asset_lifecycle_event_type_unmapped", ASSET_EVENT_TYPE_MAPPED, ()),
     "project_status_by_legacy": ("project_status_unmapped", PROJECT_STATUS_MAPPED, ()),
     "project_priority_by_legacy": ("project_priority_unmapped", PROJECT_PRIORITY_MAPPED, ()),
+    "task_status_by_legacy": ("project_task_status_unmapped", TASK_STATUS_MAPPED, ()),
+    "task_priority_by_legacy": ("project_task_priority_unmapped", TASK_PRIORITY_MAPPED, ()),
+    "milestone_status_by_legacy": (
+        "project_milestone_status_unmapped",
+        MILESTONE_STATUS_MAPPED,
+        MILESTONE_STATUS_REFUSED,
+    ),
     "ticket_status_by_legacy": ("ticket_status_unmapped", TICKET_STATUS_MAPPED, ()),
     "ticket_priority_by_legacy": ("ticket_priority_unmapped", TICKET_PRIORITY_MAPPED, ()),
     "item_costing_method_by_legacy": ("inventory_item_costing_method_unmapped", ITEM_COSTING_METHOD_MAPPED, ()),

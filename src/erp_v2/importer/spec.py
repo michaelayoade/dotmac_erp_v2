@@ -209,6 +209,11 @@ class TransformSpec:
     # destination column -> schema-qualified destination table whose `id` the column references WITHOUT a database
     # foreign key (opaque refs such as employee_ref). The executor checks the value against that table on apply, like
     # a foreign-key guard, but fails closed: an unreadable parent table stops the run, there is no database backstop.
+    require_columns: tuple[str, ...] = ()
+    # SOURCE columns that must hold a value for a row to be in scope of this spec (importer fix 6: a task's assignee row
+    # exists only for a task that has an assignee). A row with a NULL in any of them is not read and not refused: it is
+    # COUNTED (``TransformReport.not_applicable``, census entry ``not_applicable``), so the census still balances
+    # (source = landed + not applicable + refused) and nothing is dropped by omission.
 
     @property
     def executable(self) -> bool:
@@ -326,6 +331,7 @@ def build_spec(
     history_cutoff: str | None = None,
     unique_winner: UniqueWinner | None = None,
     soft_parents: Mapping[str, str] | None = None,
+    require_columns: tuple[str, ...] = (),
 ) -> TransformSpec:
     """Intersect shapes into a spec; name every gap, never fill one."""
 
@@ -365,6 +371,20 @@ def build_spec(
         absent = sorted(c for c in winner_columns if c not in observed_columns)
         if absent:
             raise ValueError(f"unique winner reads columns absent from the source: {absent}")
+    require_columns = tuple(require_columns)
+    for required in require_columns:
+        _check(required)
+        if required not in observed_columns:
+            raise ValueError(f"required source column {required!r} is absent from the source")
+    if len(set(require_columns)) != len(require_columns):
+        raise ValueError("duplicate required source columns")
+    if require_columns and (source_row_refusal is not None or sub_origin is SubOriginPolicy.EXCLUDE):
+        # the not-applicable count would be added to the exclusion census of those specs: never combined
+        raise ValueError(
+            "required source columns cannot be combined with a source-row refusal or a Sub-origin exclusion"
+        )
+    if require_columns and history_cutoff is not None:
+        raise ValueError("required source columns cannot be combined with a history cutoff")
     soft_parents = dict(soft_parents or {})
     for soft_col, soft_table in soft_parents.items():
         _check(soft_col)
@@ -512,6 +532,7 @@ def build_spec(
         history_cutoff=history_cutoff,
         unique_winner=unique_winner,
         soft_parents=soft_parents,
+        require_columns=require_columns,
     )
 
 
