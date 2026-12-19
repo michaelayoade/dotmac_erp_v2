@@ -179,7 +179,7 @@ def _create_source(c, schema: str, seeded: dict) -> None:
     for i, (status, _landed) in enumerate(MAINTENANCE):
         c.execute(
             sa.text(
-                "INSERT INTO maintenance_record VALUES (:i, :t, :v, 'Service', 'routine', '2026-04-01', NULL, :s, "
+                "INSERT INTO maintenance_record VALUES (:i, :t, :v, 'Service', 'PREVENTIVE', '2026-04-01', NULL, :s, "
                 "now(), now())"
             ),
             dict(i=_uid(200, i), t=tenant, v=seeded["profile"], s=status),

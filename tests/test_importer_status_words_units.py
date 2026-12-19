@@ -103,5 +103,39 @@ def test_the_pairings_use_the_maps() -> None:
     assert by["mod_banking.bank_statements"].fk_rewrites["status"] == "bank_statement_status_by_legacy"
     assert by["hr_appraisal_outcome_actions"].fk_rewrites == {"status": "outcome_action_status_by_legacy"}
     assert by["hr_training_programs"].fk_rewrites == {"status": "training_program_status_by_legacy"}
-    assert by["ps_funds"].fk_rewrites == {"status": "fund_status_by_legacy"}
+    assert by["ps_funds"].fk_rewrites == {"status": "fund_status_by_legacy", "fund_type": "fund_type_by_legacy"}
     assert by["hr_grievances"].fk_rewrites == {"severity": "grievance_severity_by_legacy"}
+
+
+TYPE_MAPS = {
+    "case_action_type_by_legacy": ("hr_case_actions", "action_type", ("VERBAL_WARNING", "NO_ACTION", "EXONERATED")),
+    "separation_type_by_legacy": ("hr_employee_separations", "separation_type", ("RESIGNATION", "CONTRACT_END")),
+    "qualification_type_by_legacy": ("hr_qualifications", "qualification_type", ("HIGH_SCHOOL", "BACHELORS")),
+    "incident_type_by_legacy": ("fleet_incidents", "incident_type", ("ACCIDENT", "TRAFFIC_VIOLATION")),
+    "maintenance_type_by_legacy": ("fleet_maintenance_records", "maintenance_type", ("PREVENTIVE", "ACCIDENT_REPAIR")),
+    "fund_type_by_legacy": ("ps_funds", "fund_type", ("GENERAL", "CONSOLIDATED")),
+    "appropriation_type_by_legacy": ("ps_appropriations", "appropriation_type", ("ORIGINAL", "VIREMENT_OUT")),
+    "commitment_type_by_legacy": ("ps_commitments", "commitment_type", ("PURCHASE_ORDER", "OTHER")),
+    "checklist_template_type_by_legacy": ("hr_checklist_templates", "template_type", ("ONBOARDING", "SEPARATION")),
+    "lease_classification_by_legacy": ("lease_contracts", "classification", ("FINANCE", "LOW_VALUE")),
+}
+
+
+@pytest.mark.parametrize("name", sorted(TYPE_MAPS))
+def test_the_type_maps_are_closed_lower_case_and_wired_to_their_pairing(name) -> None:
+    destination, column, sample = TYPE_MAPS[name]
+    built = status_maps.status_map(name)
+    for word in sample:
+        assert built[word] == word.lower()
+    reason = status_maps.STATUS_MAP_SPECS[name][0]
+    for word in ("BIZARRE", "", " " + sample[0], sample[0].lower(), None):
+        entry = built.get(word, built[status_maps.UNMAPPED_KEY]) if word is not None else built[None]
+        assert entry == {REFUSAL: reason}, (name, word)  # nothing passes through: not even the lower-case word
+    by = {p.destination: p for p in cli._ALL_PAIRINGS}
+    assert by[destination].fk_rewrites[column] == name
+    assert name in MAP_BUILDERS and MAP_BUILDERS[name](None, None) == built
+
+
+def test_the_template_type_map_only_lands_words_v2_allows() -> None:
+    allowed = _check_words("hr_checklist_templates", "template_type")
+    assert set(status_maps.CHECKLIST_TEMPLATE_TYPE_MAPPED.values()) == allowed == {"onboarding", "separation"}

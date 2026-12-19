@@ -241,6 +241,28 @@ def _grievance_severity_by_legacy(source: sa.Connection, dest: sa.Connection) ->
     return status_maps.status_map("grievance_severity_by_legacy")
 
 
+def _plain_map(name: str) -> Any:
+    def build(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+        return status_maps.status_map(name)
+
+    return build
+
+
+# closed lower-case maps with no row-level basis (review M9): one builder each, the map itself is the answer
+PLAIN_TYPE_MAPS: Final = (
+    "case_action_type_by_legacy",
+    "separation_type_by_legacy",
+    "qualification_type_by_legacy",
+    "incident_type_by_legacy",
+    "maintenance_type_by_legacy",
+    "fund_type_by_legacy",
+    "appropriation_type_by_legacy",
+    "commitment_type_by_legacy",
+    "checklist_template_type_by_legacy",
+    "lease_classification_by_legacy",
+)
+
+
 def _requisition_urgency_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
     return status_maps.status_map("requisition_urgency_by_legacy")
 
@@ -1588,6 +1610,7 @@ MAP_BUILDERS: Final[Mapping[str, Any]] = {
     "rfq_method_by_legacy": _rfq_method_by_legacy,
     "evaluation_status_by_legacy": _evaluation_status_by_legacy,
     "asset_disposal_method_by_legacy": _asset_disposal_method_by_legacy,
+    **{name: _plain_map(name) for name in PLAIN_TYPE_MAPS},
     "journal_kind_by_legacy": _journal_kind_by_legacy,
     "bank_account_status_by_legacy": _bank_account_status_by_legacy,
     "bank_statement_status_by_legacy": _bank_statement_status_by_legacy,

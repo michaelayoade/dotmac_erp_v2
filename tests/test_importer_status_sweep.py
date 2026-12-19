@@ -12,7 +12,10 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 
+import sqlalchemy as sa
+
 from erp_v2.importer import cli
+from erp_v2.importer.landed_vocabulary import landed_vocabulary
 from erp_v2.importer.spec import build_spec, destination_columns_from_table
 
 WORD_COLUMN = re.compile(
@@ -20,83 +23,78 @@ WORD_COLUMN = re.compile(
     r"phase|stage)$"
 )
 
-# Reasons (a column on the list is copied as v1 wrote it):
-EXACT = "v1 and v2 words are the same words (design 7.2, 'Already correct')"
-FREE_TEXT = "free text in v2, no check to fail (design 7.2, 'Free text in v2')"
-REFUSED_VISIBLY = "design 7.2 'Refused visibly': a word v2 cannot hold is refused by the destination, 0 rows in v1"
-DOES_NOT_RUN = "the pairing does not run until it has its own design (design 7.1/7.2)"
-UNREVIEWED = "NOT reviewed in design c0-status-words: needs a ruling before the word is trusted"
+# What a listed column is, and what the test proves about it (review M9: a reason is checked, never just written):
+EXACT = "exact"  # v1 and v2 use the same words; v2 has a check or enum, so a different word is refused by the database
+REFUSED_VISIBLY = "refused_visibly"  # v2 has a real check or enum: a word it cannot hold is refused, 0 rows today
+AFTER_LANDING = "checked_after_landing"  # no database check, but landed_vocabulary() names the column after landing
+FREE_TEXT = "free_text"  # v2 has no check and no enum: any word is a valid word
+NUMBER = "number"  # a number, not a word (an integer column)
+NUMBER_TEXT = "number_text"  # v1 holds a number from 1 to 5, v2 keeps it as text
+NOT_COPIED = "not_copied"  # v1 has no such column: nothing is copied and the destination default applies
+DOES_NOT_RUN = "does_not_run"  # the pairing does not run; it needs a map if it ever does (design 7.1)
 
 RAW_WORD_COLUMNS: Mapping[tuple[str, str], str] = {
     ("mod_people.employees", "status"): EXACT,
     ("mod_people.position_assignments", "assignment_type"): EXACT,
+    ("mod_people.positions", "vacancy_routing_policy"): EXACT,
     ("mod_accounting.accounts", "kind"): EXACT,
+    ("mod_accounting.accounts", "normal_balance"): EXACT,
     ("mod_accounting.journal_entries", "source_document_kind"): FREE_TEXT,
     ("mod_accounting.posted_ledger_lines", "source_document_kind"): FREE_TEXT,
-    ("mod_tax.tax_returns", "status"): DOES_NOT_RUN,
+    ("mod_tax.tax_returns", "status"): REFUSED_VISIBLY,
     ("mod_expenses.expense_policies", "status"): REFUSED_VISIBLY,
-    ("mod_expenses.expense_requests", "status"): DOES_NOT_RUN,
-    ("mod_expenses.expense_lifecycle_events", "from_status"): "event history carries no from_status of its own",
-    ("mod_approvals.approval_requests", "subject_type"): REFUSED_VISIBLY,
-    ("mod_approvals.approval_requests", "state"): REFUSED_VISIBLY,
-    ("mod_approvals.approval_requests", "current_level"): REFUSED_VISIBLY,
-    ("mod_approvals.approval_decisions", "level"): REFUSED_VISIBLY,
-    ("mod_agreements.agreements", "agreement_type"): REFUSED_VISIBLY,
-    ("mod_agreements.agreements", "status"): REFUSED_VISIBLY,
-    ("mod_inventory.stock_reservations", "status"): REFUSED_VISIBLY,
-    ("mod_projects.project_template_task_dependencies", "dependency_type"): REFUSED_VISIBLY,
+    ("mod_expenses.expense_policy_evaluations", "result"): REFUSED_VISIBLY,
+    ("mod_expenses.expense_requests", "status"): REFUSED_VISIBLY,
+    ("mod_expenses.expense_lifecycle_events", "from_status"): FREE_TEXT,
+    ("mod_approvals.approval_requests", "subject_type"): FREE_TEXT,
+    ("mod_approvals.approval_requests", "state"): AFTER_LANDING,
+    ("mod_approvals.approval_requests", "current_level"): NUMBER,
+    ("mod_approvals.approval_decisions", "level"): NUMBER,
+    ("mod_approvals.approval_decisions", "action"): AFTER_LANDING,
+    ("mod_agreements.agreements", "agreement_type"): FREE_TEXT,
+    ("mod_agreements.agreements", "status"): AFTER_LANDING,
+    ("mod_inventory.stock_reservations", "status"): AFTER_LANDING,
+    ("mod_projects.project_template_task_dependencies", "dependency_type"): AFTER_LANDING,
     ("mod_documents.documents", "state"): DOES_NOT_RUN,
     ("mod_forms.forms", "form_type"): FREE_TEXT,
-    (
-        "mod_payments.payment_intents",
-        "status",
-    ): "online payment attempts: nearly all refused as their purpose is not exact",
-    ("mod_payroll.pay_structure_rules", "settlement_mode"): UNREVIEWED,
-    ("mod_payroll.payroll_calculation_lines", "settlement_mode"): UNREVIEWED,
-    ("mod_sales.quotes", "discount_type"): UNREVIEWED,
-    ("mod_sales.quotes", "accepted_by_kind"): UNREVIEWED,
+    ("mod_payments.payment_intents", "status"): REFUSED_VISIBLY,
+    ("mod_payroll.pay_structure_rules", "settlement_mode"): NOT_COPIED,
+    ("mod_payroll.payroll_calculation_lines", "settlement_mode"): NOT_COPIED,
+    ("mod_sales.quotes", "discount_type"): NOT_COPIED,
+    ("mod_sales.quotes", "accepted_by_kind"): NOT_COPIED,
     ("hr_appraisal_cycles", "status"): REFUSED_VISIBLY,
     ("hr_appraisals", "status"): REFUSED_VISIBLY,
     ("hr_appraisal_appeals", "status"): REFUSED_VISIBLY,
-    ("hr_appraisal_appeals", "requested_outcome"): UNREVIEWED,
+    ("hr_appraisal_appeals", "requested_outcome"): FREE_TEXT,
     ("hr_appraisal_outcome_actions", "action_type"): FREE_TEXT,
-    ("hr_appraisal_feedback", "feedback_type"): UNREVIEWED,
+    ("hr_appraisal_feedback", "feedback_type"): FREE_TEXT,
     ("hr_kras", "category"): FREE_TEXT,
     ("hr_disciplinary_cases", "violation_type"): FREE_TEXT,
-    ("hr_case_actions", "action_type"): UNREVIEWED,
     ("hr_case_documents", "document_type"): FREE_TEXT,
     ("hr_grievances", "category"): FREE_TEXT,
     ("hr_grievances", "status"): REFUSED_VISIBLY,
-    ("hr_job_openings", "employment_type"): UNREVIEWED,
-    ("hr_interviews", "interview_type"): UNREVIEWED,
-    ("hr_checklist_templates", "template_type"): FREE_TEXT,
+    ("hr_job_openings", "employment_type"): FREE_TEXT,
+    ("hr_interviews", "interview_type"): FREE_TEXT,
     ("hr_checklist_template_items", "category"): FREE_TEXT,
     ("hr_onboarding_activities", "category"): FREE_TEXT,
-    ("hr_onboarding_activities", "status"): "the task status is free text in v1 (design 7.2)",
-    ("hr_employee_separations", "separation_type"): UNREVIEWED,
+    ("hr_onboarding_activities", "status"): REFUSED_VISIBLY,
     ("hr_clearance_items", "category"): FREE_TEXT,
     ("hr_training_programs", "training_type"): FREE_TEXT,
     ("hr_training_programs", "category"): FREE_TEXT,
     ("hr_training_events", "status"): REFUSED_VISIBLY,
     ("hr_training_attendees", "status"): REFUSED_VISIBLY,
-    ("hr_qualifications", "qualification_type"): UNREVIEWED,
     ("hr_competencies", "category"): FREE_TEXT,
     ("hr_skills", "category"): FREE_TEXT,
-    ("hr_employee_skills", "proficiency_level"): UNREVIEWED,
+    ("hr_employee_skills", "proficiency_level"): NUMBER_TEXT,
     ("fleet_vehicle_profiles", "vehicle_type"): FREE_TEXT,
     ("fleet_vehicle_profiles", "fuel_type"): FREE_TEXT,
     ("fleet_fuel_logs", "fuel_type"): FREE_TEXT,
     ("fleet_reservations", "status"): REFUSED_VISIBLY,
-    ("fleet_incidents", "incident_type"): UNREVIEWED,
     ("fleet_incidents", "status"): REFUSED_VISIBLY,
-    ("fleet_maintenance_records", "maintenance_type"): UNREVIEWED,
     ("fleet_vehicle_documents", "document_type"): FREE_TEXT,
-    ("ps_funds", "fund_type"): UNREVIEWED,
-    ("ps_appropriations", "appropriation_type"): UNREVIEWED,
+    ("ps_commitments", "source_type"): FREE_TEXT,
     ("ps_appropriations", "status"): REFUSED_VISIBLY,
-    ("ps_commitments", "commitment_type"): UNREVIEWED,
     ("ps_commitments", "status"): REFUSED_VISIBLY,
-    ("ps_commitments", "source_type"): UNREVIEWED,
     ("ps_virements", "status"): REFUSED_VISIBLY,
     ("lease_contracts", "status"): REFUSED_VISIBLY,
     ("lease_payment_schedule", "status"): REFUSED_VISIBLY,
@@ -125,6 +123,26 @@ CONSTANT_WORD_COLUMNS: Mapping[tuple[str, str, str], str] = {
     ("hr_employment_changes", "change_type", "promotion"): "the pairing reads v1's promotion table",
     ("hr_employment_changes", "change_type", "transfer"): "the pairing reads v1's transfer table",
 }
+
+
+def _has_word_check(table: sa.Table, column: str) -> bool:
+    """A real database enum, or a CHECK of the form ``<column> IN (...)``, on the column."""
+
+    if isinstance(table.c[column].type, sa.Enum):
+        return True
+    return any(
+        re.search(rf"(^|\.|\s){column} IN", str(getattr(constraint, "sqltext", ""))) for constraint in table.constraints
+    )
+
+
+def _vocabulary() -> set[tuple[str, str]]:
+    return {(v.destination_table, v.column) for v in landed_vocabulary()}
+
+
+def _is_word_column(table: sa.Table, destination: str, column: str) -> bool:
+    """Named like a fixed word, or checked as one by v2's own enum or CHECK, or named by the landed vocabulary."""
+
+    return bool(WORD_COLUMN.search(column) or _has_word_check(table, column) or (destination, column) in _vocabulary())
 
 
 def _scan(pairings) -> tuple[set[tuple[str, str]], set[tuple[str, str, str]]]:
@@ -157,12 +175,16 @@ def _scan(pairings) -> tuple[set[tuple[str, str]], set[tuple[str, str, str]]]:
         raw |= {
             (pairing.destination, col)
             for col in spec.column_map
-            if WORD_COLUMN.search(col) and col not in spec.fk_rewrites and col not in spec.lookups
+            if _is_word_column(table, pairing.destination, col)
+            and col not in spec.fk_rewrites
+            and col not in spec.lookups
         }
         constants |= {
             (pairing.destination, col, str(value))
             for col, value in spec.constants.items()
-            if WORD_COLUMN.search(col) and col not in spec.fk_rewrites and col not in spec.lookups
+            if _is_word_column(table, pairing.destination, col)
+            and col not in spec.fk_rewrites
+            and col not in spec.lookups
         }
     return raw, constants
 
@@ -198,11 +220,31 @@ def test_the_disposal_constant_is_gone_and_the_columns_it_hid_are_mapped() -> No
         assert (dest, column) not in raw, (dest, column)
 
 
-def test_every_listed_entry_has_a_reason_and_the_unreviewed_ones_are_few_and_named() -> None:
-    assert all(reason.strip() for reason in RAW_WORD_COLUMNS.values())
+def test_no_column_is_left_unreviewed_and_every_reason_is_one_of_the_known_kinds() -> None:
+    kinds = {EXACT, REFUSED_VISIBLY, AFTER_LANDING, FREE_TEXT, NUMBER, NUMBER_TEXT, NOT_COPIED, DOES_NOT_RUN}
+    assert set(RAW_WORD_COLUMNS.values()) <= kinds  # zero unreviewed: a column has a kind or the test fails
     assert all(reason.strip() for reason in CONSTANT_WORD_COLUMNS.values())
-    unreviewed = sorted(key for key, reason in RAW_WORD_COLUMNS.items() if reason == UNREVIEWED)
-    assert len(unreviewed) <= 25, unreviewed  # the list is a debt register: it may shrink, not grow
+
+
+def test_each_reason_is_proved_against_the_real_destination_column() -> None:
+    """Review M9: a reason is checked, never just written. 'Refused visibly' needs a real check or enum on the column;
+    'free text' needs none; 'checked after landing' needs the landed vocabulary; 'number' needs a number type."""
+
+    tables = cli._destination_tables()
+    vocabulary = _vocabulary()
+    for (destination, column), kind in RAW_WORD_COLUMNS.items():
+        table = tables[destination]
+        checked = _has_word_check(table, column)
+        if kind in (EXACT, REFUSED_VISIBLY):
+            assert checked, (destination, column, "no database check or enum: it is not refused visibly")
+        if kind == FREE_TEXT:
+            assert not checked and (destination, column) not in vocabulary, (destination, column, "it is checked")
+        if kind == AFTER_LANDING:
+            assert (destination, column) in vocabulary and not checked, (destination, column)
+        if kind == NUMBER:
+            assert isinstance(table.c[column].type, sa.Integer), (destination, column)
+        if kind == NUMBER_TEXT:
+            assert not checked, (destination, column)
 
 
 def test_the_scan_finds_a_raw_column_when_the_map_is_taken_away() -> None:

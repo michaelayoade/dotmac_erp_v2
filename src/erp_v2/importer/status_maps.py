@@ -431,6 +431,53 @@ GRIEVANCE_SEVERITY_MAPPED: Final[Mapping[str, str]] = {
     "CRITICAL": "critical",
 }
 
+
+# Type words (design 7.2 and review M9): v1 writes capitals, v2 reads lower case. Each map is closed on v1's own enum:
+# every word is that word in lower case, anything else (an unknown word, NULL, a lower-case or padded word) is refused.
+def _lower_case(*words: str) -> Mapping[str, str]:
+    return {word: word.lower() for word in words}
+
+
+CASE_ACTION_TYPE_MAPPED: Final = _lower_case(
+    "VERBAL_WARNING",
+    "WRITTEN_WARNING",
+    "FINAL_WARNING",
+    "SUSPENSION_PAID",
+    "SUSPENSION_UNPAID",
+    "DEMOTION",
+    "SALARY_REDUCTION",
+    "TRANSFER",
+    "MANDATORY_TRAINING",
+    "PROBATION",
+    "TERMINATION",
+    "NO_ACTION",
+    "EXONERATED",
+)
+SEPARATION_TYPE_MAPPED: Final = _lower_case(
+    "RESIGNATION", "TERMINATION", "RETIREMENT", "REDUNDANCY", "CONTRACT_END", "DEATH", "OTHER"
+)
+QUALIFICATION_TYPE_MAPPED: Final = _lower_case(
+    "HIGH_SCHOOL",
+    "DIPLOMA",
+    "ASSOCIATE",
+    "BACHELORS",
+    "MASTERS",
+    "DOCTORATE",
+    "PROFESSIONAL",
+    "CERTIFICATION",
+    "OTHER",
+)
+INCIDENT_TYPE_MAPPED: Final = _lower_case("ACCIDENT", "THEFT", "VANDALISM", "BREAKDOWN", "TRAFFIC_VIOLATION", "OTHER")
+MAINTENANCE_TYPE_MAPPED: Final = _lower_case(
+    "PREVENTIVE", "CORRECTIVE", "INSPECTION", "TIRE", "BODY", "ACCIDENT_REPAIR"
+)
+FUND_TYPE_MAPPED: Final = _lower_case("GENERAL", "CAPITAL", "SPECIAL", "DONOR", "TRUST", "REVOLVING", "CONSOLIDATED")
+APPROPRIATION_TYPE_MAPPED: Final = _lower_case("ORIGINAL", "SUPPLEMENTARY", "VIREMENT_IN", "VIREMENT_OUT", "REDUCTION")
+COMMITMENT_TYPE_MAPPED: Final = _lower_case("PURCHASE_ORDER", "CONTRACT", "PAYROLL", "OTHER")
+# v2 allows only onboarding and separation (ck on hr_checklist_templates.template_type)
+CHECKLIST_TEMPLATE_TYPE_MAPPED: Final = _lower_case("ONBOARDING", "SEPARATION")
+LEASE_CLASSIFICATION_MAPPED: Final = _lower_case("FINANCE", "OPERATING", "SHORT_TERM", "LOW_VALUE")
+
 NULL_PASSES: Final = frozenset({"asset_event_state_by_legacy", "asset_condition_by_legacy"})
 
 # map name (as declared in a pairing's fk_rewrites) -> (refusal reason, mapped labels, ruled-out labels)
@@ -458,6 +505,16 @@ STATUS_MAP_SPECS: Final[Mapping[str, tuple[str, Mapping[Any, str], tuple[Any, ..
         EVALUATION_NOT_FINISHED_WORDS,
     ),
     "asset_disposal_method_by_legacy": ("asset_disposal_method_unmapped", DISPOSAL_METHOD_MAPPED, ()),
+    "case_action_type_by_legacy": ("case_action_type_unmapped", CASE_ACTION_TYPE_MAPPED, ()),
+    "separation_type_by_legacy": ("employee_separation_type_unmapped", SEPARATION_TYPE_MAPPED, ()),
+    "qualification_type_by_legacy": ("qualification_type_unmapped", QUALIFICATION_TYPE_MAPPED, ()),
+    "incident_type_by_legacy": ("vehicle_incident_type_unmapped", INCIDENT_TYPE_MAPPED, ()),
+    "maintenance_type_by_legacy": ("maintenance_record_type_unmapped", MAINTENANCE_TYPE_MAPPED, ()),
+    "fund_type_by_legacy": ("fund_type_unmapped", FUND_TYPE_MAPPED, ()),
+    "appropriation_type_by_legacy": ("appropriation_type_unmapped", APPROPRIATION_TYPE_MAPPED, ()),
+    "commitment_type_by_legacy": ("commitment_type_unmapped", COMMITMENT_TYPE_MAPPED, ()),
+    "checklist_template_type_by_legacy": ("checklist_template_type_unmapped", CHECKLIST_TEMPLATE_TYPE_MAPPED, ()),
+    "lease_classification_by_legacy": ("lease_classification_unmapped", LEASE_CLASSIFICATION_MAPPED, ()),
     "journal_kind_by_legacy": ("journal_entry_kind_unmapped", JOURNAL_KIND_MAPPED, JOURNAL_KIND_REFUSED),
     "bank_account_status_by_legacy": (
         "bank_account_status_unmapped",

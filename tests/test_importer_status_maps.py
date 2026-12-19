@@ -256,7 +256,10 @@ def test_pairings_declare_the_ruled_maps() -> None:
     cases = _pairing("hr_disciplinary_cases")
     assert cases.fk_rewrites == {"status": "case_status_by_legacy", "severity": "case_severity_by_legacy"}
     assert _pairing("hr_attendance_requests").fk_rewrites == {"status": "attendance_request_status_by_legacy"}
-    assert _pairing("fleet_maintenance_records").fk_rewrites == {"status": "maintenance_status_by_legacy"}
+    assert _pairing("fleet_maintenance_records").fk_rewrites == {
+        "status": "maintenance_status_by_legacy",
+        "maintenance_type": "maintenance_type_by_legacy",
+    }
     requisitions = _pairing("mod_procurement.purchase_requisitions")
     assert requisitions.fk_rewrites == {"urgency": "requisition_urgency_by_legacy"}
     assert requisitions.lookups == {"status": ("requisition_basis", "id", "status")}  # draft first (design B-2)
