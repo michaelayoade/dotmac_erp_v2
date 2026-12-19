@@ -93,6 +93,8 @@ _DEST_DDL = (
     "CREATE TABLE mod_projects.project_task_assignees (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, "
     "project_id TEXT NOT NULL, task_id TEXT NOT NULL, assignee_id TEXT NOT NULL, created_at TEXT NOT NULL, "
     "updated_at TEXT NOT NULL)",
+    "CREATE TABLE mod_projects.projects (id TEXT PRIMARY KEY)",
+    "CREATE TABLE parties (id TEXT PRIMARY KEY)",
 )
 
 
@@ -137,7 +139,7 @@ def _insert(conn, table: str, rows) -> None:
         conn.execute(sa.text(f"INSERT INTO {table} ({names}) VALUES ({marks})"), row)  # noqa: S608
 
 
-def _world(tasks=(), milestones=None, employees=(("e1", "p1"),)):
+def _world(tasks=(), milestones=None, employees=(("e1", "p1"),), parties=("p1",), projects=(P1, P2)):
     """(source connection, destination connection): v1 stand-ins and the two destination tables."""
 
     src = sa.create_engine("sqlite://").connect()
@@ -153,6 +155,10 @@ def _world(tasks=(), milestones=None, employees=(("e1", "p1"),)):
     dst.execute(sa.text("ATTACH DATABASE ':memory:' AS mod_projects"))
     for ddl in _DEST_DDL:
         dst.execute(sa.text(ddl))
+    for project in projects:
+        dst.execute(sa.text("INSERT INTO mod_projects.projects VALUES (:i)"), {"i": project})
+    for party in parties:  # the people who landed as parties (an assignee must be one of them)
+        dst.execute(sa.text("INSERT INTO parties VALUES (:i)"), {"i": party})
     return src, dst
 
 
@@ -469,6 +475,8 @@ def test_milestone_status_words_are_written_through_the_map_not_raw() -> None:
     _run(src, dst)
     statuses = {r["id"]: r["status"] for r in _rows(dst, "mod_projects.project_tasks")}
     assert statuses == {_id(1): "todo", _id(2): "done", _id(3): "canceled"}
+    # the milestone's target date is carried as its due date (date only, stored as 00:00 UTC on PostgreSQL)
+    assert {r["due_at"] for r in _rows(dst, "mod_projects.project_tasks")} == {"2026-09-30"}
 
 
 # --- assignees --------------------------------------------------------------------------------------------------------
@@ -643,6 +651,52 @@ def test_required_columns_are_validated_when_the_spec_is_built() -> None:
         build_spec(**kwargs, require_columns=("a", "a"))
 
 
+def test_an_assignee_who_never_landed_as_a_party_is_refused_by_name_and_the_task_still_lands() -> None:
+    src, dst = _world(
+        [_task(1, assigned_to_id="e1"), _task(2, assigned_to_id="e2")],
+        milestones=[],
+        employees=(("e1", "p1"), ("e2", "p9")),  # p9 was refused as a person: no party
+    )
+    reports, _maps = _run(src, dst)
+    assert reports[("task", TASKS_DEST)].complete
+    report = reports[("task", ASSIGNEES_DEST)]
+    assert _reasons(report) == {
+        _id(2): "foreign key parent absent in destination parties (soft_parent:assignee_id)",
+    }
+    assert [r["assignee_id"] for r in _rows(dst, "mod_projects.project_task_assignees")] == ["p1"]
+    spec = next(s for s in _specs() if s.destination_table == ASSIGNEES_DEST)
+    assert dict(spec.soft_parents) == {"assignee_id": "parties"}
+
+
+# --- require_columns is pinned ------------------------------------------------------------------------------
+
+
+def test_only_the_assignee_pairing_may_drop_rows_through_require_columns() -> None:
+    from erp_v2.importer.cli import _ALL_PAIRINGS
+
+    users = [(p.source, p.destination, p.require_columns) for p in _ALL_PAIRINGS if p.require_columns]
+    assert users == [("public.task", ASSIGNEES_DEST, ("assigned_to_id",))]  # any new use needs a reviewed change
+
+
+def test_require_columns_cannot_be_combined_with_a_refusal_an_exclusion_or_a_cutoff() -> None:
+    from erp_v2.importer.spec import SourceRowRefusal
+    from erp_v2.importer.sub_origin import SubOriginPolicy
+
+    kwargs = {
+        "source_table": "t",
+        "destination_table": "d",
+        "source_columns": ("t_id", "a", "dotmac_sub_id"),
+        "destination_columns": (DestinationColumn("id", nullable=False, has_default=False),),
+        "require_columns": ("a",),
+    }
+    with pytest.raises(ValueError, match="source-row refusal or a Sub-origin exclusion"):
+        build_spec(**kwargs, source_row_refusal=SourceRowRefusal("t_id", "some_reason"))
+    with pytest.raises(ValueError, match="source-row refusal or a Sub-origin exclusion"):
+        build_spec(**kwargs, sub_origin=SubOriginPolicy.EXCLUDE)
+    with pytest.raises(ValueError, match="history cutoff"):
+        build_spec(**kwargs, history_cutoff="journal")
+
+
 # --- the reconciliation -----------------------------------------------------------------------------------------------
 
 
@@ -670,3 +724,73 @@ def test_the_reconciliation_balances_per_project_and_per_status_and_names_every_
     broken = project_tasks.reconcile(src, dst)
     assert not broken.balanced
     assert {f.kind for f in broken.findings} == {"status_changed", "assignee_rows_differ_from_assigned_tasks"}
+
+
+def _landed_world():
+    src, dst = _world(
+        [
+            _task(1, assigned_to_id="e1"),
+            _task(2, parent_task_id=_id(1)),
+            _task(3, P2, parent_task_id=_id(1)),  # refused: a parent in another project
+            _task(4, status="BOGUS"),  # refused by the status map
+            _task(5, P2),
+        ],
+        milestones=[],
+    )
+    _run(src, dst)
+    return src, dst
+
+
+def _kinds(rec) -> set[str]:
+    return {f.kind for f in rec.findings}
+
+
+def test_the_reconciliation_counts_every_named_reason_and_balances_only_then() -> None:
+    src, dst = _landed_world()
+    rec = project_tasks.reconcile(src, dst)
+    assert rec.balanced and (rec.source_tasks, rec.landed, rec.refused, rec.judged_refused) == (5, 3, 2, 1)
+    assert rec.by_reason == (("project_task_parent_other_project", 1), ("project_task_status_unmapped", 1))
+    # a task whose project did not land is named too (the foreign key guard refuses it on an apply)
+    dst.execute(sa.text("DELETE FROM mod_projects.project_tasks WHERE id = :i"), {"i": _id(5)})
+    dst.execute(sa.text("DELETE FROM mod_projects.projects WHERE id = :i"), {"i": P2})
+    rec = project_tasks.reconcile(src, dst)
+    assert rec.balanced and dict(rec.by_reason)[project_tasks.REASON_PROJECT_NOT_LANDED] == 1
+
+
+def test_a_task_that_silently_goes_missing_is_a_finding_and_never_counted_as_refused() -> None:
+    src, dst = _landed_world()
+    dst.execute(sa.text("DELETE FROM mod_projects.project_tasks WHERE id = :i"), {"i": _id(5)})  # P2 is still landed
+    rec = project_tasks.reconcile(src, dst)
+    assert not rec.balanced and _kinds(rec) == {project_tasks.FINDING_MISSING}
+    assert rec.refused == 2 and rec.landed == 2  # the missing task is in neither count
+    assert rec.findings == (project_tasks.Finding(project_tasks.FINDING_MISSING, P2),)
+
+
+def test_a_cleared_parent_link_is_a_finding() -> None:
+    src, dst = _landed_world()
+    dst.execute(sa.text("UPDATE mod_projects.project_tasks SET parent_task_id = NULL WHERE id = :i"), {"i": _id(2)})
+    rec = project_tasks.reconcile(src, dst)
+    assert not rec.balanced and _kinds(rec) == {"parent_link_differs"}
+
+
+def test_a_wrong_parent_link_is_a_finding() -> None:
+    src, dst = _landed_world()
+    dst.execute(
+        sa.text("UPDATE mod_projects.project_tasks SET parent_task_id = :p WHERE id = :i"), {"p": _id(5), "i": _id(2)}
+    )
+    assert _kinds(project_tasks.reconcile(src, dst)) == {"parent_link_differs"}
+
+
+def test_a_changed_assignee_is_a_finding_even_when_the_row_count_is_right() -> None:
+    src, dst = _landed_world()
+    dst.execute(sa.text("UPDATE mod_projects.project_task_assignees SET assignee_id = 'someone-else'"))
+    rec = project_tasks.reconcile(src, dst)
+    assert not rec.balanced and _kinds(rec) == {"assignee_differs"}
+    assert rec.assignee_rows == rec.assigned_landed == 1
+
+
+def test_a_changed_status_and_a_changed_project_are_findings() -> None:
+    src, dst = _landed_world()
+    dst.execute(sa.text("UPDATE mod_projects.project_tasks SET status = 'done' WHERE id = :i"), {"i": _id(1)})
+    dst.execute(sa.text("UPDATE mod_projects.project_tasks SET project_id = :p WHERE id = :i"), {"p": P2, "i": _id(2)})
+    assert _kinds(project_tasks.reconcile(src, dst)) == {"status_changed", "project_changed"}

@@ -23,7 +23,7 @@ from uuid import UUID, uuid4
 
 import pytest
 import sqlalchemy as sa
-from dotmac_kernel.models import Tenant
+from dotmac_kernel.models import Party, PartyPerson, PartyType, Tenant
 from sqlalchemy.orm import Session
 from test_posting_bridge_pg import engine as _bridge_engine  # noqa: F401  (hosted-Postgres fixture)
 
@@ -186,8 +186,8 @@ def test_tasks_land_with_hierarchy_assignees_and_named_refusals_on_the_real_sche
     _seed_tenant(engine, tenant)
     org = tenant
     proj1, proj2, ghost_project = uuid4(), uuid4(), uuid4()
-    e1, e2, p1, p2 = (uuid4() for _ in range(4))
-    t = {name: uuid4() for name in ("root", "child", "other", "orphan", "gone", "neg", "solo", "done", "ms")}
+    e1, e2, e3, p1, p2, p3 = (uuid4() for _ in range(6))  # p3 never lands as a party
+    t = {name: uuid4() for name in ("root", "child", "other", "orphan", "gone", "neg", "solo", "done", "nobody", "ms")}
     sources = {
         "root": ("OPEN", "HIGH", "8.50", e1, proj1, None, None),
         "child": ("IN_PROGRESS", "LOW", "2", None, proj1, t["root"], None),
@@ -197,6 +197,7 @@ def test_tasks_land_with_hierarchy_assignees_and_named_refusals_on_the_real_sche
         "neg": ("OPEN", "MEDIUM", "-1", None, proj1, None, None),
         "solo": ("PENDING_REVIEW", "MEDIUM", "0.50", e2, proj2, None, None),
         "done": ("COMPLETED", "MEDIUM", "4", None, proj1, None, "2026-04-10"),
+        "nobody": ("OPEN", "MEDIUM", None, e3, proj1, None, None),  # its assignee's person never landed
     }
     with engine.begin() as c:
         c.exec_driver_sql(f"CREATE SCHEMA {schema}")
@@ -210,7 +211,7 @@ def test_tasks_land_with_hierarchy_assignees_and_named_refusals_on_the_real_sche
                 ),
                 {"i": key, "o": org, "n": number, "c": code},
             )
-        for employee, person in ((e1, p1), (e2, p2)):
+        for employee, person in ((e1, p1), (e2, p2), (e3, p3)):
             c.execute(sa.text("INSERT INTO employee VALUES (:e, :p)"), {"e": employee, "p": person})
         for name, (status, priority, hours, assignee, project, parent, end) in sources.items():
             c.execute(
@@ -240,6 +241,12 @@ def test_tasks_land_with_hierarchy_assignees_and_named_refusals_on_the_real_sche
             ),
             {"i": t["ms"], "o": org, "pr": proj1},
         )
+    with Session(engine) as db:  # the people that landed (the assignee soft parent reads the kernel parties)
+        for person in (p1, p2):
+            db.add(Party(id=person, tenant_id=tenant, party_type=PartyType.person, display_name=f"p{person.hex[:6]}"))
+            db.flush()
+            db.add(PartyPerson(party_id=person, first_name="First", last_name="Last"))
+        db.commit()
     specs = _specs(schema)
     dest = engine.connect()
     try:
@@ -290,6 +297,7 @@ def test_tasks_land_with_hierarchy_assignees_and_named_refusals_on_the_real_sche
                 "child": 2,
                 "solo": 0,  # 0.50
                 "done": 4,
+                "nobody": 0,  # no estimate lands as 0 hours
                 "ms": 0,
             }
             assert landed[t["child"]]["parent_task_id"] == t["root"] and landed[t["root"]]["parent_task_id"] is None
@@ -307,12 +315,16 @@ def test_tasks_land_with_hierarchy_assignees_and_named_refusals_on_the_real_sche
                 "todo",
                 "medium",
             )
+            assert landed[t["ms"]]["due_at"] == datetime(2026, 9, 30)  # the target date, at 00:00 UTC
             # --- assignees: one per assigned task that landed; the refused task's row is refused by name
             assignee_report = reports[("task", ASSIGNEES)]
-            assert (assignee_report.source_total, assignee_report.not_applicable) == (8, 4)
+            assert (assignee_report.source_total, assignee_report.not_applicable) == (9, 4)
             assert assignee_report.written == 2  # root (e1) and solo (e2)
             assert reasons[(("task", ASSIGNEES), str(t["other"]))] == (
                 "foreign key parent absent in destination mod_projects.project_tasks (fk_project_task_assignees_task)"
+            )
+            assert reasons[(("task", ASSIGNEES), str(t["nobody"]))] == (
+                "foreign key parent absent in destination parties (soft_parent:assignee_id)"
             )
             assert reasons[(("task", ASSIGNEES), str(t["gone"]))].startswith("foreign key parent absent in destination")
             assignees = {
@@ -333,18 +345,23 @@ def test_tasks_land_with_hierarchy_assignees_and_named_refusals_on_the_real_sche
                 )
             # --- the reconciliation balances over the landed data (3,797 = landed + named refusals, in miniature)
             rec = project_tasks.reconcile(src, dest)
-            assert rec.source_tasks == 8 and rec.landed == 4 and rec.refused == 4 and rec.judged_refused == 3
+            assert rec.source_tasks == 9 and rec.landed == 5 and rec.refused == 4 and rec.judged_refused == 3
             assert rec.by_reason == (
+                ("project_not_landed", 1),
                 ("project_task_hours_unusable", 1),
                 ("project_task_parent_other_project", 1),
                 ("project_task_parent_refused", 1),
             )
             assert dict((p, (s, n)) for p, s, n in rec.by_project) == {
-                project_tasks.canonical(proj1): (4, 3),  # root, child, neg, done: neg refused
+                project_tasks.canonical(proj1): (5, 4),  # root, child, neg, done, nobody: neg refused
                 project_tasks.canonical(proj2): (3, 1),  # other, orphan, solo: only solo lands
                 project_tasks.canonical(ghost_project): (1, 0),
             }
-            assert (rec.assigned_source, rec.assigned_landed, rec.assignee_rows) == (4, 2, 2)
+            assert (rec.assigned_source, rec.assigned_landed, rec.assignee_rows) == (
+                5,
+                2,
+                2,
+            )  # nobody: named, not expected
             assert rec.residue_hours == Decimal("1.00")  # 0.50 (solo) + 0.50 (root, 8.50)
             assert rec.findings == (), rec.findings
             # --- every landed word is readable by the owning module

@@ -347,7 +347,6 @@ def build_spec(
     if len(set(row_hash_columns)) != len(row_hash_columns):
         raise ValueError("duplicate row hash columns")
     observed_columns = set(source_columns)
-    fk_rewrites_set = set(fk_rewrites or {})
     parsed_order: list[tuple[str, bool]] = []
     seen_order: set[str] = set()
     for entry in source_order:
@@ -495,8 +494,10 @@ def build_spec(
     for dest_col in json_columns:
         _check(dest_col)
     for soft_col in soft_parents:
-        if soft_col not in column_map or soft_col in deferred or soft_col in fk_rewrites_set:
-            raise ValueError(f"soft parent column {soft_col!r} must be a mapped, inserted, un-rewritten column")
+        # A rewritten column is allowed (importer fix 6): the guard reads the value AFTER its id-map, i.e. the landed
+        # reference (an assignee's party id), never the v1 key.
+        if soft_col not in column_map or soft_col in deferred:
+            raise ValueError(f"soft parent column {soft_col!r} must be a mapped, inserted column")
     for dest_col in deferred:
         _check(dest_col)
         if dest_col not in column_map:

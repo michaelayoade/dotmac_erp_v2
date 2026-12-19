@@ -60,11 +60,12 @@ legacy census and released module models. Same reading rules as mapping-wave2.md
 - residue (0): 
 
 ## public.milestone -> mod_projects.project_tasks
-- executable: True; mapped: 8; missing: none
+- executable: True; mapped: 9; missing: none
+- target_date lands as `due_at`: a date, stored at 00:00 UTC (the UTC session pin)
 - status goes through the closed map `milestone_status_by_legacy` (importer fix 6): PENDING todo, ACHIEVED done, CANCELLED
   canceled; MISSED has no v2 meaning and is a named refusal (`project_milestone_status_unmapped`); priority is the
   constant `medium`
-- residue (4): actual_date, linked_task_id, milestone_code, target_date
+- residue (3): actual_date, linked_task_id, milestone_code
 
 ## public.task -> mod_projects.project_tasks (importer fix 6, plan 3.2)
 - executable: True; mapped: 13 (+ effort_hours and completed_at from the `project_task_basis` map, + is_active default);
@@ -76,8 +77,9 @@ legacy census and released module models. Same reading rules as mapping-wave2.md
 - dates: start_date -> starts_at and due_date -> due_at, date only, stored as 00:00 UTC (the execute step pins the session
   to UTC); completed_at is the actual end date of a COMPLETED task at 00:00 UTC (the Starter service sets completed_at
   only for `done`); an end date on a task that is not COMPLETED is not carried and is counted
-- effort_hours is the WHOLE-hour part of v1's estimated hours (v2 stores whole hours); the fraction is never rounded
-  silently: it is counted (`task_hours_fraction_kept_as_residue`) and the reconciliation reports the exact residue
+- effort_hours is the WHOLE-hour part of v1's estimated hours (v2 stores whole hours); a NULL estimate lands as 0 hours
+  (v2 requires a value; no estimate and a zero estimate are the same in v2, and a milestone lands as 0 too); the
+  fraction is never rounded silently: it is counted (`task_hours_fraction_kept_as_residue`) and the reconciliation reports the exact residue
 - the whole source is judged before landing (`project_task_basis`, `importer/project_tasks.py`); each task is refused by
   name for: a parent in another project (`project_task_parent_other_project`; v2 ties a parent to its child by
   tenant, project and id), a parent that is not in the extract (`..._parent_missing`), a parent cycle or a task that is
@@ -103,6 +105,8 @@ legacy census and released module models. Same reading rules as mapping-wave2.md
 - a task without an assignee is out of scope, not a refusal: the census counts it in `not_applicable`
   (source = landed + not applicable + refused)
 - the assignee row of a refused task is refused as a foreign key parent absent (named; no orphan row)
+- soft parent `assignee_id` -> `parties`: v2 has no foreign key on the assignee, so a person who never landed as a party
+  is refused by name (`foreign key parent absent in destination parties (soft_parent:assignee_id)`); the task still lands
 - residue (18): everything but task_id, organization_id, project_id, assigned_to_id, created_at, updated_at
 
 ## public.ticket -> mod_tkt.tickets

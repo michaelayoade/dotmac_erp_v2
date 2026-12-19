@@ -949,11 +949,13 @@ WAVE56_PAIRINGS: Final[tuple[Pairing, ...]] = (
         "mod_projects.project_tasks",
         "public.milestone",
         constants={"priority": "medium"},
+        renames={"due_at": "target_date"},
         fk_rewrites={"status": "milestone_status_by_legacy"},
-        note="priority is a declared enrolment value (Priority.MEDIUM) - legacy milestones carry none; status is a "
-        "closed total map (importer/status_maps.py: PENDING todo, ACHIEVED done, CANCELLED canceled, MISSED a named "
-        "refusal); the project finance stays e2. A milestone id and a task id never clash: a task whose id is also a "
-        "milestone id is refused by name (project_task_id_collides_with_milestone)",
+        note="target_date lands as due_at, date only, stored as 00:00 UTC (the main fact of a milestone); priority "
+        "is a declared enrolment value (Priority.MEDIUM) - legacy milestones carry none; status is a closed total map "
+        "(importer/status_maps.py: PENDING todo, ACHIEVED done, CANCELLED canceled, MISSED a named refusal); the "
+        "project finance stays e2. A milestone id and a task id never clash: a task whose id is also a milestone id "
+        "is refused by name (project_task_id_collides_with_milestone)",
     ),
     Pairing(
         "mod_projects.project_tasks",
@@ -979,9 +981,11 @@ WAVE56_PAIRINGS: Final[tuple[Pairing, ...]] = (
         renames={"assignee_id": "assigned_to_id"},
         fk_rewrites={"assignee_id": "employee_party"},
         require_columns=("assigned_to_id",),
+        soft_parents={"assignee_id": "parties"},
         note="importer fix 6 (plan 3.2): one row per v1 task that has an assignee (v1 holds at most one), through the "
         "employee-to-person map; the row id is the task id; an unassigned task is counted as not applicable, never "
-        "refused; an assignee row of a refused task is refused as a foreign key parent absent",
+        "refused; an assignee row of a refused task is refused as a foreign key parent absent; an assignee who "
+        "never landed as a party is refused by name too (soft parent: assignee_id has no foreign key in v2)",
     ),
     *_generated(
         "mod_projects",

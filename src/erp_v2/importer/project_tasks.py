@@ -289,12 +289,16 @@ class Finding:
     scope: str = ""  # a project id or a status word; never a title or an hour value
 
 
+REASON_PROJECT_NOT_LANDED: Final = "project_not_landed"  # reconciliation only: named by the foreign key guard
+FINDING_MISSING: Final = "task_missing_without_a_reason"
+
+
 @dataclass(frozen=True)
 class Reconciliation:
     source_tasks: int
     landed: int
-    refused: int  # source tasks that are not in the destination
-    judged_refused: int  # of those, refused by name before landing (the others are named by the executor or its guards)
+    refused: int  # source tasks that are not in the destination AND have a named reason (see by_reason)
+    judged_refused: int  # of those, refused by the judgement itself (the others: the executor's own maps or guards)
     by_reason: tuple[tuple[str, int], ...]
     by_project: tuple[tuple[str, int, int], ...]  # (project id, source tasks, landed tasks)
     by_status: tuple[tuple[str, int, int], ...]  # (v1 status word, source tasks, landed tasks with the mapped v2 word)
@@ -306,7 +310,18 @@ class Reconciliation:
 
     @property
     def balanced(self) -> bool:
+        """Every source task landed or has a named reason, and nothing differs. A task that is absent for no reason is
+        a finding (``task_missing_without_a_reason``), never counted as refused."""
+
         return not self.findings and self.source_tasks == self.landed + self.refused
+
+
+def _employee_people(source: sa.Connection) -> dict[str, str]:
+    return {
+        canonical(r[0]): canonical(r[1])
+        for r in source.execute(sa.text("SELECT employee_id, person_id FROM employee"))
+        if r[0] is not None and r[1] is not None
+    }
 
 
 def reconcile(
@@ -315,26 +330,47 @@ def reconcile(
     *,
     task_table: str = "mod_projects.project_tasks",
     assignee_table: str = "mod_projects.project_task_assignees",
+    project_table: str = "mod_projects.projects",
+    party_table: str = "parties",
 ) -> Reconciliation:
-    """SELECT-only comparison of the v1 tasks with what landed. Ids, counts and status words only."""
+    """SELECT-only comparison of the v1 tasks with what landed. Ids, counts and status words only.
+
+    A source task is landed, or it has a named reason: the judgement (``judge_tasks``), the status or priority map, or a
+    project that did not land. Any other absent task is a finding, so ``balanced`` can fail. Landed tasks are compared
+    on project, status word, parent link and assignee (through the v1 employee's person id). An assignee whose person
+    did not land as a party is refused by name by the executor (soft parent), so that row is not expected."""
 
     tasks = read_tasks(source)
     verdicts = judge_tasks(tasks, read_milestone_ids(source))
+    people = _employee_people(source)
     landed_rows = {
-        canonical(r[0]): (canonical(r[1]), r[2])
-        for r in destination.execute(sa.text(f"SELECT id, project_id, status FROM {task_table}"))  # noqa: S608
+        canonical(r[0]): (canonical(r[1]), r[2], canonical(r[3]) if r[3] is not None else None)
+        for r in destination.execute(
+            sa.text(f"SELECT id, project_id, status, parent_task_id FROM {task_table}")  # noqa: S608
+        )
     }
-    assignee_tasks = Counter(
+    landed_projects = {
         canonical(r[0])
-        for r in destination.execute(sa.text(f"SELECT task_id FROM {assignee_table}"))  # noqa: S608
-    )
+        for r in destination.execute(sa.text(f"SELECT id FROM {project_table}"))  # noqa: S608
+    }
+    landed_parties = {
+        canonical(r[0])
+        for r in destination.execute(sa.text(f"SELECT id FROM {party_table}"))  # noqa: S608
+    }
+    assignee_tasks: Counter[str] = Counter()
+    assignee_people: dict[str, set[str]] = {}
+    for task_id, assignee_id in destination.execute(
+        sa.text(f"SELECT task_id, assignee_id FROM {assignee_table}")  # noqa: S608
+    ):
+        assignee_tasks[canonical(task_id)] += 1
+        assignee_people.setdefault(canonical(task_id), set()).add(canonical(assignee_id))
     findings: list[Finding] = []
     by_reason: Counter[str] = Counter()
     project_total: Counter[str] = Counter()
     project_landed: Counter[str] = Counter()
     status_total: Counter[str] = Counter()
     status_landed: Counter[str] = Counter()
-    landed = judged = assigned_source = assigned_landed = 0
+    landed = judged = refused = assigned_source = assigned_landed = 0
     residue = Decimal(0)
     source_keys = {t.key for t in tasks}
     for t in tasks:
@@ -347,8 +383,21 @@ def reconcile(
         row = landed_rows.get(t.key)
         if row is None:
             if verdict.refusal is not None:
+                reason = verdict.refusal
                 judged += 1
-                by_reason[verdict.refusal] += 1
+            elif verdict.blocked:  # the closed status or priority map refuses it (the judgement stays silent)
+                reason = (
+                    "project_task_status_unmapped"
+                    if _status_word(t.status) is None
+                    else "project_task_priority_unmapped"
+                )
+            elif t.project not in landed_projects:
+                reason = REASON_PROJECT_NOT_LANDED
+            else:
+                findings.append(Finding(FINDING_MISSING, t.project))
+                continue
+            refused += 1
+            by_reason[reason] += 1
             continue
         landed += 1
         project_landed[t.project] += 1
@@ -361,9 +410,18 @@ def reconcile(
             status_landed[word] += 1
         else:
             findings.append(Finding("status_changed", word))
+        if row[2] != t.parent:
+            findings.append(Finding("parent_link_differs", t.project))
         residue += verdict.residue
-        if t.assignee is not None:
+        person = people.get(t.assignee) if t.assignee is not None else None
+        if t.assignee is not None and person in landed_parties:
             assigned_landed += 1
+            if assignee_people.get(t.key, {person}) != {person}:
+                findings.append(Finding("assignee_differs", t.project))
+        elif t.assignee is not None:
+            pass  # the person never landed: the executor refused this row by name (soft parent)
+        elif t.key in assignee_tasks:
+            findings.append(Finding("assignee_differs", t.project))
     assignee_rows = sum(n for key, n in assignee_tasks.items() if key in source_keys and key in landed_rows)
     if assignee_rows != assigned_landed:
         findings.append(Finding("assignee_rows_differ_from_assigned_tasks"))
@@ -374,7 +432,7 @@ def reconcile(
     return Reconciliation(
         source_tasks=len(tasks),
         landed=landed,
-        refused=len(tasks) - landed,
+        refused=refused,
         judged_refused=judged,
         by_reason=tuple(sorted(by_reason.items())),
         by_project=tuple((p, project_total[p], project_landed[p]) for p in sorted(project_total)),
@@ -392,6 +450,7 @@ __all__ = [
     "COUNT_DONE_WITHOUT_DATE",
     "COUNT_END_DATE_NOT_COMPLETION",
     "COUNT_HOURS_FRACTION",
+    "FINDING_MISSING",
     "MAP_NAME",
     "REASON_HOURS",
     "REASON_ID_COLLISION",
@@ -399,6 +458,7 @@ __all__ = [
     "REASON_PARENT_MISSING",
     "REASON_PARENT_OTHER_PROJECT",
     "REASON_PARENT_REFUSED",
+    "REASON_PROJECT_NOT_LANDED",
     "REASON_TITLE",
     "Finding",
     "Reconciliation",

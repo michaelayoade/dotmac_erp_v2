@@ -626,7 +626,12 @@ approved list and its gate were approved with "Go: build the three PRs" (registe
   `not_applicable` (tasks with no assignee): `source_rows = imported + not_applicable + distinct refused rows`.
 - **Reconciliation** (`project_tasks.reconcile(source, destination)`, SELECT only; ids, counts and status words): source
   tasks = landed + refused, per project and per v1 status word (landed with the mapped v2 word), assigned v1 tasks =
-  assignee rows of the tasks that landed, and the exact fractional hours that were not landed. Any difference is a named
-  finding. It is not wired into `execute`; the packet runs it over the landed destination and the snapshot.
+  assignee rows of the tasks that landed, and the exact fractional hours that were not landed. A refusal is counted from
+  the judgement itself (the judged reasons, the status and priority maps, `project_not_landed`), never as source minus
+  landed: a task that is absent for no reason is the finding `task_missing_without_a_reason` and `balanced` is false.
+  Landed tasks are also compared on project, status word, parent link (`parent_link_differs`) and assignee through the
+  v1 employee's person id (`assignee_differs`); an assignee whose person never landed as a party is refused by name
+  (soft parent) and is not expected. It is not wired into `execute`; the packet runs it over the landed destination and
+  the snapshot.
 - **Dates.** `starts_at`, `due_at` and `completed_at` are dates at 00:00 UTC (the UTC session pin of fix 5; `completed_at`
   is written as an explicit UTC midnight, so it does not depend on the session). Compare as dates.

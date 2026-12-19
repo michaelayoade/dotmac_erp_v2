@@ -178,9 +178,10 @@ def test_build_spec_validates_soft_parents() -> None:
         _spec("assign", "assign_out", soft_parents={"no_such_column": EMPLOYEES})
     with pytest.raises(ValueError, match="unsafe SQL identifier"):
         _spec("assign", "assign_out", soft_parents={"employee_ref": "mod_people.employees; DROP"})
-    with pytest.raises(ValueError, match="mapped, inserted, un-rewritten"):
-        _spec("assign", "assign_out", fk_rewrites={"employee_ref": "some_map"})
-    with pytest.raises(ValueError, match="mapped, inserted, un-rewritten"):
+    # a rewritten column may be a soft parent (importer fix 6): the guard reads the value after the id-map
+    rewritten = _spec("assign", "assign_out", fk_rewrites={"employee_ref": "some_map"})
+    assert dict(rewritten.soft_parents) == {"employee_ref": EMPLOYEES}
+    with pytest.raises(ValueError, match="mapped, inserted column"):
         _spec(
             "assign",
             "assign_out",
