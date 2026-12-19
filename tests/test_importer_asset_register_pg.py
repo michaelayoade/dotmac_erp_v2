@@ -28,7 +28,7 @@ from sqlalchemy.orm import Session
 from test_posting_bridge_pg import engine as _bridge_engine  # noqa: F401  (hosted-Postgres fixture)
 
 from erp_v2.importer import asset_register as ar
-from erp_v2.importer import cli
+from erp_v2.importer import census, cli
 from erp_v2.importer.enrolment import EnrolmentMaps
 from erp_v2.importer.executor import execute_transform
 from erp_v2.importer.landed_vocabulary import check_landed_values
@@ -404,6 +404,67 @@ def test_the_register_lands_without_a_value_and_nothing_can_depreciate_or_post(e
             assert rec.findings == () and rec.balanced, rec.findings
             checked = check_landed_values(dest, cli._destination_tables(), tenant.hex)
             assert checked["unavailable"] == [] and checked["unreadable"] == [], checked
+    finally:
+        dest.rollback()
+        dest.close()
+        with engine.begin() as c:
+            c.exec_driver_sql(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+
+
+def test_an_issued_assignment_whose_holder_never_became_a_person_is_refused_by_name_and_the_asset_lands(engine) -> None:
+    """The custodian has no foreign key in v2 (and is NOT NULL): the soft parent names the refusal, the asset lands."""
+
+    tenant, schema = uuid4(), f"fix7_{uuid4().hex[:12]}"
+    _seed_tenant(engine, tenant)
+    cat, asset, assignment, employee, person = (uuid4() for _ in range(5))
+    with engine.begin() as c:
+        c.exec_driver_sql(f"CREATE SCHEMA {schema}")
+        c.exec_driver_sql(f"SET LOCAL search_path TO {schema}, public")
+        for name, ddl in SOURCE_DDL.items():
+            c.exec_driver_sql(f"CREATE TABLE {name} ({ddl})")
+        c.execute(sa.text("INSERT INTO asset_category VALUES (:c, 'LAPTOP')"), {"c": cat})
+        c.execute(sa.text("INSERT INTO employee VALUES (:e, :p)"), {"e": employee, "p": person})  # no party for p
+        c.execute(
+            sa.text(
+                "INSERT INTO asset VALUES (:i, :o, 'A-ONE', 'Asset one', 'd', :cat, NULL, NULL, DATE '2024-01-02', "
+                "NULL, NULL, NULL, 0, NULL, 'IN_USE', NULL, NULL, 'Make', 'Model', NULL, '2024-01-02 09:00+00', NULL)"
+            ),
+            {"i": asset, "o": tenant, "cat": cat},
+        )
+        c.execute(
+            sa.text(
+                "INSERT INTO asset_assignment VALUES (:i, :o, :a, :e, DATE '2024-01-05', NULL, NULL, 'ISSUED', NULL, "
+                "NULL, NULL, NULL, '2024-01-05 09:00+00', NULL)"
+            ),
+            {"i": assignment, "o": tenant, "a": asset, "e": employee},
+        )
+    specs = _specs(schema)
+    dest = engine.connect()
+    try:
+        with engine.connect() as src:
+            src.exec_driver_sql(f"SET LOCAL search_path TO {schema}, public")
+            maps = EnrolmentMaps(src, dest)
+            reports = {
+                s.destination_table: execute_transform(
+                    src, dest, s, id_maps=maps.for_spec(s), run_constants={"tenant_id": tenant}
+                )
+                for s in specs
+            }
+            assert (reports[ASSETS].source_total, reports[ASSETS].written, reports[ASSETS].refused) == (1, 1, 0)
+            report = reports[ASSIGNMENTS]
+            assert (report.source_total, report.written, report.refused) == (1, 0, 1)
+            (refusal,) = report.exceptions
+            assert refusal.reason == "foreign key parent absent in destination parties (soft_parent:custodian_id)"
+            assert census.reason_code(refusal.reason) == "fk_parent_absent:soft_parent:custodian_id"
+            held = dest.execute(
+                sa.text("SELECT count(*) FROM mod_assets.asset_assignments WHERE tenant_id = :t"), {"t": tenant}
+            ).scalar_one()
+            assert held == 0
+            rec = ar.reconcile(src, dest, tenant_id=tenant, receipt=ar.receipt_totals(list(reports.values())))
+            assert (rec.source_assets, rec.landed, rec.refused) == (1, 1, 0)
+            assert (rec.source_assignments, rec.landed_assignments, rec.refused_assignments) == (1, 0, 1)
+            assert rec.assignments_by_reason == (("asset_custodian_not_landed", 1),)
+            assert rec.findings == () and rec.balanced, rec.findings
     finally:
         dest.rollback()
         dest.close()
