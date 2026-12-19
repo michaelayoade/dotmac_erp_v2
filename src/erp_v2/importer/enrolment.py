@@ -41,7 +41,14 @@ from typing import Any, Final
 import sqlalchemy as sa
 
 from erp_v2.importer import legacy_quotes, status_maps
-from erp_v2.importer.minting import MAP_MINTS, MintContext, MintResult, run_mint_step
+from erp_v2.importer.minting import (
+    MAP_MINTS,
+    VEHICLE_ASSET_SOURCE_PREFIX,
+    MintContext,
+    MintResult,
+    asset_serials,
+    run_mint_step,
+)
 from erp_v2.importer.payroll_formula import convert_rule
 from erp_v2.importer.spec import TransformSpec
 from erp_v2.importer.tax_accounts import (
@@ -199,6 +206,18 @@ def _attendance_request_status_by_legacy(source: sa.Connection, dest: sa.Connect
     return status_maps.status_map("attendance_request_status_by_legacy")
 
 
+def _asset_state_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map("asset_state_by_legacy")
+
+
+def _asset_event_state_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map("asset_event_state_by_legacy")
+
+
+def _asset_event_type_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map("asset_event_type_by_legacy")
+
+
 def _interview_round(source: sa.Connection, dest: sa.Connection) -> dict[Any, dict[str, Any]]:
     """v2 ``round`` is an integer; v1's is an enum label (kept as residue, not used: a stage's enum position would
     record a first interview as "round 5"). The round is the 1-based sequence of the applicant's interviews by
@@ -348,6 +367,41 @@ def _employee_party(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any
     # Legacy employee.person_id IS the kernel Party UUID (preserved).
     rows = source.execute(sa.text("SELECT employee_id, person_id FROM employee"))
     return _scalar(rows, "employee_party")
+
+
+# v1 `party_projection` limits (MAX_PERSON_NAME_LENGTH, MAX_DISPLAY_NAME_LENGTH): the rule is repeated here, not
+# imported, because the importer reads a snapshot and never the v1 code.
+_PERSON_NAME_MAX: Final = 100
+_PERSON_DISPLAY_MAX: Final = 200
+
+
+def _person_party(source: sa.Connection, dest: sa.Connection) -> dict[Any, dict[str, Any]]:
+    """The party catalogue row of each v1 person, by v1's own projection rule (design M4).
+
+    ``display_name`` is the explicit name, else first + last; the name parts are trimmed. A person with no name or a
+    name over the kernel limits cannot be represented truthfully: a named refusal, never a truncation."""
+
+    mapping: dict[Any, dict[str, Any]] = {}
+    for person_id, first, last, display in source.execute(
+        sa.text("SELECT id, first_name, last_name, display_name FROM people")
+    ):
+        first_name, last_name = (first or "").strip(), (last or "").strip()
+        shown = (display or "").strip() or f"{first_name} {last_name}".strip()
+        if (
+            not shown
+            or len(shown) > _PERSON_DISPLAY_MAX
+            or len(first_name) > _PERSON_NAME_MAX
+            or len(last_name) > _PERSON_NAME_MAX
+        ):
+            _put(mapping, "person_party", person_id, {"_refusal": "person_party_projection_refused"})
+            continue
+        _put(
+            mapping,
+            "person_party",
+            person_id,
+            {"display_name": shown, "first_name": first_name, "last_name": last_name},
+        )
+    return mapping
 
 
 def _user_party(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
@@ -1061,8 +1115,15 @@ def _tenant_currency(source: sa.Connection, dest: sa.Connection) -> dict[Any, di
     return _lookup(rows, "tenant_currency", ("currency_code",))
 
 
-def _asset_condition(source: sa.Connection, dest: sa.Connection) -> dict[Any, dict[str, Any]]:
-    """Latest assignment condition evidence (enum-exact values only)."""
+# Ruling M2: v1 never recorded a condition, so an asset without evidence is registered as Starter's own default
+# (`AssetCreate.condition` is GOOD), and the 16 that v1 marks faulty as damaged. The counts go to the receipt.
+ASSET_CONDITION_ASSUMED_GOOD: Final = "asset_condition_assumed_good"
+ASSET_CONDITION_ASSUMED_DAMAGED: Final = "asset_condition_assumed_damaged"
+ASSET_CONDITION_FROM_EVIDENCE: Final = "asset_condition_from_evidence"
+
+
+def _asset_condition_evidence(source: sa.Connection) -> dict[Any, str]:
+    """Latest assignment condition evidence (enum-exact values only), by asset key."""
 
     valid = {"new", "good", "fair", "poor", "damaged"}
     latest: dict[Any, tuple[str, str]] = {}
@@ -1085,7 +1146,37 @@ def _asset_condition(source: sa.Connection, dest: sa.Connection) -> dict[Any, di
             stamp = str(when)[:10]
             if key not in latest or stamp >= latest[key][0]:
                 latest[key] = (stamp, normalized)
-    return {key: {"condition": value} for key, (_stamp, value) in latest.items()}
+    return {key: value for key, (_stamp, value) in latest.items()}
+
+
+def asset_condition_basis(source: sa.Connection) -> tuple[dict[Any, dict[str, Any]], dict[str, int]]:
+    """The condition of every v1 asset and how many of them are evidence or assumption (ruling M2).
+
+    Evidence first (the latest assignment condition). Without it: FAULTY is ``damaged`` and every other asset is
+    ``good``. The counts are over source assets, whatever happens to the row later; they never carry a value."""
+
+    evidence = _asset_condition_evidence(source)
+    mapping: dict[Any, dict[str, Any]] = {}
+    counts = {ASSET_CONDITION_FROM_EVIDENCE: 0, ASSET_CONDITION_ASSUMED_GOOD: 0, ASSET_CONDITION_ASSUMED_DAMAGED: 0}
+    for asset_id, status in source.execute(sa.text("SELECT asset_id, status FROM asset")):
+        key = _norm(asset_id)
+        if key is None:
+            continue
+        if key in evidence:
+            condition, counter = evidence[key], ASSET_CONDITION_FROM_EVIDENCE
+        elif str(status).strip().upper() == "FAULTY":
+            condition, counter = "damaged", ASSET_CONDITION_ASSUMED_DAMAGED
+        else:
+            condition, counter = "good", ASSET_CONDITION_ASSUMED_GOOD
+        _put(mapping, "asset_condition", key, {"condition": condition})
+        counts[counter] += 1
+    return mapping, counts
+
+
+def _asset_condition(source: sa.Connection, dest: sa.Connection) -> dict[Any, dict[str, Any]]:
+    """Evidence first, then the ruled assumption (see ``asset_condition_basis``)."""
+
+    return asset_condition_basis(source)[0]
 
 
 def _payment_intent_terms(source: sa.Connection, dest: sa.Connection) -> dict[Any, dict[str, Any]]:
@@ -1155,21 +1246,23 @@ def _vehicle_document_file(source: sa.Connection, dest: sa.Connection) -> dict[A
 
 
 def _vehicle_asset(source: sa.Connection, dest: sa.Connection) -> dict[Any, dict[str, Any]]:
-    """Vehicle -> fixed-asset link by exact VIN = serial_number match."""
+    """Vehicle -> fixed-asset link: an exact VIN = serial_number match, else the register entry the ``vehicle_assets``
+    mint made for that vehicle (ruling M3; its ``source_ref`` names the vehicle). Never fuzzy."""
 
-    by_serial: dict[str, Any] = {}
-    ambiguous: set[str] = set()
-    for asset_id, serial in dest.execute(
-        sa.text("SELECT id, serial_number FROM mod_assets.assets WHERE serial_number IS NOT NULL")
+    by_serial, ambiguous = asset_serials(dest)
+    minted: dict[str, Any] = {}
+    for asset_id, source_ref in dest.execute(
+        sa.text("SELECT id, source_ref FROM mod_assets.assets WHERE source_ref LIKE :p"),
+        {"p": f"{VEHICLE_ASSET_SOURCE_PREFIX}%"},
     ):
-        key = str(serial).strip().upper()
-        if key in by_serial and by_serial[key] != _norm(asset_id):
-            ambiguous.add(key)
-        by_serial[key] = _norm(asset_id)
+        minted[str(source_ref).removeprefix(VEHICLE_ASSET_SOURCE_PREFIX)] = _norm(asset_id)
     mapping: dict[Any, dict[str, Any]] = {}
-    for vehicle_id, vin in source.execute(sa.text("SELECT vehicle_id, vin FROM vehicle WHERE vin IS NOT NULL")):
-        asset_id = by_serial.get(str(vin).strip().upper())
-        if asset_id is not None and str(vin).strip().upper() not in ambiguous:
+    for vehicle_id, vin in source.execute(sa.text("SELECT vehicle_id, vin FROM vehicle")):
+        key = str(vin).strip().upper() if vin is not None else ""
+        asset_id = by_serial.get(key) if key and key not in ambiguous else None
+        if asset_id is None:
+            asset_id = minted.get(str(_norm(vehicle_id)))
+        if asset_id is not None:
             _put(mapping, "vehicle_asset", vehicle_id, {"asset_id": asset_id})
     return mapping
 
@@ -1178,6 +1271,9 @@ MAP_BUILDERS: Final[Mapping[str, Any]] = {
     "agreement_family": _agreement_family,
     "approval_request_policy": _approval_request_policy,
     "asset_condition": _asset_condition,
+    "asset_event_state_by_legacy": _asset_event_state_by_legacy,
+    "asset_event_type_by_legacy": _asset_event_type_by_legacy,
+    "asset_state_by_legacy": _asset_state_by_legacy,
     "asset_kind": _asset_kind,
     "bid_scores": _bid_scores,
     "account_class_by_legacy": _account_class_by_legacy,
@@ -1215,6 +1311,7 @@ MAP_BUILDERS: Final[Mapping[str, Any]] = {
     "payroll_calculation": _payroll_calculation,
     "payroll_line_method": _payroll_line_method,
     "payment_intent_terms": _payment_intent_terms,
+    "person_party": _person_party,
     "payroll_rule_conversion": _payroll_rule_conversion,
     "project_template_task": _project_template_task,
     "quote_lead": _quote_lead,
@@ -1244,6 +1341,8 @@ MAP_BUILDERS: Final[Mapping[str, Any]] = {
 CHART_TABLES: Final = frozenset({"mod_accounting.accounts", "mod_accounting.account_categories"})
 MAP_DESTINATION_DEPENDENCIES: Final[Mapping[str, frozenset[str]]] = {
     "inventory_item": frozenset({"mod_inventory.items"}),
+    # The vehicle link reads the landed asset register (VIN = serial) and the vehicle_assets mint adds to it.
+    "vehicle_asset": frozenset({"mod_assets.assets"}),
     # The B-3 transforms judge the fallback expense account against the chart the lines land on: chart first.
     "supplier_line_transforms": CHART_TABLES,
     "supplier_invoice_transforms": CHART_TABLES,
@@ -1313,6 +1412,7 @@ class EnrolmentMaps:
         self._mint_context = mint_context
         self._cache: dict[str, dict[Any, Any]] = {}
         self._mints: dict[str, MintResult] = {}
+        self._assumptions: dict[str, dict[str, int]] = {}  # map name -> counted assumptions (receipt, census, gate)
         self._tax_account_classes: dict[str, Any] | None = None
 
     def tax_account_classes(self) -> dict[str, Any] | None:
@@ -1398,6 +1498,9 @@ class EnrolmentMaps:
                 self._tax_account_classes = build.classes
             elif name == "supplier_line_tax_accounts":
                 self._cache[name], self._tax_account_classes = _build_supplier_line_tax_accounts(self._source)
+            elif name == "asset_condition":
+                # Ruling M2: the condition is assumed where v1 has no evidence; the counts are the receipt's record.
+                self._cache[name], self._assumptions[name] = asset_condition_basis(self._source)
             else:
                 self._cache[name] = builder(self._source, self._dest)
                 if name == "supplier_payment_schedule" and self._transform_params is not None:
@@ -1425,6 +1528,11 @@ class EnrolmentMaps:
         """Built map sizes, for the import receipt."""
 
         return {name: len(mapping) for name, mapping in sorted(self._cache.items())}
+
+    def assumptions(self) -> dict[str, dict[str, int]]:
+        """Counted assumptions of the maps built so far (never values); the census and the gate list each one."""
+
+        return {name: dict(counts) for name, counts in sorted(self._assumptions.items())}
 
     def mint_results(self) -> tuple[MintResult, ...]:
         return tuple(self._mints[name] for name in sorted(self._mints))

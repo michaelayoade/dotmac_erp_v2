@@ -72,15 +72,32 @@ _COMPONENT_LOOKUP: Final[Mapping[str, tuple[str, str, str]]] = {
 }
 
 WAVE2_PAIRINGS: Final[tuple[Pairing, ...]] = (
-    # --- kernel party (FK parent of employees; legacy ERP already
-    # ran on kernel parties - identity preserved 1:1) ---
+    # --- kernel party (FK parent of employees). Ruling M4: v1 `public.people` is the authority; `public.parties` and
+    # `public.party_persons` are a projection of it that five v1 paths bypass (22 staff missing, 46 active flags
+    # stale), so both pairings read `public.people` directly. Identity is unchanged (party id = person id). Names
+    # repeat v1's own `party_display_name` rule (person_party map). `email` is an explicit NULL: `people.email`
+    # would otherwise match `parties.email` by name and fill every address, and only the reviewed identity step may
+    # fill an email. ---
     Pairing(
         "parties",
-        "public.parties",
-        note="kernel identity row; timestamps/custom_fields take module "
-        "server defaults (legacy kernel revision predates them)",
+        "public.people",
+        constants={"party_type": "person", "email": None},
+        lookups={"display_name": ("person_party", "id", "display_name")},
+        note="rebuilt from public.people (design M4): is_active and timestamps are v1's own; display name by the v1 "
+        "projection rule (blank falls back to first + last name; an unrepresentable name is a named refusal); "
+        "email stays NULL until the reviewed identity step; public.parties is listed in the census as superseded",
     ),
-    Pairing("party_persons", "public.party_persons"),
+    Pairing(
+        "party_persons",
+        "public.people",
+        renames={"party_id": "id"},
+        lookups={
+            "first_name": ("person_party", "party_id", "first_name"),
+            "last_name": ("person_party", "party_id", "last_name"),
+        },
+        note="rebuilt from public.people (design M4), names trimmed by the v1 projection rule; "
+        "public.party_persons is listed in the census as superseded",
+    ),
     # --- people (mod_people) ---
     Pairing(
         "mod_people.departments",

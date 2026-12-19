@@ -264,8 +264,8 @@ reference remains a named `unit` lookup exception, with no invented unit.
 - residue (13): accumulated_depreciation_at_disposal, buyer_name, cost_at_disposal, costs_of_disposal, disposal_proceeds, fiscal_period_id, gain_loss_on_disposal, insurance_claim_reference, insurance_proceeds, invoice_number, net_book_value_at_disposal, net_proceeds, trade_in_asset_id
 
 ## public.asset_lifecycle_event -> mod_assets.asset_lifecycle_events
-- executable: True; mapped: 9; missing: none
-- residue (10): actor_user_id, event_category, event_payload, new_owner_employee_id, new_status, previous_owner_employee_id, previous_status, source_record_id, source_type, updated_at
+- executable: True; mapped: 11; missing: none (importer fix 3: previous/new status now land as previous/new state through the asset state map)
+- residue (8): actor_user_id, event_category, event_payload, new_owner_employee_id, previous_owner_employee_id, source_record_id, source_type, updated_at
 
 ## public.depreciation_run -> mod_finance.depreciation_runs
 - executable: True; mapped: 9; missing: none
@@ -305,3 +305,17 @@ reference remains a named `unit` lookup exception, with no invented unit.
 
 ## Unpaired module destinations
 none
+
+## Minted vehicle register entries (importer fix 3, ruling M3)
+
+v2 requires an asset for every vehicle and v1 never linked them, so `--mint` creates one `mod_assets.assets` row per
+vehicle that no asset matches by exact VIN (step `vehicle_assets`). These rows are NOT v1 fixed assets.
+
+- **Exclusion marker:** `source_ref` starts with `legacy-vehicle:` (imported v1 assets carry `legacy:<schema>.asset:<id>`,
+  so the two never overlap). `kind` is `VEHICLE` and `description` says the same in words.
+- **Rule for the asset-values / books work:** create a book only for an asset whose id exists in v1 `fa.asset`. Exclude every
+  `legacy-vehicle:` row unless Finance rules otherwise. Never take a cost from `vehicle.purchase_price`. The register tie is
+  v1 assets + minted entries = v2 assets.
+- **Counted in the receipt** (census assumptions, so each needs a ruling at the gate): `vehicle_asset_minted`,
+  `vehicle_asset_condition_assumed_good`, `vehicle_asset_serial_withheld_duplicate_vin`, `vehicle_asset_not_owned` (LEASED,
+  RENTED or unknown ownership: minted all the same), `vehicle_asset_disposed_as_retired`.

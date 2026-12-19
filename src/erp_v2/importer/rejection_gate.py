@@ -23,8 +23,9 @@ the same apply into a scratch database first, so the list is proven before produ
 Rulings: per-table counts in the receipt are required before a production F2 (register v3223, 2026-12-17); the
 approved list and its gate were approved with "Go: build the three PRs" (register v3250), whose description named them.
 
-Beyond rejected rows, three more kinds of fact must be ruled before ``accepted`` can be true, each a count-only family
-(rule ``all_source_rows``): a non-empty snapshot table that no spec reads (``table_not_imported:named|unnamed``), a
+Beyond rejected rows, four more kinds of fact must be ruled before ``accepted`` can be true, each a count-only family
+(rule ``all_source_rows``): a value the importer assumed where v1 holds none (``assumption:<code>``, for example the
+asset condition of ruling M2), a non-empty snapshot table that no spec reads (``table_not_imported:named|unnamed``), a
 declared source missing from the extract (``source_missing``), and a mint step that was refused, has blockers or
 deliberately excluded Sub-origin rows (``mint_refused|mint_blocked|mint_excluded_sub_origin:<step>``). The list also
 binds the history cutoff and the per-table excluded counts, so a different cutoff cannot pass unnoticed.
@@ -43,7 +44,15 @@ from datetime import date
 from pathlib import Path
 from typing import Any, Final
 
-from erp_v2.importer.census import NOT_IMPORTED_CODE_PREFIX, AttributedException
+from erp_v2.importer.census import (
+    ASSUMPTION_CODE_PREFIX,
+    NOT_IMPORTED_CODE_PREFIX,
+    SUPERSEDED_DISPOSITION,
+    SUPERSEDED_FAMILY_CODE,
+    SUPERSEDED_ORPHAN_CODE,
+    SUPERSEDED_ORPHAN_UNREADABLE_CODE,
+    AttributedException,
+)
 
 FORMAT_VERSION: Final = 1
 MODES: Final = ("apply", "dry_run")
@@ -297,6 +306,34 @@ def collect_families(
         if str(table.get("disposition", "")).startswith(NOT_IMPORTED_CODE_PREFIX) and table.get("rows"):
             key = (table["source_table"], NO_DESTINATION, WILDCARD_COLUMN, table["disposition"])
             families[key] = ActualFamily(set(), count_only=int(table["rows"]))
+    # A superseded table (rebuilt from another source) is ruled like any unread table, and its orphan rows too: a
+    # party row with no person behind it would otherwise vanish without a trace (review M-1).
+    for table in census.get("unpaired_tables", ()):
+        if table.get("disposition") != SUPERSEDED_DISPOSITION or not table.get("rows"):
+            continue
+        name = table["source_table"]
+        families[(name, NO_DESTINATION, WILDCARD_COLUMN, SUPERSEDED_FAMILY_CODE)] = ActualFamily(
+            set(), count_only=int(table["rows"])
+        )
+        orphans = table.get("orphans")
+        if orphans is None:
+            families[(name, NO_DESTINATION, WILDCARD_COLUMN, SUPERSEDED_ORPHAN_UNREADABLE_CODE)] = ActualFamily(
+                set(), count_only=1
+            )
+        elif orphans:
+            families[(name, NO_DESTINATION, WILDCARD_COLUMN, SUPERSEDED_ORPHAN_CODE)] = ActualFamily(
+                set(), count_only=int(orphans)
+            )
+    # A value the importer chose where v1 holds none (e.g. asset condition): counted, and ruled like any other family.
+    for assumed in census.get("assumptions", ()):
+        if assumed.get("count"):
+            key = (
+                assumed["source_table"],
+                assumed.get("destination_table") or NO_DESTINATION,
+                WILDCARD_COLUMN,
+                f"{ASSUMPTION_CODE_PREFIX}{assumed['code']}",
+            )
+            families[key] = ActualFamily(set(), count_only=int(assumed["count"]))
     for declared in census.get("missing_sources", ()):
         families[(declared, NO_DESTINATION, WILDCARD_COLUMN, "source_missing")] = ActualFamily(set(), count_only=1)
     for step in census.get("mint_steps", ()):
