@@ -64,8 +64,10 @@ def engine(_bridge_engine):  # noqa: F811
 
 
 @pytest.fixture
-def legacy_factory():
-    """Creates throwaway legacy databases (separate from the destination); drops them afterwards."""
+def legacy_factory(engine):
+    """Creates throwaway legacy databases (separate from the destination); drops them afterwards.
+
+    Asks for ``engine`` so that the disposable-server check has always run first."""
 
     admin_url = sa.make_url(os.environ["ERP_TEST_POSTGRES_URL"])
     admin = sa.create_engine(admin_url, isolation_level="AUTOCOMMIT")
