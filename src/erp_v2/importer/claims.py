@@ -104,6 +104,28 @@ def _number(value: Any) -> Decimal | None:
     return number
 
 
+def owed(net: Decimal, paid: Decimal | None, balance: Decimal | None) -> Decimal:
+    """What is still to pay on an approved claim: v1's own balance when it has one, else net less paid."""
+
+    return balance if balance is not None else net - (paid or Decimal(0))
+
+
+def is_settled(status: Any, net: Any, paid: Any, balance: Any) -> bool:
+    """The raw v1 facts of a paid claim: status PAID, or APPROVED with a recorded net amount and nothing left to pay.
+    Read from the facts, never from ``decide``: when paid claims get a v2 word of their own the refusal goes away, and
+    this check must still find them."""
+
+    if status == "PAID":
+        return True
+    if status != "APPROVED":
+        return False
+    try:
+        net_amount, paid_amount, balance_due = _number(net), _number(paid), _number(balance)
+    except ValueError:
+        return False  # refused as an invalid amount: never lands
+    return net_amount is not None and owed(net_amount, paid_amount, balance_due) <= 0
+
+
 def decide(status: Any, source_system: Any, net: Any, paid: Any, balance: Any) -> ClaimDecision:
     """The design 3.3 map for one claim. ``status`` is matched exactly; an unknown or empty word is refused."""
 
@@ -125,8 +147,7 @@ def decide(status: Any, source_system: Any, net: Any, paid: Any, balance: Any) -
             return ClaimDecision(refusal=REASON_AMOUNT_INVALID)
         if net_amount is None:
             return ClaimDecision(refusal=REASON_NET_MISSING)  # the amount to pay was never recorded
-        owed = balance_due if balance_due is not None else net_amount - (paid_amount or Decimal(0))
-        if owed <= 0:  # nothing left to pay: the same as PAID
+        if owed(net_amount, paid_amount, balance_due) <= 0:  # nothing left to pay: the same as PAID
             return ClaimDecision(refusal=REASON_PAID_UNAVAILABLE, count=COUNT_APPROVED_SETTLED)
         return ClaimDecision("approved")
     return ClaimDecision(refusal=REASON_STATUS_UNKNOWN)
@@ -263,7 +284,9 @@ def paid_claims_in_payable_state(source: sa.Connection, dest: sa.Connection, ten
     a payable v2 state. Must be 0. Counts only. ``approved`` is the only payable word in v2 (design 3.2)."""
 
     settled = [
-        key for key, (decision, _row) in decisions(source).items() if decision.refusal == REASON_PAID_UNAVAILABLE
+        _key(row["claim_id"])
+        for row in _read(source)
+        if is_settled(row["status"], row["net_payable_amount"], row["amount_paid"], row["balance_due"])
     ]
     if not settled:
         return 0
@@ -296,5 +319,7 @@ __all__ = [
     "claim_status_basis",
     "decide",
     "final_statuses",
+    "is_settled",
+    "owed",
     "paid_claims_in_payable_state",
 ]

@@ -36,7 +36,7 @@ from types import SimpleNamespace
 import sqlalchemy as sa
 from sqlalchemy.pool import NullPool
 
-from erp_v2.importer import asset_register, claims, legacy_quotes, stock_history
+from erp_v2.importer import asset_register, claims, draft_first, legacy_quotes, stock_history
 from erp_v2.importer import census as table_census
 from erp_v2.importer import rejection_gate as gate
 from erp_v2.importer.destination_guard import (
@@ -100,7 +100,7 @@ from erp_v2.importer.transforms import (
     destination_chart,
     read_destination_chart,
 )
-from erp_v2.importer.transitions import VoidGovernance, run_transitions
+from erp_v2.importer.transitions import TransitionOutcome, VoidGovernance, run_transitions
 from erp_v2.importer.unique_winner import UniqueWinnerRefused
 from erp_v2.importer.wave1 import WAVE1_MAPPINGS
 from erp_v2.importer.wave2 import WAVE2_PAIRINGS, Pairing
@@ -1064,9 +1064,22 @@ def _paid_claims_payable(
     if not any(s.destination_table == claims.CLAIM_TABLE and s.source_row_refusal is None for s in specs):
         return 0
     try:
-        return claims.paid_claims_in_payable_state(source, dest, tenant_hex)
+        with dest.begin_nested():  # a swallowed database error must not leave the run's transaction broken
+            return claims.paid_claims_in_payable_state(source, dest, tenant_hex)
     except Exception:
         return None
+
+
+def _walk_incomplete(outcomes: Sequence[TransitionOutcome]) -> int | None:
+    """Rows of claims and draft-first documents still not at their planned word after the walk (review M1). 0 when
+    the run walked none; None when a walk did not take the check (a dry run): the census then cannot prove."""
+
+    watched = [
+        o for o in outcomes if o.destination_table == claims.CLAIM_TABLE or o.destination_table in draft_first.FAMILIES
+    ]
+    if any(o.walk_incomplete is None for o in watched):
+        return None
+    return sum(o.walk_incomplete or 0 for o in watched)
 
 
 def _stock_balances_not_rebuilt(plan: stock_history.StockPlan | None, purpose: str) -> int:
@@ -1433,6 +1446,7 @@ def cmd_execute(args: argparse.Namespace) -> int:
         )
         # After the status walk, before the commit: the check reads what this run left in a payable state.
         paid_claims_payable = _paid_claims_payable(source_conn, dest_conn, executable, census_tenant)
+        walk_incomplete = _walk_incomplete(transitions)
         if args.apply:
             dest_conn.commit()  # post-mints; specs committed per spec
         else:
@@ -1523,6 +1537,7 @@ def cmd_execute(args: argparse.Namespace) -> int:
             stock_history_unsettled=_stock_unsettled(enrolment.stock_plan(), manifest.purpose),
             stock_balances_not_rebuilt=_stock_balances_not_rebuilt(enrolment.stock_plan(), manifest.purpose),
             paid_claims_payable=paid_claims_payable,
+            walk_incomplete=walk_incomplete,
         )
         gate_families = gate.collect_families(attributed, census_section)
         gate_section = gate.evaluate(

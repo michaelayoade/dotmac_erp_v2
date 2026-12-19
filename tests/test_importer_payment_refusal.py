@@ -144,6 +144,8 @@ def test_partial_source_read_failure_is_incomplete_and_closes_cursor():
     # The census sees the full count (3), not what was read (1): the table is NOT balanced.
     assert report.source_total == 3
     section = census.build_table_census(
+        paid_claims_payable=0,
+        walk_incomplete=0,
         apply=True,
         snapshot={report.source_table: 3},
         reports=[report],

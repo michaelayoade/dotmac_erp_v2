@@ -809,6 +809,8 @@ def test_the_basis_counts_reach_the_census_and_every_refusal_and_count_reaches_t
 
     def build(blocks: int, unsettled: int = 0, not_rebuilt: int = 0) -> dict:
         return census.build_table_census(
+            paid_claims_payable=0,
+            walk_incomplete=0,
             apply=True,
             snapshot=snapshot,
             reports=[report],

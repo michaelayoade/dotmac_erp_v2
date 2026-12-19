@@ -320,6 +320,8 @@ def test_the_census_balances_the_real_landings_against_independent_counts(landed
     assert landed_world["before"] == dict.fromkeys(landed_world["before"], 0)
     assert landed_world["after"] == {r.destination_table: r.written for r in reports}
     section = census.build_table_census(
+        paid_claims_payable=0,
+        walk_incomplete=0,
         apply=True,
         snapshot=landed_world["snapshot"],
         reports=reports,
@@ -339,6 +341,8 @@ def test_the_census_balances_the_real_landings_against_independent_counts(landed
     # a destination that does not match the plain counts is caught (the check is not self-proving)
     tampered = dict(landed_world["after"], hr_attendance_requests=landed_world["after"]["hr_attendance_requests"] + 1)
     broken = census.build_table_census(
+        paid_claims_payable=0,
+        walk_incomplete=0,
         apply=True,
         snapshot=landed_world["snapshot"],
         reports=reports,
@@ -488,6 +492,8 @@ def test_the_lines_of_a_losing_invoice_are_refused_and_the_winners_lines_land(en
     assert line_report.written == 2 and line_report.refused == 2
 
     section = census.build_table_census(
+        paid_claims_payable=0,
+        walk_incomplete=0,
         apply=True,
         snapshot={f"{schema}.src_inv": 3, f"{schema}.src_line": 4},
         reports=[invoice_report, line_report],

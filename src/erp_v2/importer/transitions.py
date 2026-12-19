@@ -140,6 +140,9 @@ class VoidGovernance:
         return f"{MIGRATION_APPROVER_PREFIX}{self.migration_actor}"
 
 
+WALK_INCOMPLETE_REASON = "walk_incomplete"
+
+
 @dataclass
 class TransitionOutcome:
     destination_table: str
@@ -152,6 +155,45 @@ class TransitionOutcome:
     # flags only, never the stamp values.
     void_stamp_evidence: list[dict[str, Any]] = field(default_factory=list)
     exceptions: list[RowException] = field(default_factory=list)
+    # Claims and draft-first documents found short of their planned word after the walk (None: not checked, a dry run).
+    walk_incomplete: int | None = None
+
+
+def _norm_id(value: Any) -> str:
+    return str(value).replace("-", "").lower()
+
+
+def _verify_walk(dest: sa.Connection, spec: TransformSpec, plan: dict[Any, str], outcome: TransitionOutcome) -> None:
+    """Compare v2's words with the plan (review M1). An update that changes no row and raises nothing (a trigger that
+    skips it) leaves a document in draft with nothing in the report: name every such row ``walk_incomplete``. A planned
+    row absent from v2 was refused by name at landing and is not named twice."""
+
+    wanted = {_norm_id(key): word for key, word in plan.items()}
+    named = {_norm_id(e.source_key) for e in outcome.exceptions}
+    ids = list(plan)
+    short = 0
+    for start in range(0, len(ids), 10000):
+        rows = dest.execute(
+            sa.text(f"SELECT id, CAST(status AS text) FROM {spec.destination_table} WHERE id IN :ids").bindparams(  # noqa: S608
+                sa.bindparam("ids", expanding=True)
+            ),
+            {"ids": ids[start : start + 10000]},
+        ).all()
+        for row_id, word in rows:
+            key = _norm_id(row_id)
+            if key in named or wanted.get(key) in (None, word):
+                continue
+            short += 1
+            named.add(key)
+            outcome.exceptions.append(
+                RowException(
+                    source_table=spec.source_table,
+                    source_key=str(row_id),
+                    column="status",
+                    reason=WALK_INCOMPLETE_REASON,
+                )
+            )
+    outcome.walk_incomplete = short
 
 
 def _update_batch(
@@ -424,16 +466,18 @@ def _run_family(
         else sa.text(f"SELECT {id_source}, status FROM {spec.source_table}")  # noqa: S608
     )
     by_status: dict[str, list[Any]] = {}
+    plan: dict[Any, str] | None = None
     if spec.destination_table == claims.CLAIM_TABLE:
         # Claims are grouped by the word the per-claim map chose; refused claims never landed and are not walked.
-        for claim_id, final in claims.final_statuses(source).items():
-            by_status.setdefault(final, []).append(claim_id)
+        plan = claims.final_statuses(source)
         select_sql = None
     elif spec.destination_table in draft_first.FAMILIES:
         # Same for procurement documents: the closed map decides, and a refused document is not walked.
-        for doc_id, final in draft_first.final_statuses(source, draft_first.FAMILIES[spec.destination_table]).items():
-            by_status.setdefault(final, []).append(doc_id)
+        plan = draft_first.final_statuses(source, draft_first.FAMILIES[spec.destination_table])
         select_sql = None
+    if plan is not None:
+        for doc_id, final in plan.items():
+            by_status.setdefault(final, []).append(doc_id)
     # A loser of a declared unique winner was refused at the executor ("duplicate_key_superseded:..."): it was never
     # imported, so it has no status to walk and must not get a second, false "row imported" exception.
     superseded = superseded_keys(source, spec, id_source) if spec.unique_winner is not None else frozenset()
@@ -631,6 +675,8 @@ def _run_family(
                         .all()
                     )
                 moving = still
+    if plan is not None and not dry_run:
+        _verify_walk(dest, spec, plan, outcome)
     return outcome
 
 
