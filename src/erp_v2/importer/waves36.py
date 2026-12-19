@@ -192,10 +192,12 @@ WAVE3_PAIRINGS: Final[tuple[Pairing, ...]] = (
     Pairing(
         "mod_banking.bank_institutions",
         "public.bank_directory",
-        renames={"code": "bank_code", "name": "bank_name"},
-        constants={"status": "active", "country_code": "NG"},
+        renames={"code": "bank_code", "name": "bank_name", "status": "is_active"},
+        fk_rewrites={"status": "active_retired_status_by_active_flag"},
+        constants={"country_code": "NG"},
         computed={"id": "uuid5_row"},
-        note="legacy directory is the Nigerian NIBSS bank list (nibss_code); country fixed NG",
+        note="legacy directory is the Nigerian NIBSS bank list (nibss_code); country fixed NG; status from v1 "
+        "is_active: active / retired, NULL refused by name (importer small fixes 7)",
     ),
     Pairing(
         "mod_banking.bank_accounts",
@@ -724,9 +726,13 @@ WAVE4_PAIRINGS: Final[tuple[Pairing, ...]] = (
     Pairing(
         "mod_customers.customer_accounts",
         "public.customer",
-        renames={"account_number": "customer_code", "display_name": "legal_name"},
+        renames={"account_number": "customer_code", "display_name": "legal_name", "status": "is_active"},
+        fk_rewrites={"status": "customer_status_by_active_flag"},
         sub_origin=SubOriginPolicy.INCLUDE,  # as-is ruling: the AR opening reuses these accounts
-        note="status from is_active/credit_hold at rehearsal; credit/tax/banking detail lands in customer_profiles",
+        note="importer small fixes 7: status from v1 is_active through the closed map customer_status_by_active_flag "
+        "(true ACTIVE, false SUSPENDED, never PROSPECT or CLOSED; the row is never refused for being inactive, the AR "
+        "opening needs the account); credit_hold is stored in v1 but never enforced and stays residue; "
+        "credit/tax/banking detail lands in customer_profiles",
     ),
     Pairing(
         "mod_customers.customer_profiles",
@@ -866,7 +872,15 @@ WAVE56_PAIRINGS: Final[tuple[Pairing, ...]] = (
         note="costing_method is a closed total map (importer/status_maps.py): the Starter service reads "
         "CostingMethod(item.costing_method) on every receipt, issue and transfer",
     ),
-    Pairing("mod_inventory.warehouses", "public.warehouse"),
+    Pairing(
+        "mod_inventory.warehouses",
+        "public.warehouse",
+        # importer small fixes 7 (review M-2): v1 refuses a receipt when is_receiving is false and an issue when
+        # is_shipping is false; v2 enforces the same two switches, so a closed warehouse must land closed
+        renames={"allows_receipts": "is_receiving", "allows_issues": "is_shipping"},
+        note="v1 is_receiving -> allows_receipts and is_shipping -> allows_issues (a warehouse closed to receipts or "
+        "issues stays closed)",
+    ),
     Pairing(
         "mod_inventory.lots",
         "public.inventory_lot",

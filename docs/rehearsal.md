@@ -651,3 +651,21 @@ approved list and its gate were approved with "Go: build the three PRs" (registe
 - **Task reconcile.** See the reconciliation paragraph above: tasks whose person never landed are counted and named.
 - **Statutory component without an abbreviation.** Its percentage rule is refused by the rule map and now gets no basis
   rows either (the statutory list is read over every component, not only those with an abbreviation).
+
+#### Importer small fixes 7, second part (activity flags of the v1 review)
+
+- **Customers** (`customer_status_by_active_flag`). v1 `is_active` true lands `ACTIVE`, false `SUSPENDED`; nothing lands
+  `PROSPECT` and nothing is `CLOSED`. An inactive customer is never refused (the AR opening needs the account). The map
+  alone does not block invoicing a `SUSPENDED` customer in v2; that is an ERP v2 follow-up to land before AR goes live.
+  After the import, customers by status must equal v1's active and inactive counts and no row may be `PROSPECT`.
+- **Five reference tables** (`active_retired_status_by_active_flag`): pay components, pay structures, tax jurisdictions,
+  tax codes and bank institutions land `active` or `retired` from v1 `is_active`; a NULL (possible in v1 only for pay
+  components and structures) is the named refusal `transform_queue:active_flag_unmapped`. Retired counts must equal v1's
+  inactive counts, and this is checked before `tax_seed`, which needs exactly one `active` jurisdiction per tenant: a
+  tenant whose v1 has none active, or more than one, still stops there by design.
+- **Warehouses** keep their receiving and shipping switches (`allows_receipts`, `allows_issues`).
+- **Deleted qualifications and vehicle incidents** are refused by name, `qualification_deleted_in_v1` and
+  `incident_deleted_in_v1` (maps `qualification_basis`, `vehicle_incident_basis`; no text is read), like
+  `comment_deleted_in_v1`. Each count must equal the count of inactive rows in v1. All three codes need the gate ruling at
+  rehearsal.
+- Out of this change: the asset assignment status and condition words (draft #122), and the review's follow-ups.

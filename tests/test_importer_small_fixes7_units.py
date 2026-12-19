@@ -15,11 +15,22 @@ from dataclasses import replace
 
 import sqlalchemy as sa
 from dotmac_assets.models import Asset, AssetAssignment
+from dotmac_banking.models import BankInstitution
+from dotmac_customers.contracts import AccountStatus
+from dotmac_customers.models import CustomerAccount
+from dotmac_inventory.models import Warehouse
+from dotmac_payroll.models import PayComponent, PayStructure
+from dotmac_tax.models import TaxCode, TaxJurisdiction
 from dotmac_ticketing.models import TenantTicketComment
 
+from erp_v2.fleet import VehicleIncident
+from erp_v2.hr.training import Qualification
 from erp_v2.importer import census
+from erp_v2.importer import status_maps as sm
+from erp_v2.importer.e2 import E2_PAIRINGS, FLEET_PAIRINGS
 from erp_v2.importer.enrolment import MAP_BUILDERS, EnrolmentMaps, required_maps, unbuilt_maps
 from erp_v2.importer.executor import execute_transform
+from erp_v2.importer.wave2 import WAVE2_PAIRINGS
 from erp_v2.importer.waves36 import ALL_WAVE_PAIRINGS, build_specs
 
 COMMENTS_DEST = "mod_tkt.ticket_comments"
@@ -73,7 +84,7 @@ def _insert(conn, table: str, rows) -> None:
 def _specs(source: str, destination: str, table, columns):
     pairings = [
         replace(p, source=source.removeprefix("public."))
-        for p in ALL_WAVE_PAIRINGS
+        for p in (*WAVE2_PAIRINGS, *ALL_WAVE_PAIRINGS, *E2_PAIRINGS, *FLEET_PAIRINGS)
         if p.destination == destination and p.source == source
     ]
     specs, _generated = build_specs(pairings, {source.removeprefix("public."): columns}, {destination: table})
@@ -98,11 +109,10 @@ def _comment(n: int, **overrides):
     return row
 
 
-def _comments_world(comments, *, with_is_active: bool = True):
+def _comments_world(comments):
     src = sa.create_engine("sqlite://").connect()
-    columns = [c for c in COMMENT_COLUMNS if with_is_active or c != "is_active"]
-    src.execute(sa.text(f"CREATE TABLE ticket_comment ({', '.join(columns)})"))
-    _insert(src, "ticket_comment", [{k: v for k, v in c.items() if k in columns} for c in comments])
+    src.execute(sa.text(f"CREATE TABLE ticket_comment ({', '.join(COMMENT_COLUMNS)})"))
+    _insert(src, "ticket_comment", comments)
     dst = sa.create_engine("sqlite://").connect()
     dst.execute(sa.text("ATTACH DATABASE ':memory:' AS mod_tkt"))
     dst.execute(
@@ -209,3 +219,344 @@ def test_the_asset_pairing_itself_has_no_custodian_column_to_refuse() -> None:
     assert not [c.name for c in Asset.__table__.columns if "custodian" in c.name]
     asset_pairing = next(p for p in ALL_WAVE_PAIRINGS if p.destination == "mod_assets.assets")
     assert not asset_pairing.soft_parents
+
+
+# --- customers: status from v1's active flag (review H-1) -------------------------------------------------------
+
+CUSTOMERS_DEST = "mod_customers.customer_accounts"
+CUSTOMER_COLUMNS = (
+    "dotmac_sub_id",
+    "customer_id",
+    "organization_id",
+    "customer_code",
+    "legal_name",
+    "is_active",
+    "created_at",
+    "updated_at",
+)
+
+
+def _simple_world(source_ddl: str, rows, dest_schema: str, dest_ddl: str):
+    src = sa.create_engine("sqlite://").connect()
+    src.execute(sa.text(source_ddl))
+    for table, row in rows:
+        _insert(src, table, [row])
+    dst = sa.create_engine("sqlite://").connect()
+    dst.execute(sa.text(f"ATTACH DATABASE ':memory:' AS {dest_schema}"))
+    dst.execute(sa.text(dest_ddl))
+    return src, dst
+
+
+def _run(src, dst, spec):
+    maps = EnrolmentMaps(src, dst)
+    return execute_transform(src, dst, spec, id_maps=maps.for_spec(spec), run_constants={"tenant_id": TENANT})
+
+
+def test_a_customer_lands_active_or_suspended_from_the_v1_flag_and_never_as_a_prospect() -> None:
+    rows = [
+        (
+            "customer",
+            dict(
+                dotmac_sub_id=None,
+                customer_id=_id(n),
+                organization_id=TENANT,
+                customer_code=f"C{n}",
+                legal_name=f"Customer {n}",
+                is_active=flag,
+                created_at="2026-01-02",
+                updated_at="2026-01-02",
+            ),
+        )
+        for n, flag in ((1, 1), (2, 0), (3, None))
+    ]
+    src, dst = _simple_world(
+        f"CREATE TABLE customer ({', '.join(CUSTOMER_COLUMNS)})",
+        rows,
+        "mod_customers",
+        "CREATE TABLE mod_customers.customer_accounts (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, "
+        "account_number TEXT, display_name TEXT, status TEXT NOT NULL, created_at TEXT, updated_at TEXT)",
+    )
+    spec = _specs("public.customer", CUSTOMERS_DEST, CustomerAccount.__table__, CUSTOMER_COLUMNS)
+    report = _run(src, dst, spec)
+    landed = dict(dst.execute(sa.text("SELECT id, status FROM mod_customers.customer_accounts")).all())
+    assert landed == {
+        _id(1): "ACTIVE",
+        _id(2): "SUSPENDED",
+    }  # an inactive customer still lands: the AR opening needs it
+    assert "PROSPECT" not in landed.values()
+    # a NULL flag (impossible in v1: NOT NULL) is a named refusal, never a guessed status
+    assert {e.source_key: e.reason for e in report.exceptions} == {
+        _id(3): "transform_queue:customer_active_flag_unmapped"
+    }
+
+
+def test_the_customer_words_are_locked_account_statuses_and_the_map_is_closed() -> None:
+    assert set(sm.CUSTOMER_ACTIVE_MAPPED.values()) <= {m.value for m in AccountStatus}
+    assert sm.CUSTOMER_ACTIVE_MAPPED == {True: "ACTIVE", False: "SUSPENDED"}  # never CLOSED (final) or PROSPECT
+    built = sm.status_map("customer_status_by_active_flag")
+    refusal = {sm.REFUSAL_KEY: "customer_active_flag_unmapped"}
+    assert built[True] == "ACTIVE" and built[False] == "SUSPENDED"
+    assert built[None] == refusal and built[sm.UNMAPPED_KEY] == refusal
+    assert MAP_BUILDERS["customer_status_by_active_flag"](None, None) == built
+
+
+# --- five reference tables: active or retired (review M-3) ------------------------------------------------------
+
+
+def _check_values(table: sa.Table, column: str) -> set[str]:
+    for constraint in table.constraints:
+        text = str(getattr(constraint, "sqltext", ""))
+        if text.startswith(f"{column} IN"):
+            return {w.strip().strip("'") for w in text[text.index("(") + 1 : text.index(")")].split(",")}
+    raise AssertionError(f"no {column} IN (...) check on {table.name}")
+
+
+def test_the_active_retired_words_are_locked_and_unknown_values_are_named_refusals() -> None:
+    for table in (
+        PayComponent.__table__,
+        PayStructure.__table__,
+        TaxJurisdiction.__table__,
+        TaxCode.__table__,
+        BankInstitution.__table__,
+    ):
+        assert set(sm.ACTIVE_RETIRED_MAPPED.values()) <= _check_values(table, "status"), table.name
+    assert sm.ACTIVE_RETIRED_MAPPED == {True: "active", False: "retired"}
+    built = sm.status_map("active_retired_status_by_active_flag")
+    refusal = {sm.REFUSAL_KEY: "active_flag_unmapped"}
+    assert built[None] == refusal and built[sm.UNMAPPED_KEY] == refusal and built[True] == "active"
+    assert MAP_BUILDERS["active_retired_status_by_active_flag"](None, None) == built
+
+
+def test_the_five_pairings_read_the_flag_and_no_longer_fix_the_status_to_active() -> None:
+    for destination in (
+        "mod_payroll.pay_components",
+        "mod_payroll.pay_structures",
+        "mod_tax.tax_jurisdictions",
+        "mod_tax.tax_codes",
+        "mod_banking.bank_institutions",
+    ):
+        (pairing,) = [p for p in (*WAVE2_PAIRINGS, *ALL_WAVE_PAIRINGS) if p.destination == destination]
+        assert pairing.renames["status"] == "is_active", destination
+        assert pairing.fk_rewrites["status"] == "active_retired_status_by_active_flag", destination
+        assert "status" not in pairing.constants, destination  # a constant would win over the mapped column
+
+
+def test_an_inactive_bank_lands_retired_and_a_null_flag_is_refused_by_name() -> None:
+    columns = ("bank_code", "bank_name", "nibss_code", "is_active")
+    rows = [
+        ("bank_directory", dict(bank_code=code, bank_name=f"Bank {code}", nibss_code=None, is_active=flag))
+        for code, flag in (("B1", 1), ("B2", 0), ("B3", None))
+    ]
+    src, dst = _simple_world(
+        f"CREATE TABLE bank_directory ({', '.join(columns)})",
+        rows,
+        "mod_banking",
+        "CREATE TABLE mod_banking.bank_institutions (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, code TEXT, "
+        "name TEXT, country_code TEXT, clearing_code TEXT, status TEXT NOT NULL, created_at TEXT, updated_at TEXT)",
+    )
+    spec = _specs("public.bank_directory", "mod_banking.bank_institutions", BankInstitution.__table__, columns)
+    report = _run(src, dst, spec)
+    assert dict(dst.execute(sa.text("SELECT code, status FROM mod_banking.bank_institutions")).all()) == {
+        "B1": "active",
+        "B2": "retired",
+    }
+    assert {e.source_key: e.reason for e in report.exceptions} == {"B3": "transform_queue:active_flag_unmapped"}
+
+
+# --- warehouses: the receiving and shipping switches (review M-2) ----------------------------------------------
+
+
+def test_a_warehouse_closed_to_receipts_or_issues_stays_closed() -> None:
+    columns = (
+        "warehouse_id",
+        "organization_id",
+        "warehouse_code",
+        "warehouse_name",
+        "description",
+        "is_receiving",
+        "is_shipping",
+        "is_active",
+        "created_at",
+        "updated_at",
+    )
+    rows = [
+        (
+            "warehouse",
+            dict(
+                warehouse_id=_id(n),
+                organization_id=TENANT,
+                warehouse_code=f"W{n}",
+                warehouse_name=f"W {n}",
+                description=None,
+                is_receiving=rec,
+                is_shipping=ship,
+                is_active=1,
+                created_at="2026-01-02",
+                updated_at="2026-01-02",
+            ),
+        )
+        for n, rec, ship in ((1, 1, 1), (2, 0, 1), (3, 1, 0))
+    ]
+    src, dst = _simple_world(
+        f"CREATE TABLE warehouse ({', '.join(columns)})",
+        rows,
+        "mod_inventory",
+        "CREATE TABLE mod_inventory.warehouses (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, code TEXT, name TEXT, "
+        "description TEXT, allows_receipts INTEGER NOT NULL, allows_issues INTEGER NOT NULL, is_active INTEGER, "
+        "created_at TEXT, updated_at TEXT)",
+    )
+    spec = _specs("public.warehouse", "mod_inventory.warehouses", Warehouse.__table__, columns)
+    report = _run(src, dst, spec)
+    assert report.exceptions == []
+    flags = {
+        r[0]: (r[1], r[2])
+        for r in dst.execute(sa.text("SELECT code, allows_receipts, allows_issues FROM mod_inventory.warehouses"))
+    }
+    assert flags == {"W1": (1, 1), "W2": (0, 1), "W3": (1, 0)}
+
+
+# --- deleted qualifications and incidents (review M-1) ----------------------------------------------------------
+
+QUALIFICATION_COLUMNS = (
+    "qualification_id",
+    "organization_id",
+    "employee_id",
+    "qualification_type",
+    "qualification_name",
+    "field_of_study",
+    "institution_name",
+    "end_date",
+    "grade",
+    "is_verified",
+    "document_id",
+    "is_active",
+    "created_at",
+    "updated_at",
+)
+INCIDENT_COLUMNS = (
+    "incident_id",
+    "organization_id",
+    "vehicle_id",
+    "reported_by_id",
+    "driver_id",
+    "incident_type",
+    "severity",
+    "incident_date",
+    "location",
+    "description",
+    "status",
+    "police_report_number",
+    "insurance_claim_number",
+    "estimated_repair_cost",
+    "actual_repair_cost",
+    "resolution_date",
+    "is_active",
+    "created_at",
+    "updated_at",
+)
+
+
+def _qualification(n: int, *, active: int, verified: int) -> dict:
+    return {
+        "qualification_id": _id(n),
+        "organization_id": TENANT,
+        "employee_id": _id(0xE0),
+        "qualification_type": "DEGREE",
+        "qualification_name": COMMENT_TEXT,
+        "field_of_study": None,
+        "institution_name": COMMENT_TEXT,
+        "end_date": None,
+        "grade": None,
+        "is_verified": verified,
+        "document_id": None,
+        "is_active": active,
+        "created_at": "2026-01-02",
+        "updated_at": "2026-01-02",
+    }
+
+
+def test_a_qualification_deleted_in_v1_is_a_named_refusal_and_the_verified_flag_is_kept() -> None:
+    src, dst = _qualification_world(
+        [
+            _qualification(1, active=1, verified=1),
+            _qualification(2, active=0, verified=1),
+            _qualification(3, active=1, verified=0),
+        ]
+    )
+    spec = _specs("public.employee_qualification", "hr_qualifications", Qualification.__table__, QUALIFICATION_COLUMNS)
+    report = _run(src, dst, spec)
+    assert {e.source_key: e.reason for e in report.exceptions} == {
+        _id(2): "transform_queue:qualification_deleted_in_v1"
+    }
+    assert dict(dst.execute(sa.text("SELECT id, is_verified FROM hr_qualifications")).all()) == {_id(1): 1, _id(3): 0}
+    assert all(COMMENT_TEXT not in repr(e) for e in report.exceptions)
+
+
+def _qualification_world(rows):
+    src = sa.create_engine("sqlite://").connect()
+    src.execute(sa.text(f"CREATE TABLE employee_qualification ({', '.join(QUALIFICATION_COLUMNS)})"))
+    _insert(src, "employee_qualification", rows)
+    dst = sa.create_engine("sqlite://").connect()
+    dst.execute(
+        sa.text(
+            "CREATE TABLE hr_qualifications (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, employee_id TEXT, "
+            "qualification_type TEXT, name TEXT, field_of_study TEXT, institution_name TEXT, end_date TEXT, "
+            "grade TEXT, is_verified INTEGER NOT NULL, document_file_id TEXT, created_at TEXT, updated_at TEXT)"
+        )
+    )
+    return src, dst
+
+
+def test_a_vehicle_incident_deleted_in_v1_is_a_named_refusal_and_the_severity_is_kept() -> None:
+    rows = [
+        dict(
+            incident_id=_id(n),
+            organization_id=TENANT,
+            vehicle_id=_id(0xB0),
+            reported_by_id=None,
+            driver_id=None,
+            incident_type="COLLISION",
+            severity=severity,
+            incident_date="2026-01-02",
+            location=COMMENT_TEXT,
+            description=COMMENT_TEXT,
+            status="reported",
+            police_report_number=None,
+            insurance_claim_number=None,
+            estimated_repair_cost=None,
+            actual_repair_cost=None,
+            resolution_date=None,
+            is_active=active,
+            created_at="2026-01-02",
+            updated_at="2026-01-02",
+        )
+        for n, active, severity in ((1, 1, "major"), (2, 0, "minor"), (3, 1, "minor"))
+    ]
+    src = sa.create_engine("sqlite://").connect()
+    src.execute(sa.text(f"CREATE TABLE vehicle_incident ({', '.join(INCIDENT_COLUMNS)})"))
+    _insert(src, "vehicle_incident", rows)
+    dst = sa.create_engine("sqlite://").connect()
+    dst.execute(
+        sa.text(
+            "CREATE TABLE fleet_incidents (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, profile_id TEXT, "
+            "reported_by_id TEXT, driver_id TEXT, incident_type TEXT, severity TEXT NOT NULL, incident_date TEXT, "
+            "location TEXT, description TEXT, status TEXT, police_report_number TEXT, insurance_claim_number TEXT, "
+            "estimated_repair_cost TEXT, actual_repair_cost TEXT, resolution_date TEXT, created_at TEXT, "
+            "updated_at TEXT)"
+        )
+    )
+    spec = _specs("public.vehicle_incident", "fleet_incidents", VehicleIncident.__table__, INCIDENT_COLUMNS)
+    report = _run(src, dst, spec)
+    assert {e.source_key: e.reason for e in report.exceptions} == {_id(2): "transform_queue:incident_deleted_in_v1"}
+    assert dict(dst.execute(sa.text("SELECT id, severity FROM fleet_incidents")).all()) == {
+        _id(1): "major",
+        _id(3): "minor",
+    }
+    assert all(COMMENT_TEXT not in repr(e) for e in report.exceptions)
+
+
+def test_the_new_refusal_codes_are_stable_and_every_new_map_has_a_builder() -> None:
+    for code in ("qualification_deleted_in_v1", "incident_deleted_in_v1", "customer_active_flag_unmapped"):
+        assert census.reason_code(f"transform_queue:{code}") == f"transform_queue:{code}"
+    for name in ("qualification_basis", "vehicle_incident_basis"):
+        assert name in MAP_BUILDERS

@@ -9,8 +9,11 @@ legacy census and released module models. Same reading rules as mapping-wave2.md
 - residue (28): average_cost, barcode, category_id, cogs_account_id, default_supplier_id, inventory_account_id, is_purchaseable, is_saleable, is_taxable, item_type, last_purchase_cost, lead_time_days, list_price, manufacturer_part_number, maximum_stock, minimum_stock, purchase_uom, reorder_point, reorder_quantity, revenue_account_id, sales_uom, tax_code_id, track_inventory, track_serial_numbers ...
 
 ## public.warehouse -> mod_inventory.warehouses
-- executable: True; mapped: 8; missing: none
-- residue (10): address, contact_email, contact_name, contact_phone, cost_center_id, is_consignment, is_receiving, is_shipping, is_transit, location_id
+- executable: True; mapped: 10; missing: none
+- importer small fixes 7: v1 `is_receiving` -> `allows_receipts` and `is_shipping` -> `allows_issues` (v1 refuses a receipt
+  when the first is false and an issue when the second is false; v2 enforces the same two switches), so a warehouse closed
+  to receipts or issues stays closed instead of opening again with the default true
+- residue (8): address, contact_email, contact_name, contact_phone, cost_center_id, is_consignment, is_transit, location_id
 
 ## public.inventory_lot -> mod_inventory.lots
 - executable: True; mapped: 11; missing: none

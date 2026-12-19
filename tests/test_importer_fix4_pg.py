@@ -59,7 +59,7 @@ DEST_TABLES = {
     "mod_payroll.payroll_calculation_lines": PayrollCalculationLine.__table__,
 }
 # The source columns each pairing reads. NOT NULL destination columns without a server default and where they come
-# from: pay_components id/tenant_id/component_code/name/kind(map)/status(constant); pay_structures also
+# from: pay_components id/tenant_id/component_code/name/kind(map)/status(map of v1 is_active); pay_structures also
 # currency_code and minor_units (run constant); assignments employee_ref/revision_id/effective_from/source_ref/
 # source_version/status; runs run_ref/period_*/currency_code/minor_units/status/created_by_id (run constants)/
 # created_at; calculations run_id/employee_ref/assignment_id/revision_id/revision_version/proration_factor/four
@@ -77,6 +77,7 @@ COLUMNS = {
         "liability_account_id",
         "is_statutory",
         "depends_on_payment_days",
+        "is_active",
     ),
     "salary_structure": (
         "structure_id",
@@ -85,6 +86,7 @@ COLUMNS = {
         "structure_name",
         "currency_code",
         "created_at",
+        "is_active",
     ),
     "salary_structure_assignment": (
         "assignment_id",
@@ -153,9 +155,9 @@ COLUMNS = {
 DDL = (
     "CREATE TABLE salary_component (component_id uuid, organization_id uuid, component_code text, "
     "component_name text, abbr text, component_type text, description text, expense_account_id uuid, "
-    "liability_account_id uuid, is_statutory boolean, depends_on_payment_days boolean)",
+    "liability_account_id uuid, is_statutory boolean, depends_on_payment_days boolean, is_active boolean)",
     "CREATE TABLE salary_structure (structure_id uuid, organization_id uuid, structure_code text, "
-    "structure_name text, currency_code text, created_at timestamptz)",
+    "structure_name text, currency_code text, created_at timestamptz, is_active boolean)",
     "CREATE TABLE salary_structure_assignment (assignment_id uuid, organization_id uuid, employee_id uuid, "
     "structure_id uuid, from_date date, to_date date)",
     "CREATE TABLE payroll_entry (entry_id uuid, organization_id uuid, entry_number text, start_date date, "
@@ -245,11 +247,13 @@ def _land(engine) -> dict:
             c.exec_driver_sql(statement)
         for code, (ctype, _kind) in COMPONENTS.items():
             c.execute(
-                sa.text("INSERT INTO salary_component VALUES (:i, :t, :c, :n, :c, :y, NULL, NULL, NULL, :s, false)"),
+                sa.text(
+                    "INSERT INTO salary_component VALUES (:i, :t, :c, :n, :c, :y, NULL, NULL, NULL, :s, false, true)"
+                ),
                 {"i": comp[code], "t": tenant, "c": code, "n": code.title(), "y": ctype, "s": ctype == "DEDUCTION"},
             )
         c.execute(
-            sa.text("INSERT INTO salary_structure VALUES (:i, :t, 'STD', 'Standard', 'NGN', :n)"),
+            sa.text("INSERT INTO salary_structure VALUES (:i, :t, 'STD', 'Standard', 'NGN', :n, true)"),
             {"i": structure, "t": tenant, "n": NOW},
         )
         # E1 full assignment, E2 a mid-month starter (assigned from 15 January), E3 none (ruling P2), E4/E5/E6 full

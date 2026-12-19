@@ -40,8 +40,9 @@ legacy census and released module models. Same reading rules as mapping-wave2.md
 - residue (8): business_unit_id, correlation_id, cost_center_id, posting_batch_id, posting_year, project_id, segment_id, source_module
 
 ## public.bank_directory -> mod_banking.bank_institutions
-- executable: True; mapped: 3; missing: none
-- residue (4): aliases, is_active, nibss_code, sort_code_prefix
+- executable: True; mapped: 3 (+ status); missing: none
+- status comes from v1 `is_active` through the closed map `active_retired_status_by_active_flag` (true `active`, false `retired`, NULL or anything else a named refusal `transform_queue:active_flag_unmapped`); it is no longer the constant `active` (importer small fixes 7)
+- residue (3): aliases, nibss_code, sort_code_prefix
 
 ## public.bank_accounts -> mod_banking.bank_accounts
 - executable: True; mapped: 12; missing: none
