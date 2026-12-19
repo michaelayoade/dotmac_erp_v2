@@ -964,88 +964,6 @@ def test_m3_a_line_for_a_history_that_moves_lots_is_counted_because_it_carries_n
     assert census.MINT_ASSUMPTION_TABLES[stock_history.STEP][1] == MOVEMENTS
 
 
-def test_the_rebuild_step_is_a_separate_callable_that_never_commits() -> None:
-    from erp_v2.importer import stock_balances
-
-    source = Path(stock_balances.__file__).read_text()
-    assert "rebuild_balance(" in source and ".commit(" not in source and "stock_balances" in source
-    assert stock_balances.RebuildResult(1, 0, (), (), 1).complete
-    assert not stock_balances.RebuildResult(1, 0, (("a", "b"),), (), 2).complete
-    assert not stock_balances.RebuildResult(1, 0, (), (("a", "b", "InventoryError"),), 2).complete
-    # C5: no pairs seen is never a finished rebuild (a session without its tenant sees nothing)
-    assert not stock_balances.RebuildResult(0, 0, (), (), 0).complete
-
-
-def test_c5_a_rebuild_without_a_tenant_is_refused_before_any_query() -> None:
-    from erp_v2.importer import stock_balances
-
-    with pytest.raises(stock_balances.TenantNotSet):
-        stock_balances.rebuild_balances(object(), tenant_id=None)  # type: ignore[arg-type]
-
-
-def _command(env: dict[str, str], *args: str):
-    import os
-    import subprocess
-    import sys
-
-    base = {k: v for k, v in os.environ.items() if k not in stock_balances_cli_forbidden()}
-    base.pop("ERP_STOCK_REBUILD_DATABASE_URL", None)
-    base.update(env)
-    code = (
-        "import sys; from erp_v2.importer import stock_balances_cli as c; rc = c.main(sys.argv[1:]); "
-        "print('KERNEL_DB_IMPORTED=' + str('dotmac_kernel.db' in sys.modules)); sys.exit(rc)"
-    )
-    return subprocess.run(  # noqa: S603
-        [sys.executable, "-c", code, *args], env=base, capture_output=True, text=True, timeout=120, check=False
-    )
-
-
-def stock_balances_cli_forbidden() -> tuple[str, ...]:
-    from erp_v2.importer import stock_balances_cli
-
-    return stock_balances_cli.FORBIDDEN_ENV
-
-
-def test_c7_the_command_refuses_in_its_own_process_before_the_kernel_database_module_is_imported(tmp_path) -> None:
-    receipt = str(tmp_path / "r.json")
-    tenant = "00000000-0000-4000-8000-000000000001"
-    missing = _command({}, "--tenant-id", tenant, "--receipt", receipt)
-    assert missing.returncode == 2 and '"database_materials_required"' in missing.stdout
-    other = _command(
-        {"DATABASE_URL": "postgresql://u@192.0.2.1/x", "ERP_STOCK_REBUILD_DATABASE_URL": "postgresql://u@192.0.2.1/x"},
-        "--tenant-id",
-        tenant,
-        "--receipt",
-        receipt,
-    )
-    assert other.returncode == 2 and '"forbidden_database_materials"' in other.stdout
-    sqlite = _command({"ERP_STOCK_REBUILD_DATABASE_URL": "sqlite://"}, "--tenant-id", tenant, "--receipt", receipt)
-    assert sqlite.returncode == 2 and '"postgresql_required"' in sqlite.stdout
-    for run in (missing, other, sqlite):
-        assert "KERNEL_DB_IMPORTED=False" in run.stdout and "192.0.2.1" not in run.stdout
-    assert not Path(receipt).exists()
-    (tmp_path / "there.json").write_text("{}")
-    exists = _command(
-        {"ERP_STOCK_REBUILD_DATABASE_URL": "postgresql://u@192.0.2.1/x"},
-        "--tenant-id",
-        tenant,
-        "--receipt",
-        str(tmp_path / "there.json"),
-    )
-    assert exists.returncode == 2 and '"receipt_exists"' in exists.stdout
-
-
-def test_c7_the_command_binds_the_runtime_strictly_before_it_imports_the_rebuild() -> None:
-    from erp_v2.importer import stock_balances_cli
-
-    source = Path(stock_balances_cli.__file__).read_text()
-    assert source.index("bind_database_runtime(runtime, required=True)") < source.index(
-        "from erp_v2.importer.stock_balances import"
-    )
-    assert "from erp_v2.importer.stock_balances import" not in source.split("def _run")[0]
-    assert "DATABASE_URL" in source and "hide_parameters=True" in source
-
-
 def test_the_receipt_section_holds_counts_only_the_side_file_is_private_and_a_write_failure_is_named(tmp_path) -> None:
     import hashlib
     import json
@@ -1194,3 +1112,86 @@ def test_a_production_or_any_other_non_rehearsal_run_is_held_by_unsettled_histor
     assert cli._stock_unsettled(plan, "production") == 1
     assert cli._stock_unsettled(plan, "anything-else") == 1  # not "== production": every non-rehearsal run is held
     assert cli._stock_unsettled(None, "production") == 0
+
+
+# --- review round 3 (Addendum 2) ---------------------------------------------------------------------------------
+
+
+def _erpnext_order(count: int | None, last_issue: bool = True, count_name: str = "SLE-3"):
+    """Issue 4 (10 -> 6), receipt 10 (0 -> 10), an optional ERPNext count, an optional issue of 3: the opening is 4."""
+
+    rows = [
+        mv(1, "ISSUE", 4, 10, 6, day=1, name="SLE-1"),
+        mv(2, "RECEIPT", 10, 0, 10, day=2, name="SLE-2"),
+    ]
+    if count is not None:
+        rows.append(mv(3, "ADJUSTMENT", 0, count, count, day=3, name=count_name, unit=5, total=5 * count))
+    if last_issue:
+        rows.append(mv(4, "ISSUE", 3, count if count is not None else 10, (count or 10) - 3, day=4, name="SLE-4"))
+    return plan_of(*rows)
+
+
+def test_d7_trace_d_a_count_of_8_then_an_issue_of_3_ends_at_5_and_is_held() -> None:
+    # opening 4: 0, 10, count 8 (lands -2), issue 3 -> 5. v1 shows -4 + 10 + 0 - 3 = 3 (its sum ignores the count).
+    plan = _erpnext_order(8)
+    history = _only(plan)
+    assert history.opening is not None and history.opening.quantity_delta == D(4)
+    assert history.v1_on_hand == D(3) and history.needs_store_count and history.cutover is None
+    assert history.v2_end == D(5) == landed_total(plan)
+
+
+def test_d7_trace_e_a_count_of_10_that_looks_like_no_change_is_still_a_v1_error_and_ends_at_7() -> None:
+    # opening 4: 0, 10, the count says 10 (the replay is already at 10, so it lands as "no change"), issue 3 -> 7.
+    # v1's own level is 6 at the count (-4 + 10), so 10 disagrees with it: v1's sum ignores the count (shows 3).
+    plan = _erpnext_order(10)
+    history = _only(plan)
+    assert plan.rows[_id(3)].refusal == stock_history.REFUSE_COUNT_NO_CHANGE
+    assert history.v1_on_hand == D(3) and history.needs_store_count
+    assert history.cutover is None and history.v2_end == D(7) == landed_total(plan)  # not 3
+    assert plan.counts()[stock_history.COUNT_NEEDS_STORE_COUNT] == 1
+
+
+def test_d7_a_count_that_agrees_with_v1s_own_level_is_not_a_known_error() -> None:
+    # the count says 6 = -4 + 10: v1 is right. It lands as -4 (10 -> 6) and nothing is held.
+    plan = _erpnext_order(6, last_issue=False)
+    history = _only(plan)
+    assert not history.needs_store_count and history.cutover is None
+    assert history.v1_on_hand == D(6) == history.v2_end == landed_total(plan)
+    assert plan.rows[_id(3)].quantity_delta == D(-4)
+
+
+def test_d7_without_the_importers_extra_stock_the_count_is_judged_as_before() -> None:
+    # no opening needed: receipt 10, issue 3, count 5 against v1's level 7 is a known error; a count of 7 is not
+    base = [mv(1, "RECEIPT", 10, 0, 10, day=1), mv(2, "ISSUE", 3, 10, 7, day=2)]
+    assert _only(plan_of(*base, mv(3, "ADJUSTMENT", 0, 5, 5, day=3, unit=5, total=25))).needs_store_count
+    agreeing = _only(plan_of(*base, mv(3, "ADJUSTMENT", 0, 7, 7, day=3, unit=5, total=35)))
+    assert not agreeing.needs_store_count and agreeing.v2_end == D(7)
+
+
+def test_d7_opening_needed_a_count_then_movements_that_go_negative_again_is_refused_by_name() -> None:
+    # opening 4: 0, 10, count 5 (lands -5), issue 6 (5 -> -1): the history is refused whole, never a silent line
+    plan = plan_of(
+        mv(1, "ISSUE", 4, 10, 6, day=1, name="SLE-1"),
+        mv(2, "RECEIPT", 10, 0, 10, day=2, name="SLE-2"),
+        mv(3, "ADJUSTMENT", 0, 5, 5, day=3, name="SLE-3", unit=5, total=25),
+        mv(4, "ISSUE", 6, 5, -1, day=4, name="SLE-4"),
+    )
+    history = _only(plan)
+    assert history.refusal == stock_history.REFUSE_NEGATIVE_AFTER_COUNT and plan.blocking_histories == 1
+    assert history.lines == () and all(r.refusal is not None for r in plan.rows.values())
+
+
+def test_d6_a_count_of_one_lot_is_an_ordinary_change_and_never_resets_the_item() -> None:
+    # receipt 10, supplier return 3: real stock 7, v1 shows 13. A one-lot count finds 1 missing (13 -> 12): v2 7 -> 6.
+    plan = plan_of(
+        mv(1, "RECEIPT", 10, 0, 10, day=1),
+        mv(2, "RETURN", 3, 10, 7, day=2),
+        mv(3, "COUNT_ADJUSTMENT", -1, 13, 12, day=3, unit=None, lot=LOT),
+    )
+    history = _only(plan)
+    assert not stock_history.is_count(plan.movements[_id(3)])
+    assert history.counts == 0 and plan.rows[_id(3)].quantity_delta == D(-13 + 12)  # after minus before: -1
+    assert history.needs_store_count and history.cutover is None  # still held: nothing settled it
+    assert history.v1_on_hand == D(12) and history.v2_end == D(6) == landed_total(plan)  # not 12
+    whole = replace(plan.movements[_id(3)], lot=None)
+    assert stock_history.is_count(whole)

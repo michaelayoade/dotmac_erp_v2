@@ -487,7 +487,8 @@ def is_count(m: SourceMovement) -> bool:
 
     word = _word(m)
     if word == "COUNT_ADJUSTMENT":
-        return True
+        # A count of one lot is an ordinary change of that lot, never the level of the whole item (review D6).
+        return m.lot is None
     return word == "ADJUSTMENT" and m.before == m.after and m.quantity == 0
 
 
@@ -594,9 +595,17 @@ def _plan_history(
     level = opening_quantity
     quantity: dict[str, Decimal] = {}
     listed: dict[str, str] = {}
+    # v1's sum ignores the quantity of an ERPNext count, so a count that disagrees with v1's OWN level is a known error.
+    # v1's level has none of the importer's extra opening stock, which only the first count absorbs (review D7), so the
+    # count is judged against the level without it, before the "no change" test.
+    problem_times: list[datetime] = []
+    extra = opening_quantity - start
     for m in eligible:
         if is_count(m):
             counted = m.after or ZERO
+            if _word(m) == "ADJUSTMENT" and counted != level - extra:
+                problem_times.append(m.created_at or _EPOCH)
+            extra = ZERO
             if counted < 0:
                 return refused(REFUSE_NEGATIVE_AFTER_COUNT)
             change = counted - level
@@ -617,13 +626,12 @@ def _plan_history(
     # A row v1's sum adds with the OPPOSITE sign of the change it made (a supplier return), an ERPNext count that moves
     # the level (v1's sum ignores its quantity 0), or stock the history started with. It is settled when v1 holds a
     # later store count: a COUNT_ADJUSTMENT created after the last such row, or a count line posted after it.
-    problem_times: list[datetime] = []
     for m in eligible:
         change_of = quantity.get(m.key)
-        if change_of is None or _word(m) == "COUNT_ADJUSTMENT":
+        if change_of is None or is_count(m) or _word(m) == "COUNT_ADJUSTMENT":
             continue
         signed = v1_signed_quantity(m)
-        if (signed != 0 and signed == -change_of) or (is_count(m) and signed != change_of):
+        if signed != 0 and signed == -change_of:
             problem_times.append(m.created_at or _EPOCH)
     if started and first is not None:
         problem_times.append(first.created_at or _EPOCH)

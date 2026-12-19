@@ -702,13 +702,13 @@ ledger line changes.** Every movement lands or is listed by id once; nothing is 
   lot, v1's sum against landed. The gap to ledger account 1300 is split into named causes (`counts`, `no_journal`,
   `named_lines`, `cost_adjusted`, `posted_returns` (v1 debited a posted supplier return to stock), `ledger_without_movement`)
   and `unexplained`, which is shown and never plugged. Not wired into `execute`.
-- **Stock balances (run packet step).** `mod_inventory.stock_balances` is a projection the module owns. Until it is
-  rebuilt, v2's stock page is empty and every issue fails as "0 available". The callable step is
-  `erp_v2.importer.stock_balances.rebuild_balances(session, tenant_id=...)`: it calls the module's `rebuild_balance` for each
-  item at each warehouse, lists the pairs it cannot rebuild (an inactive item or warehouse: those with stock must be
-  named and settled in v1 first; those without need nothing) and never commits. The packet must call it once, after the
-  import and **before anyone can write to stock**, and commit, and must stop when the result is not `complete`. It does not
-  touch lot balances.
+- **Stock balances are NOT rebuilt (production import blocked).** `mod_inventory.stock_balances` is a projection the
+  module owns. The importer writes movements only, so after this import **stock totals are not yet rebuilt**: v2's
+  stock page is empty and an issue fails as "0 available". The module's `rebuild_balance` (and every other write
+  function of `dotmac_inventory.service`) imports `dotmac_kernel.db`, which the kernel refuses under the strict runtime
+  binding every v2 process uses, so the rebuild cannot run until Starter's inventory package stops importing it. **The
+  production import stays blocked until a rebuild command exists and works.** The command is built on the local branch
+  `erp/stock-balance-rebuild-20261219` and follows in its own PR; nothing here loosens the binding or sets a dummy URL.
 - **For the store and Finance.** v1 has no screen that creates a supplier return, so no new ones appear; a v1 count
   repairs the old ones. Count first the histories listed as needing a store count (supplier returns, ERPNext counts,
   histories that started above zero), the negative ones and the ones whose last recorded quantity differs; an item v1
@@ -718,7 +718,7 @@ ledger line changes.** Every movement lands or is listed by id once; nothing is 
   (b) Whether the store can count every listed item before the switch is Michael's decision; the code holds a production
   run until they are counted.
 
-#### Stock history: the packet (review round 2, C1-C7)
+#### Stock history: the packet (review rounds 2 and 3)
 
 - **The cancelling line.** For a history needing a store count, the cutover line only takes back the importer's own
   extra opening stock, and only when no count follows (a count already absorbs it): it never takes the level below
@@ -726,6 +726,11 @@ ledger line changes.** Every movement lands or is listed by id once; nothing is 
   history (`count_movement`, `posted_count_line` or none) and the receipt counts `settled_by_count_movement` and
   `settled_by_posted_count_line`. `movements_say` is what the movements alone reach, without the importer's own
   opening stock.
+- **An ERPNext count is judged against v1's own level.** v1's sum ignores the quantity of that count and has none of the
+  importer's extra opening stock, so the count is compared with the level without it, before the "no change" test. A
+  count that disagrees is a known error and holds the history for a store count; one that agrees is not.
+- **A count of one lot** (a `COUNT_ADJUSTMENT` with a lot) is an ordinary change of that lot. It neither resets the
+  item nor settles it.
 - **What the store must do.** Count the **whole warehouse, with no location chosen.** A count of one lot, or one shelf
   location, is not a count of the item: a lot row or lot line is ignored when settling, and a one-location count
   cannot be told apart in the extract, so it would settle the whole item wrongly. Inactive items that hold stock are
@@ -735,19 +740,5 @@ ledger line changes.** Every movement lands or is listed by id once; nothing is 
      Go on only at 0. Every purpose other than `rehearsal` is held by it.
   2. Run the import with `--mint`. `named_lines_not_made` is 0 only when the `stock_history_lines` step ran and was
      neither refused nor blocked; a refused step leaves the count at the planned lines and the run is not accepted.
-  3. With writers off, rebuild the balances once:
-     `ERP_STOCK_REBUILD_DATABASE_URL=<login that cannot bypass row security> python -m erp_v2.importer.stock_balances_cli
-     --tenant-id <tenant> --receipt <new file>`. Exit 0 is complete and committed; exit 4 is incomplete and rolled back
-     (inactive items with stock, a refused pair, or no pairs at all); exit 2 is a refusal with nothing written.
-  4. Stop unless `complete` is true. Compare `pairs` in the receipt with the number of histories that landed.
-  5. Only then open v2 to writers.
-- **How the command differs from `bootstrap_cli` (rule H4, `docs/deployment.md`).** H4 forbids the bootstrap on a flip
-  or import destination because it creates a tenant, and the import has already minted the tenant. This command
-  creates no tenant and writes nothing but `stock_balances`; it needs the imported tenant and is meant to run on the
-  import destination, once, after the import. It keeps what applies of the bootstrap's guards: one named DSN variable
-  popped on read, a refusal when `DATABASE_URL`, `PLATFORM_DATABASE_URL`, `MIGRATION_DATABASE_URL` or
-  `LEGACY_DATABASE_URL` is set, PostgreSQL only, hidden parameters, a strict runtime binding
-  (`bind_database_runtime(runtime, required=True)`) before `dotmac_kernel.db` can be imported, the same role posture
-  check (no row security bypass, superuser, CREATEROLE or REPLICATION), and counts only on screen and in a mode-600
-  receipt. No `bootstrap_cli` guard is changed. It does not pin the login name (the bootstrap pins
-  `erp_v2_platform`): the login needs the inventory module's write grants, and that role is the deployment's choice.
+  3. **Stop: stock totals are not yet rebuilt.** The rebuild step does not exist in this PR (see above), so a
+     production import does not go on until it does and works.
