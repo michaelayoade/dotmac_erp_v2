@@ -20,7 +20,7 @@ from erp_v2.importer.spec import build_spec, destination_columns_from_table
 
 WORD_COLUMN = re.compile(
     r"(^|_)(status|state|kind|type|method|severity|priority|direction|urgency|outcome|category|class|level|mode|"
-    r"phase|stage)$"
+    r"phase|stage|classification|action|result)$"
 )
 
 # What a listed column is, and what the test proves about it (review M9: a reason is checked, never just written):
