@@ -178,9 +178,10 @@ def test_build_spec_validates_soft_parents() -> None:
         _spec("assign", "assign_out", soft_parents={"no_such_column": EMPLOYEES})
     with pytest.raises(ValueError, match="unsafe SQL identifier"):
         _spec("assign", "assign_out", soft_parents={"employee_ref": "mod_people.employees; DROP"})
-    with pytest.raises(ValueError, match="mapped, inserted, un-rewritten"):
-        _spec("assign", "assign_out", fk_rewrites={"employee_ref": "some_map"})
-    with pytest.raises(ValueError, match="mapped, inserted, un-rewritten"):
+    # a rewritten column may be a soft parent (importer fix 6): the guard reads the value after the id-map
+    rewritten = _spec("assign", "assign_out", fk_rewrites={"employee_ref": "some_map"})
+    assert dict(rewritten.soft_parents) == {"employee_ref": EMPLOYEES}
+    with pytest.raises(ValueError, match="mapped, inserted column"):
         _spec(
             "assign",
             "assign_out",
@@ -237,6 +238,7 @@ def test_every_real_pairing_builds_a_spec_that_carries_its_declarations() -> Non
         columns = {c.name for c in tables[pairing.destination].columns}
         columns |= set(pairing.renames.values())
         columns |= {entry.partition(":")[0] for entry in pairing.source_order}
+        columns |= set(pairing.require_columns)
         if pairing.unique_winner is not None:
             columns |= set(pairing.unique_winner.keys) | {"created_at", "is_active"}
             columns |= {entry.partition(":")[0] for entry in pairing.unique_winner.order}
@@ -247,5 +249,6 @@ def test_every_real_pairing_builds_a_spec_that_carries_its_declarations() -> Non
         assert isinstance(spec, TransformSpec)
         assert spec.unique_winner == pairing.unique_winner, pairing.destination
         assert dict(spec.soft_parents) == dict(pairing.soft_parents), pairing.destination
+        assert spec.require_columns == pairing.require_columns, pairing.destination
         built += 1
     assert built > 50

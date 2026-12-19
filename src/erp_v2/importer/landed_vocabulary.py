@@ -59,7 +59,8 @@ def landed_vocabulary() -> tuple[VocabularyColumn, ...]:
     return (
         VocabularyColumn("mod_projects.projects", "status", projects, values(ProjectStatus)),
         VocabularyColumn("mod_projects.projects", "priority", projects, values(ProjectPriority)),
-        # Milestones land here today (constants priority); the project-task import adds its own map (PR 6).
+        # Milestones (milestone_status_by_legacy, constant priority) and v1 tasks (task_status_by_legacy,
+        # task_priority_by_legacy) land here, each through a closed map (importer fix 6).
         VocabularyColumn("mod_projects.project_tasks", "status", projects, values(TaskStatus)),
         VocabularyColumn("mod_projects.project_tasks", "priority", projects, values(ProjectPriority)),
         VocabularyColumn("mod_projects.project_template_tasks", "status", projects, values(TaskStatus)),

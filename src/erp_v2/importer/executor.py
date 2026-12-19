@@ -293,6 +293,9 @@ class TransformReport:
     sub_origin_excluded: int = 0
     sub_origin_excluded_keys: tuple[str, ...] = ()  # full, sorted
     sub_customer_ref_rows: tuple[str, ...] = ()  # keys refused: reference a Sub-tagged customer
+    # Rows with a NULL in a required source column (spec.require_columns) are out of scope: counted, never refused,
+    # never read. The census balances as source = landed + not applicable + refused.
+    not_applicable: int = 0
     # B-13 history cutoff census (None unless the spec declares one): rows provably dated on or before the cutoff
     # are not read; they are counted, with a sha256 over their sorted source keys (the legacy journal ids for the
     # journal pairing), and undated rows (not provably pre-cutoff, so they land) are counted too.
@@ -530,6 +533,17 @@ def execute_transform(
         refused_undated = undated_predicate(spec.history_cutoff, spec.source_table, spec.column_map.get("journal_id"))
         if refused_undated is not None:
             conditions.append(f"NOT ({refused_undated})")
+    for column in spec.require_columns:
+        conditions.append(f"{spec.source_table}.{column} IS NOT NULL")
+    if spec.require_columns:
+        # Counted before the stream, on the whole source: a row without the value is not a loss and not a refusal.
+        absent = " OR ".join(f"{spec.source_table}.{column} IS NULL" for column in spec.require_columns)
+        report.not_applicable = int(
+            source_connection.execute(
+                sa.text(f"SELECT count(*) FROM {spec.source_table} WHERE {absent}")  # noqa: S608
+            ).scalar()
+            or 0
+        )
     where_sub = f" WHERE {' AND '.join(conditions)}" if conditions else ""
     ref = spec.sub_customer_ref
     select_columns = list(source_columns)

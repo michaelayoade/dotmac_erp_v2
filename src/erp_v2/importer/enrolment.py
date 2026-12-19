@@ -40,7 +40,7 @@ from typing import Any, Final
 
 import sqlalchemy as sa
 
-from erp_v2.importer import legacy_quotes, payslip_lines, status_maps
+from erp_v2.importer import legacy_quotes, payslip_lines, project_tasks, status_maps
 from erp_v2.importer.minting import (
     MAP_MINTS,
     VEHICLE_ASSET_SOURCE_PREFIX,
@@ -224,6 +224,34 @@ def _project_status_by_legacy(source: sa.Connection, dest: sa.Connection) -> dic
 
 def _project_priority_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
     return status_maps.status_map("project_priority_by_legacy")
+
+
+def _task_status_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map("task_status_by_legacy")
+
+
+def _task_priority_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map("task_priority_by_legacy")
+
+
+def _milestone_status_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map("milestone_status_by_legacy")
+
+
+def project_task_basis(source: sa.Connection) -> tuple[dict[Any, dict[str, Any]], dict[str, int]]:
+    """Per v1 task: the whole hours and the completion time it lands with, or a named refusal (importer fix 6).
+
+    The tasks are judged as a whole (``project_tasks.judge_tasks``): a parent in another project, a parent that is not
+    in the extract, a parent cycle, a parent that is itself refused, a task id that is also a milestone id, an unusable
+    title or hour value are refused by name before anything lands. Fractional hours land as their whole part and are
+    counted, with the end dates that are not a completion time (counts of tasks, never values)."""
+
+    mapping, counts = project_tasks.basis(source)
+    return {key: dict(entry) for key, entry in mapping.items()}, counts
+
+
+def _project_task_basis(source: sa.Connection, dest: sa.Connection) -> dict[Any, dict[str, Any]]:
+    return project_task_basis(source)[0]
 
 
 def _ticket_status_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
@@ -1336,8 +1364,12 @@ MAP_BUILDERS: Final[Mapping[str, Any]] = {
     "form_field_type_by_legacy": _form_field_type_by_legacy,
     "form_answer_field_type_by_legacy": _form_answer_field_type_by_legacy,
     "form_submission_status_by_legacy": _form_submission_status_by_legacy,
+    "milestone_status_by_legacy": _milestone_status_by_legacy,
     "project_priority_by_legacy": _project_priority_by_legacy,
     "project_status_by_legacy": _project_status_by_legacy,
+    "project_task_basis": _project_task_basis,
+    "task_priority_by_legacy": _task_priority_by_legacy,
+    "task_status_by_legacy": _task_status_by_legacy,
     "ticket_priority_by_legacy": _ticket_priority_by_legacy,
     "ticket_status_by_legacy": _ticket_status_by_legacy,
     "maintenance_status_by_legacy": _maintenance_status_by_legacy,
@@ -1397,6 +1429,7 @@ MAP_BUILDERS: Final[Mapping[str, Any]] = {
 COUNTED_MAP_BUILDERS: Final[Mapping[str, Any]] = {
     "pay_component_kind": lambda source, dest: pay_component_kind_basis(source),
     "payslip_line": lambda source, dest: payslip_line_basis(source),
+    "project_task_basis": lambda source, dest: project_task_basis(source),
 }
 
 
@@ -1616,6 +1649,7 @@ __all__ = [
     "destination_dependencies",
     "pay_component_kind_basis",
     "payslip_line_basis",
+    "project_task_basis",
     "read_account_posting",
     "required_maps",
     "unbuilt_maps",

@@ -51,6 +51,8 @@ class Pairing:
     unique_winner: UniqueWinner | None = None
     # destination column -> destination table of an opaque reference with no database foreign key (spec.soft_parents)
     soft_parents: Mapping[str, str] = field(default_factory=dict)
+    # source columns that must hold a value for a row to be in scope (spec.require_columns); the rest is counted
+    require_columns: tuple[str, ...] = ()
     # Required for any source table carrying `dotmac_sub_id` (see sub_origin.py)
     sub_origin: SubOriginPolicy | None = None
     # Child rows pointing at a Sub-tagged customer become row exceptions (M11 pending)
@@ -441,6 +443,7 @@ def build_wave2_specs(
                 source_order=pairing.source_order,
                 unique_winner=pairing.unique_winner,
                 soft_parents=pairing.soft_parents,
+                require_columns=pairing.require_columns,
             )
         )
     return tuple(specs), tuple(generated)
