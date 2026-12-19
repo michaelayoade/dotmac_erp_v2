@@ -185,8 +185,8 @@ def test_the_register_lands_without_a_value_and_nothing_can_depreciate_or_post(e
     _seed_tenant(engine, tenant)
     cat, site = uuid4(), uuid4()
     e1, e2, p1, p2 = (uuid4() for _ in range(4))
-    a = {name: uuid4() for name in ("use", "dup1", "dup2", "store", "bad")}
-    n = {i: uuid4() for i in range(1, 7)}
+    a = {name: uuid4() for name in ("use", "dup1", "dup2", "store", "bad", "chain")}
+    n = {i: uuid4() for i in range(1, 9)}
     with engine.begin() as c:
         c.exec_driver_sql(f"CREATE SCHEMA {schema}")
         c.exec_driver_sql(f"SET LOCAL search_path TO {schema}, public")
@@ -207,6 +207,7 @@ def test_the_register_lands_without_a_value_and_nothing_can_depreciate_or_post(e
             ("dup2", "IN_USE", "SN-D", None, None, None, None, None),
             ("store", "IN_STORE", None, "  ", None, None, e2, None),
             ("bad", "BOGUS", None, None, "5", None, None, None),
+            ("chain", "IN_USE", None, None, None, None, None, None),
         ):
             c.execute(
                 sa.text(
@@ -237,6 +238,10 @@ def test_the_register_lands_without_a_value_and_nothing_can_depreciate_or_post(e
             (4, "dup2", e1, "RETURNED", "2024-05-01", None, "FAIR", None),
             (5, "store", e1, "TRANSFERRED", None, None, None, None),
             (6, "store", e2, "ISSUED", None, None, None, 5),
+            # a transfer whose earlier assignment is refused (a condition word no map knows): the later one lands and
+            # its link is lost (PostgreSQL has the foreign key; the SQLite stand-in has none, so the case lives here)
+            (7, "chain", e1, "TRANSFERRED", None, "mint", None, None),
+            (8, "chain", e2, "ISSUED", None, None, None, 7),
         ):
             c.execute(
                 sa.text(
@@ -275,9 +280,9 @@ def test_the_register_lands_without_a_value_and_nothing_can_depreciate_or_post(e
             }
             by_name = {v: k for k, v in a.items()}
             by_number = {v: k for k, v in n.items()}
-            # --- assets: five in v1, four land, the unknown state is named (and the word never reaches the receipt)
+            # --- assets: six in v1, five land, the unknown state is named (and the word never reaches the receipt)
             report = reports[ASSETS]
-            assert (report.source_total, report.written, report.refused) == (5, 4, 1)
+            assert (report.source_total, report.written, report.refused) == (6, 5, 1)
             assert {by_name[UUID(k)]: e.reason for e in report.exceptions for k in [e.source_key]} == {
                 "bad": "transform_queue:asset_state_unmapped"
             }
@@ -291,7 +296,7 @@ def test_the_register_lands_without_a_value_and_nothing_can_depreciate_or_post(e
                     {"t": tenant},
                 ).mappings()
             }
-            assert set(landed) == {"A-USE", "A-DUP1", "A-DUP2", "A-STORE"}
+            assert set(landed) == {"A-USE", "A-DUP1", "A-DUP2", "A-STORE", "A-CHAIN"}
             use = landed["A-USE"]
             assert (use["state"], use["condition"], use["kind"]) == ("in_service", "good", "LAPTOP")
             assert (use["serial_number"], use["tag"], use["location_id"]) == ("SN-A", "T-A", site)
@@ -306,12 +311,14 @@ def test_the_register_lands_without_a_value_and_nothing_can_depreciate_or_post(e
                     ),
                     {"t": tenant},
                 )
-            # --- assignments: six in v1, four land, two active for one asset are refused by name
+            # --- assignments: eight in v1, five land; two active for one asset and an unknown condition are refused
             report = reports[ASSIGNMENTS]
-            assert (report.source_total, report.written, report.refused) == (6, 4, 2)
-            assert {by_number[UUID(e.source_key)]: e.reason for e in report.exceptions} == dict.fromkeys(
-                (2, 3), "transform_queue:asset_assignment_two_active_for_one_asset"
-            )
+            assert (report.source_total, report.written, report.refused) == (8, 5, 3)
+            assert {by_number[UUID(e.source_key)]: e.reason for e in report.exceptions} == {
+                2: "transform_queue:asset_assignment_two_active_for_one_asset",
+                3: "transform_queue:asset_assignment_two_active_for_one_asset",
+                7: "transform_queue:asset_assignment_condition_unmapped",
+            }
             rows = {
                 by_number[r["id"]]: r
                 for r in dest.execute(
@@ -327,10 +334,12 @@ def test_the_register_lands_without_a_value_and_nothing_can_depreciate_or_post(e
                 4: "returned",
                 5: "transferred",
                 6: "active",
+                8: "active",
             }
             assert (rows[1]["custodian_id"], rows[1]["condition_on_issue"]) == (p1, "good")
             assert (rows[4]["ended_on"], rows[4]["condition_on_return"]) == (date(2024, 5, 1), "fair")
             assert rows[5]["ended_on"] is None and rows[6]["preceding_assignment_id"] == n[5]  # set after all landed
+            assert rows[8]["preceding_assignment_id"] is None  # its earlier assignment was refused: the link is lost
             # --- the destination's one-active index is real: a second active holder for the same asset is refused
             with pytest.raises(sa.exc.IntegrityError), dest.begin_nested():
                 dest.execute(
@@ -365,7 +374,7 @@ def test_the_register_lands_without_a_value_and_nothing_can_depreciate_or_post(e
             counts = maps.assumptions()["asset_register_basis"]
             assert counts == {
                 ar.COUNT_VALUES_WAITING: 2,  # use (cost, start date) and bad (cost): the signed list covers every asset
-                ar.COUNT_COST_MISSING: 3,  # dup1, dup2, store
+                ar.COUNT_COST_MISSING: 4,  # dup1, dup2, store, chain
                 ar.COUNT_SERIAL_WITHHELD: 2,
                 ar.COUNT_TAG_WITHHELD: 0,
                 ar.COUNT_LOCATION_NO_SITE: 1,
@@ -379,10 +388,13 @@ def test_the_register_lands_without_a_value_and_nothing_can_depreciate_or_post(e
             assert maps.assumptions()["asset_assignment_basis"] == {ar.COUNT_CLOSED_WITHOUT_END: 1}  # the transfer
             # --- the reconciliation balances over the landed data; every landed word is readable by the module
             rec = ar.reconcile(src, dest, tenant_id=tenant, receipt=ar.receipt_totals(list(reports.values())))
-            assert (rec.source_assets, rec.landed, rec.refused) == (5, 4, 1)
+            assert (rec.source_assets, rec.landed, rec.refused) == (6, 5, 1)
             assert rec.by_reason == (("asset_state_unmapped", 1),)
-            assert (rec.source_assignments, rec.landed_assignments, rec.refused_assignments) == (6, 4, 2)
-            assert rec.assignments_by_reason == (("asset_assignment_two_active_for_one_asset", 2),)
+            assert (rec.source_assignments, rec.landed_assignments, rec.refused_assignments) == (8, 5, 3)
+            assert rec.assignments_by_reason == (
+                ("asset_assignment_status_or_condition_unmapped", 1),
+                ("asset_assignment_two_active_for_one_asset", 2),
+            )
             assert all(count == 0 for _table, count in rec.value_rows) and len(rec.value_rows) == 6
             assert rec.findings == () and rec.balanced, rec.findings
             checked = check_landed_values(dest, cli._destination_tables(), tenant.hex)

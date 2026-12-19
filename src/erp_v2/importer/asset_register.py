@@ -82,6 +82,8 @@ ASSET_COUNTS: Final = (
 COUNT_CLOSED_WITHOUT_END: Final = "asset_assignment_closed_without_end_date"
 ASSIGNMENT_COUNTS: Final = (COUNT_CLOSED_WITHOUT_END,)
 
+ASSET_TABLE: Final = "mod_assets.assets"
+ASSIGNMENT_TABLE: Final = "mod_assets.asset_assignments"
 ASSET_MAP_NAME: Final = "asset_register_basis"
 ASSIGNMENT_MAP_NAME: Final = "asset_assignment_basis"
 
@@ -489,12 +491,11 @@ class ReceiptTotals:
 
 
 def receipt_totals(
-    reports: Sequence[Any],
-    asset_table: str = "mod_assets.assets",
-    assignment_table: str = "mod_assets.asset_assignments",
+    reports: Sequence[Any], asset_table: str | None = None, assignment_table: str | None = None
 ) -> ReceiptTotals | None:
     """The receipt totals of the two register tables from the run's transform reports (None: either did not run)."""
 
+    asset_table, assignment_table = asset_table or ASSET_TABLE, assignment_table or ASSIGNMENT_TABLE
     by_table = {r.destination_table: r for r in reports}
     assets, assignments = by_table.get(asset_table), by_table.get(assignment_table)
     if assets is None or assignments is None:
@@ -709,15 +710,32 @@ def reconcile(
 
 
 def receipt_section(
-    source: sa.Connection, destination: sa.Connection, reports: Sequence[Any], tenant: str | None
+    source: sa.Connection,
+    destination: sa.Connection,
+    reports: Sequence[Any],
+    tenant: str | None,
+    *,
+    dry_run: bool = False,
 ) -> dict[str, Any] | None:
-    """The reconciliation as a receipt section, run at the end of ``execute`` over what this run landed (None when the
-    run did not land both register tables). Fail closed: a reconciliation that cannot run is ``balanced: false``.
+    """The reconciliation as a receipt section, run at the end of ``execute`` over what this run landed.
+
+    * neither register table ran: ``None`` (nothing to reconcile; the gate still lists the missing tables);
+    * a dry run: nothing is written, so there is nothing to compare: ``ran: false, balanced: null, reason: dry_run``
+      (never a pass, and never a failure);
+    * exactly one of the two tables ran: not balanced (a half-run register is never reconciled by omission);
+    * otherwise the comparison. Fail closed: a reconciliation that cannot run is ``balanced: false``, and both reads
+      are inside savepoints so a failed read cannot leave a connection unusable for the rest of the run.
+
     Counts, reasons and table names only."""
 
+    ran = {r.destination_table for r in reports} & {ASSET_TABLE, ASSIGNMENT_TABLE}
+    if not ran:
+        return None
+    if dry_run:
+        return {"ran": False, "balanced": None, "reason": "dry_run", "error": None, "findings": []}
     totals = receipt_totals(reports)
     if totals is None:
-        return None
+        return {"ran": False, "balanced": False, "reason": "only_one_register_table_ran", "error": None, "findings": []}
     try:
         tenant_id: Any = tenant
         if tenant:
@@ -725,13 +743,15 @@ def receipt_section(
                 tenant_id = uuid.UUID(tenant)  # a UUID column is compared with a UUID, not with text
             except ValueError:
                 tenant_id = tenant
-        with destination.begin_nested():
+        with source.begin_nested(), destination.begin_nested():
             rec = reconcile(source, destination, tenant_id=tenant_id, receipt=totals)
     except Exception as exc:  # named in the receipt; the run is then incomplete
-        return {"ran": False, "balanced": False, "error": type(exc).__name__}
+        return {"ran": False, "balanced": False, "reason": "reconciliation_raised", "error": type(exc).__name__}
+    grouped = Counter((f.kind, f.scope) for f in rec.findings)
     return {
         "ran": True,
         "balanced": rec.balanced,
+        "reason": None,
         "error": None,
         "assets": {
             "source": rec.source_assets,
@@ -748,15 +768,18 @@ def receipt_section(
             "by_reason": dict(rec.assignments_by_reason),
         },
         "value_rows": dict(rec.value_rows),
-        "findings": [{"kind": f.kind, "scope": f.scope} for f in rec.findings],
+        # one entry per kind and scope with a count: a bad run does not write one line per row
+        "findings": [{"kind": k, "scope": sc, "count": n} for (k, sc), n in sorted(grouped.items())],
     }
 
 
 __all__ = [
     "ASSET_COUNTS",
     "ASSET_MAP_NAME",
+    "ASSET_TABLE",
     "ASSIGNMENT_COUNTS",
     "ASSIGNMENT_MAP_NAME",
+    "ASSIGNMENT_TABLE",
     "COUNT_CLOSED_WITHOUT_END",
     "COUNT_COST_MISSING",
     "COUNT_FULLY_DEPRECIATED",

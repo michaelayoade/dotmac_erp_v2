@@ -1333,9 +1333,19 @@ def cmd_execute(args: argparse.Namespace) -> int:
             landed_values: dict[str, object] | None = check_landed_values(dest_conn, dest_tables, census_tenant)
         except Exception:
             landed_values = None  # not taken: the census then cannot prove
-        # Asset register reconciliation (review R-4): over what THIS run landed, before the dry-run rollback, with its
-        # totals checked against the receipt's own. Only when the run landed both register tables.
-        asset_reconciliation = asset_register.receipt_section(source_conn, dest_conn, result.reports, census_tenant)
+        # Asset register reconciliation (review R-4): over what THIS run landed, with its totals checked against the
+        # receipt's own. An apply only: a dry run writes no assets, so its section says it was skipped.
+        try:
+            asset_reconciliation = asset_register.receipt_section(
+                source_conn, dest_conn, result.reports, census_tenant, dry_run=not args.apply
+            )
+        except Exception as exc:  # a reconciliation that raises is named, never a lost receipt after the commit
+            asset_reconciliation = {
+                "ran": False,
+                "balanced": False,
+                "reason": "reconciliation_raised",
+                "error": type(exc).__name__,
+            }
         # Lifecycle staging: fiscal periods / journals / payables
         # documents were inserted at their module-mandated initial
         # status; walk them to legacy final states now that every
@@ -1357,7 +1367,8 @@ def cmd_execute(args: argparse.Namespace) -> int:
     transforms_section, transforms_incomplete = _transforms_receipt(enrolment, Path(args.receipt))
     # A register that does not reconcile (a wrong holder, an extra row, a value row, totals that differ from the
     # receipt) keeps the run incomplete and unaccepted.
-    asset_reconciliation_failed = asset_reconciliation is not None and not asset_reconciliation["balanced"]
+    # (a dry run writes no assets: its section says it was skipped, `balanced: null`, and never blocks)
+    asset_reconciliation_failed = asset_reconciliation is not None and asset_reconciliation["balanced"] is False
     # Written after the apply commit: a failure here must not lose the receipt; it marks the run incomplete instead.
     cutoff_side_error: str | None = None
     try:

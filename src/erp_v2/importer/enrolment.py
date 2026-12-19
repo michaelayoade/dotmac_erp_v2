@@ -648,11 +648,6 @@ def _journal_number_by_entry(source: sa.Connection, dest: sa.Connection) -> dict
     return _lookup(rows, "journal_number_by_entry", ("journal_number",))
 
 
-def _fiscal_period(source: sa.Connection, dest: sa.Connection) -> dict[Any, dict[str, Any]]:
-    rows = dest.execute(sa.text("SELECT id AS key, end_date AS end_date FROM mod_accounting.fiscal_periods")).mappings()
-    return _lookup(rows, "fiscal_period", ("end_date",))
-
-
 def _inventory_item(source: sa.Connection, dest: sa.Connection) -> dict[Any, dict[str, Any]]:
     rows = dest.execute(sa.text("SELECT id AS key, base_uom AS base_uom FROM mod_inventory.items")).mappings()
     return _lookup(rows, "inventory_item", ("base_uom",))
@@ -1214,13 +1209,6 @@ def _quote_tax_rate(source: sa.Connection, dest: sa.Connection) -> dict[Any, dic
     return mapping
 
 
-def _tenant_currency(source: sa.Connection, dest: sa.Connection) -> dict[Any, dict[str, Any]]:
-    rows = source.execute(
-        sa.text("SELECT organization_id AS key, functional_currency_code AS currency_code FROM organization")
-    ).mappings()
-    return _lookup(rows, "tenant_currency", ("currency_code",))
-
-
 # Ruling M2: v1 never recorded a condition, so an asset without evidence is registered as Starter's own default
 # (`AssetCreate.condition` is GOOD), and the 16 that v1 marks faulty as damaged. The counts go to the receipt.
 ASSET_CONDITION_ASSUMED_GOOD: Final = "asset_condition_assumed_good"
@@ -1428,7 +1416,6 @@ MAP_BUILDERS: Final[Mapping[str, Any]] = {
     "expense_evaluation_batch": _expense_evaluation_batch,
     "journal_line": _journal_line,
     "journal_number_by_entry": _journal_number_by_entry,
-    "fiscal_period": _fiscal_period,
     "inventory_item": _inventory_item,
     "lot_status": _lot_status,
     "pay_component": _pay_component,
@@ -1452,7 +1439,6 @@ MAP_BUILDERS: Final[Mapping[str, Any]] = {
     "supplier_invoice_transforms": _transform_map_needs_run_inputs,
     "supplier_payment_schedule": _supplier_payment_schedule,
     "tax_authority_by_level": _tax_authority_by_level,
-    "tenant_currency": _tenant_currency,
     "user_label": _user_label,
     "user_party": _user_party,
     "vehicle_asset": _vehicle_asset,

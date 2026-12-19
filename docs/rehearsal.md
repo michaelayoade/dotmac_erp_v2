@@ -671,14 +671,25 @@ approved list and its gate were approved with "Go: build the three PRs" (registe
   (a link to an assignment that did not land is lost and named). An asset or assignment that v1 never held, or that the
   judgement refuses but the destination holds, is a finding. An asset absent for no reason is
   `asset_missing_without_a_reason`; an unreadable finance table is a finding, never zero.
-- **It runs at the end of `execute`** (review R-4), over what this run landed and before the dry-run rollback, only when the
-  run landed both register tables. The result is the receipt section `asset_register_reconciliation` (`ran`, `balanced`,
-  `assets`, `assignments`, `value_rows`, `findings`, with kind and scope only). Its totals (source, landed, refused, for
-  assets and for assignments) are compared with the receipt's own transform totals; a difference is the finding
-  `receipt_total_differs`. A reconciliation that does not balance, or cannot run, makes the run `complete: false` and
-  `accepted: false`. Totals are compared, not reasons: after the custodian guard an assignment can carry a different
-  name here and in the receipt. **The packet must:** read `asset_register_reconciliation` and stop on
-  `balanced: false`, and record its totals next to the census (no repo change is needed for that).
+- **It runs at the end of `execute`** (review R-4), over what an APPLY landed, only when the run landed the register tables.
+  The result is the receipt section `asset_register_reconciliation` (`ran`, `balanced`, `reason`, `error`, `assets`,
+  `assignments`, `value_rows`, `findings`). Findings are grouped as kind, scope and count, never one line per row. Its
+  totals (source, landed, refused, for assets and for assignments) are compared with the receipt's own transform totals;
+  a difference is the finding `receipt_total_differs`. Cases:
+  - **apply, balanced:** `ran: true, balanced: true`.
+  - **apply, not balanced, cannot run, raises, or only one of the two tables ran:** `balanced: false` (with `reason`
+    `reconciliation_raised` or `only_one_register_table_ran` where it applies). The run is `complete: false` and
+    `accepted: false`; the receipt is still written. Both the source read and the destination read are in savepoints.
+  - **dry run:** nothing is written, so nothing is compared: `ran: false, balanced: null, reason: dry_run`. It is never a
+    pass and never a failure, and does not affect `complete`.
+  - **neither table in the run:** the section is `null`; the gate still lists the missing tables.
+  Totals are compared, not reasons: after the custodian guard an assignment can carry a different name here and in the
+  receipt. **The run packet must:** on an apply, stop unless `asset_register_reconciliation.balanced` is **true**
+  (`false` and `null` both stop; `null` on an apply means the section is missing), and record its totals next to the
+  census. For a dry run it must read `reason: dry_run` as "not checked", not as a pass. Before the final extract the
+  packet must also confirm that `serial_number`, `barcode`, `custodian_employee_id` and `returned_on` exist in the
+  extract (a missing column reads as blank and the check cannot see it), and, if
+  `asset_serial_withheld_duplicate` is not 0, compare those serials with the vehicle chassis numbers (M-2).
 - **Depreciation runs.** Every v1 depreciation run is refused by name (`depreciation_run_not_migrated`, source
   `public.depreciation_run`, destination `mod_finance.depreciation_runs`): they are evidence in the snapshot only.
 - **Merged states.** FULLY_DEPRECIATED lands `in_service`, IN_STORE and NOT_IN_USE land `registered`, UNDER_REPAIR lands

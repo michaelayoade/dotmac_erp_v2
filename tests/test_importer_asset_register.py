@@ -390,8 +390,10 @@ def test_every_register_condition_is_counted_and_reaches_the_census_and_the_gate
         True,
     )
     by_code = {(a["code"], a["source_table"], a["destination_table"]): a["count"] for a in found}
+    # the census leaves out a zero count by design: every non-zero count is there, no zero one is
     for code, count in counts.items():
-        assert by_code[(code, "asset", ASSETS_DEST)] == count
+        assert by_code.get((code, "asset", ASSETS_DEST), 0) == count
+    assert {c for c, _s, _d in by_code if c in counts} == {c for c, n in counts.items() if n}
     assert census.MAP_ASSUMPTION_TABLES["asset_register_basis"] == ("public.asset", ASSETS_DEST)
     assert census.MAP_ASSUMPTION_TABLES["asset_assignment_basis"] == ("public.asset_assignment", ASSIGNMENTS_DEST)
     # the gate lists every refusal family and every counted condition: an unruled run cannot pass
@@ -401,7 +403,7 @@ def test_every_register_condition_is_counted_and_reaches_the_census_and_the_gate
         "transform_queue:asset_state_unmapped",
         "transform_queue:asset_code_unusable",
         "transform_queue:asset_name_unusable",
-        *(f"assumption:{code}" for code in counts),
+        *(f"assumption:{code}" for code, count in counts.items() if count),
     }
     assert expected <= codes
     verdict = rejection_gate.evaluate(
@@ -905,19 +907,6 @@ def test_each_changed_assignment_field_is_a_finding(column: str, value, kind: st
     assert kind in {f.kind for f in _reconcile(src, dst).findings}
 
 
-def test_a_transfer_whose_earlier_assignment_was_refused_lands_without_the_link_and_is_not_a_finding() -> None:
-    assets = [_asset(1)]
-    assignments = [
-        _assignment(1, 1, "e1", "TRANSFERRED", condition_on_issue="mint"),  # refused: condition not a v1 word
-        _assignment(2, 1, "e2", transfer_from_assignment_id=_id(0x1001)),
-    ]
-    src, dst = _world(assets, assignments)
-    reports, _maps = _run(src, dst)
-    assert reports[ASSIGNMENTS_DEST].written == 1 and reports[ASSIGNMENTS_DEST].refused == 1
-    rec = _reconcile(src, dst)
-    assert rec.findings == () and rec.balanced
-
-
 @pytest.mark.parametrize(
     ("column", "value", "kind"),
     [
@@ -985,21 +974,42 @@ def test_the_receipt_section_is_balanced_or_fails_closed() -> None:
     section = ar.receipt_section(src, dst, list(reports.values()), None)
     assert section is not None and section["ran"] and section["balanced"] and section["findings"] == []
     assert section["assets"]["source"] == 9 and section["assets"]["landed"] == 6
-    assert ar.receipt_section(src, dst, [reports[ASSETS_DEST]], None) is None
     broken = sa.create_engine("sqlite://").connect()  # no tables at all: cannot run, so never balanced
     failed = ar.receipt_section(broken, broken, list(reports.values()), None)
     assert failed is not None and failed["ran"] is False and failed["balanced"] is False and failed["error"]
+    assert failed["reason"] == "reconciliation_raised"
 
 
-def test_execute_runs_the_reconciliation_and_it_blocks_complete_and_accepted() -> None:
-    import inspect
+def test_neither_table_has_no_section_but_exactly_one_fails_instead_of_returning_nothing() -> None:
+    src, dst = _register_world()
+    reports, _maps = _run(src, dst)
+    assert ar.receipt_section(src, dst, [], None) is None  # neither ran: the gate still lists the missing tables
+    for only in (ASSETS_DEST, ASSIGNMENTS_DEST):
+        section = ar.receipt_section(src, dst, [reports[only]], None)
+        assert section is not None and section["balanced"] is False and section["ran"] is False
+        assert section["reason"] == "only_one_register_table_ran"
 
-    from erp_v2.importer import cli
 
-    text = inspect.getsource(cli.cmd_execute)
-    assert "asset_register.receipt_section(" in text
-    assert text.count("not asset_reconciliation_failed") == 2  # complete and accepted
-    assert '"asset_register_reconciliation": asset_reconciliation' in text
+def test_a_dry_run_is_skipped_and_says_so_where_the_same_data_would_have_failed() -> None:
+    src, dst = _register_world()
+    reports, _maps = _run(src, dst)
+    dst.execute(sa.text("DELETE FROM mod_assets.asset_assignments"))
+    dst.execute(sa.text("DELETE FROM mod_assets.assets"))  # a dry run writes nothing: the destination holds no asset
+    wrong = ar.receipt_section(src, dst, list(reports.values()), None)
+    assert wrong is not None and wrong["balanced"] is False and wrong["findings"]  # compared, it reports a loss
+    skipped = ar.receipt_section(src, dst, list(reports.values()), None, dry_run=True)
+    assert skipped == {"ran": False, "balanced": None, "reason": "dry_run", "error": None, "findings": []}
+
+
+def test_findings_are_grouped_by_kind_and_scope_with_a_count() -> None:
+    src, dst = _register_world()
+    reports, _maps = _run(src, dst)
+    dst.execute(sa.text("UPDATE mod_assets.assets SET name = 'changed'"))
+    section = ar.receipt_section(src, dst, list(reports.values()), None)
+    assert section is not None
+    grouped = {(f["kind"], f["scope"]): f["count"] for f in section["findings"]}
+    assert grouped[("name_changed", "")] == 6  # one line for six rows, not six lines
+    assert len(section["findings"]) == len(grouped)
 
 
 # --- review M-5 and M-6 ---------------------------------------------------------------------------------------------
