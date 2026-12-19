@@ -174,11 +174,16 @@ def select_bands(rows: list[dict], band_names: tuple[str, ...]) -> tuple[date, t
 
 
 def _manifest(raw: bytes):
-    from erp_v2.importer.snapshot import SnapshotManifest
+    from erp_v2.importer.snapshot import RUN_PURPOSES, SnapshotManifest
 
     data = json.loads(raw)
     required = {"snapshot_sha256", "source_database", "destination_database", "candidate_revision", "tenant_extent"}
-    if not isinstance(data, dict) or set(data) != required:
+    # Exactly the five keys, plus one optional closed `purpose` (importer fix 5, H-1): the same manifest that the
+    # execute step needs to declare its purpose must still be accepted by every later cutover step. Any other key stays
+    # refused, and a purpose outside RUN_PURPOSES is refused.
+    if not isinstance(data, dict) or not (set(data) == required or set(data) == required | {"purpose"}):
+        _refuse("invalid_manifest")
+    if "purpose" in data and (not isinstance(data["purpose"], str) or data["purpose"] not in RUN_PURPOSES):
         _refuse("invalid_manifest")
     if not re.fullmatch(r"[a-f0-9]{64}", str(data["snapshot_sha256"])):
         _refuse("invalid_snapshot_digest")
@@ -192,6 +197,7 @@ def _manifest(raw: bytes):
         data["destination_database"],
         data["candidate_revision"],
         tuple(data["tenant_extent"]),
+        data.get("purpose"),
     )
 
 

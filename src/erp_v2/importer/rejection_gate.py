@@ -30,6 +30,12 @@ declared source missing from the extract (``source_missing``), and a mint step t
 deliberately excluded Sub-origin rows (``mint_refused|mint_blocked|mint_excluded_sub_origin:<step>``). The list also
 binds the history cutoff and the per-table excluded counts, so a different cutoff cannot pass unnoticed.
 
+Scope and purpose (plan F-3, format version 2): every entry carries ``scope`` = ``rehearsal`` (a ruling that holds only
+for a rehearsal, because the gap it names is closed or ruled differently before production) or ``production`` (a
+permanent ruling). The list itself carries ``purpose``, and the run's snapshot manifest declares its own. They must
+agree, and a ``production`` run refuses a list that holds any ``rehearsal`` entry BEFORE writing. A run whose manifest
+does not declare a purpose cannot use a list at all: it fails closed.
+
 Only counts, names and digests are ever reported. A candidate list is written for review with the rulings blank.
 """
 
@@ -54,8 +60,10 @@ from erp_v2.importer.census import (
     AttributedException,
 )
 
-FORMAT_VERSION: Final = 1
+FORMAT_VERSION: Final = 2
 MODES: Final = ("apply", "dry_run")
+PURPOSES: Final = ("rehearsal", "production")
+SCOPES: Final = ("rehearsal", "production")
 RULES: Final = ("exact", "all_source_rows")
 WILDCARD_COLUMN: Final = "*"
 NO_DESTINATION: Final = "-"
@@ -65,6 +73,7 @@ MAX_FAMILIES: Final = 20000
 _TOP_FIELDS: Final = {
     "version",
     "mode",
+    "purpose",
     "snapshot_sha256",
     "candidate_revision",
     "history_cutoff",
@@ -82,6 +91,7 @@ _FAMILY_FIELDS: Final = {
     "count",
     "keys_sha256",
     "ruling",
+    "scope",
 }
 _SHA = re.compile(r"^[0-9a-f]{64}$")
 
@@ -102,11 +112,13 @@ class AllowedFamily:
     count: int
     keys_sha256: str | None
     ruling: str
+    scope: str
 
 
 @dataclass(frozen=True)
 class AllowList:
     mode: str
+    purpose: str
     snapshot_sha256: str
     candidate_revision: str
     history_cutoff: str | None
@@ -183,6 +195,8 @@ def parse_allow_list(raw: bytes, *, expected_sha256: str) -> AllowList:
         raise AllowListError(f"unsupported list version (expected {FORMAT_VERSION})")
     if document["mode"] not in MODES:
         raise AllowListError(f"mode must be one of {list(MODES)}")
+    if document["purpose"] not in PURPOSES:
+        raise AllowListError(f"purpose must be one of {list(PURPOSES)}")
     snapshot = _text(document["snapshot_sha256"], "snapshot_sha256")
     revision = _text(document["candidate_revision"], "candidate_revision")
     cutoff = document["history_cutoff"]
@@ -210,6 +224,7 @@ def parse_allow_list(raw: bytes, *, expected_sha256: str) -> AllowList:
                 "rule",
                 "count",
                 "ruling",
+                "scope",
             }
             <= set(row)
         ):
@@ -223,6 +238,11 @@ def parse_allow_list(raw: bytes, *, expected_sha256: str) -> AllowList:
         ruling = row["ruling"]
         if not isinstance(ruling, str) or _RULING.match(ruling.strip()) is None:
             raise AllowListError(f'{where}: every entry needs a ruling reference of the form "register v<number> ..."')
+        scope = row["scope"]
+        if scope not in SCOPES:
+            raise AllowListError(f"{where}: scope must be one of {list(SCOPES)}")
+        if scope == "rehearsal" and document["purpose"] == "production":
+            raise AllowListError(f"{where}: a production list cannot hold a rehearsal-scope entry")
         digest = row.get("keys_sha256")
         if rule == "exact" and (not isinstance(digest, str) or _SHA.match(digest) is None):
             raise AllowListError(f"{where}: an exact entry needs keys_sha256 (64 lowercase hex)")
@@ -237,6 +257,7 @@ def parse_allow_list(raw: bytes, *, expected_sha256: str) -> AllowList:
             count=count,
             keys_sha256=digest,
             ruling=ruling.strip(),
+            scope=scope,
         )
         key = (family.source_table, family.destination_table, family.column, family.code)
         if key in seen:
@@ -251,6 +272,7 @@ def parse_allow_list(raw: bytes, *, expected_sha256: str) -> AllowList:
             raise AllowListError('a family listed with column "*" cannot also be listed per column')
     return AllowList(
         mode=document["mode"],
+        purpose=document["purpose"],
         snapshot_sha256=snapshot,
         candidate_revision=revision,
         history_cutoff=cutoff,
@@ -395,6 +417,7 @@ def evaluate(
     snapshot_sha256: str,
     candidate_revision: str,
     history_cutoff: str | None = None,
+    purpose: str | None = None,
 ) -> dict[str, Any]:
     """Compare the run with the list. ``passed`` needs a list and no violation of any kind."""
 
@@ -404,6 +427,7 @@ def evaluate(
             "supplied": False,
             "list_sha256": None,
             "mode": mode,
+            "purpose": purpose,
             "passed": False,
             "entries_matched": 0,
             "families_actual": summary,
@@ -412,6 +436,7 @@ def evaluate(
     violations: list[dict[str, Any]] = []
     bound = (
         ("binding_mode", allow.mode, mode),
+        ("binding_purpose", allow.purpose, purpose),
         ("binding_snapshot_sha256", allow.snapshot_sha256, snapshot_sha256),
         ("binding_candidate_revision", allow.candidate_revision, candidate_revision),
         ("binding_history_cutoff", allow.history_cutoff, history_cutoff),
@@ -419,6 +444,11 @@ def evaluate(
     for kind, listed, run in bound:
         if listed != run:
             violations.append({"kind": kind})
+    if purpose not in PURPOSES:
+        violations.append({"kind": "run_purpose_undeclared"})
+    # Defence in depth: check_binding already refused this before any write.
+    if purpose != "rehearsal" and any(e.scope == "rehearsal" for e in allow.families):
+        violations.append({"kind": "rehearsal_scope_in_non_rehearsal_run"})
     actual_excluded = excluded_rows(census)
     for pair in sorted(set(actual_excluded) | set(allow.excluded)):
         if actual_excluded.get(pair) != allow.excluded.get(pair):
@@ -476,6 +506,7 @@ def evaluate(
         "supplied": True,
         "list_sha256": allow.file_sha256,
         "mode": mode,
+        "purpose": purpose,
         "passed": not violations,
         "entries_matched": matched,
         "families_actual": summary,
@@ -491,9 +522,11 @@ def candidate_list(
     candidate_revision: str,
     history_cutoff: str | None = None,
     census: Mapping[str, Any] | None = None,
+    purpose: str | None = None,
 ) -> dict[str, Any]:
-    """The list this run would need, for review. Rulings are blank on purpose: it fails validation until someone
-    ties every entry to a ruling, and the importer never reads it back."""
+    """The list this run would need, for review. Rulings and scopes are blank on purpose: it fails validation until
+    someone ties every entry to a ruling and states whether it holds for a rehearsal or for production, and the
+    importer never reads it back. ``purpose`` is the run's declared purpose (null when it declared none)."""
 
     families: list[dict[str, Any]] = []
     for key, family in sorted(actual.items()):
@@ -506,6 +539,7 @@ def candidate_list(
             "rule": "all_source_rows" if family.count_only is not None else "exact",
             "count": family.count,
             "ruling": "",
+            "scope": "",
         }
         if family.count_only is None:
             entry["keys_sha256"] = keys_digest(family.keys)
@@ -513,6 +547,7 @@ def candidate_list(
     return {
         "version": FORMAT_VERSION,
         "mode": mode,
+        "purpose": purpose,
         "snapshot_sha256": snapshot_sha256,
         "candidate_revision": candidate_revision,
         "history_cutoff": history_cutoff,
@@ -525,10 +560,30 @@ def candidate_list(
 
 
 def check_binding(
-    allow: AllowList, *, mode: str, snapshot_sha256: str, candidate_revision: str, history_cutoff: str | None = None
+    allow: AllowList,
+    *,
+    mode: str,
+    snapshot_sha256: str,
+    candidate_revision: str,
+    history_cutoff: str | None = None,
+    purpose: str | None = None,
 ) -> None:
-    """Refuse BEFORE any write when the list belongs to another snapshot, revision or mode."""
+    """Refuse BEFORE any write when the list belongs to another snapshot, revision, mode or purpose, when the run
+    declared no purpose, or when a production run's list holds a rehearsal-only entry."""
 
+    if purpose not in PURPOSES:
+        raise AllowListError(
+            f"the run does not declare its purpose (manifest purpose must be one of {list(PURPOSES)}); "
+            "a run that does not say it is a rehearsal is not allowed to use a list"
+        )
+    if allow.purpose != purpose:
+        raise AllowListError(f"the list is for purpose {allow.purpose!r}, this run is {purpose!r}")
+    if purpose == "production":
+        rehearsal = sum(1 for e in allow.families if e.scope == "rehearsal")
+        if rehearsal:
+            raise AllowListError(
+                f"a production run refuses a list with rehearsal-only entries ({rehearsal} found); nothing written"
+            )
     if allow.mode != mode:
         raise AllowListError(f"the list is for mode {allow.mode!r}, this run is {mode!r}")
     if allow.snapshot_sha256 != snapshot_sha256:
@@ -543,6 +598,8 @@ __all__ = [
     "EXCLUDED_FIELDS",
     "FORMAT_VERSION",
     "NO_DESTINATION",
+    "PURPOSES",
+    "SCOPES",
     "WILDCARD_COLUMN",
     "ActualFamily",
     "AllowList",

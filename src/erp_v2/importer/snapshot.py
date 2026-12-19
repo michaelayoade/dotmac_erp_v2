@@ -15,6 +15,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
+# What the run is for. Optional in the file. The execute step refuses an allowed-rejections list unless the manifest
+# declares one of these (a production run must say so); the strict readers of the later cutover steps (identity_cli,
+# tax_seed) accept it as their one optional sixth key, so one manifest serves the whole cutover.
+RUN_PURPOSES = ("rehearsal", "production")
 
 
 class ManifestError(RuntimeError):
@@ -28,6 +32,7 @@ class SnapshotManifest:
     destination_database: str
     candidate_revision: str
     tenant_extent: tuple[str, ...]
+    purpose: str | None = None
 
     @classmethod
     def load(cls, path: Path) -> SnapshotManifest:
@@ -54,16 +59,21 @@ class SnapshotManifest:
         extent = raw["tenant_extent"]
         if not isinstance(extent, list) or not all(isinstance(x, str) and x for x in extent):
             raise ManifestError("tenant_extent must be a non-empty list of tenant ids")
+        purpose = raw.get("purpose")
+        if purpose is not None and purpose not in RUN_PURPOSES:
+            raise ManifestError(f"purpose must be one of {list(RUN_PURPOSES)} when present")
         return cls(
             snapshot_sha256=str(raw["snapshot_sha256"]),
             source_database=str(raw["source_database"]),
             destination_database=str(raw["destination_database"]),
             candidate_revision=str(raw["candidate_revision"]),
             tenant_extent=tuple(extent),
+            purpose=purpose,
         )
 
     def as_dict(self) -> dict[str, object]:
         return {
+            **({"purpose": self.purpose} if self.purpose is not None else {}),
             "snapshot_sha256": self.snapshot_sha256,
             "source_database": self.source_database,
             "destination_database": self.destination_database,
@@ -72,4 +82,4 @@ class SnapshotManifest:
         }
 
 
-__all__ = ["ManifestError", "SnapshotManifest"]
+__all__ = ["RUN_PURPOSES", "ManifestError", "SnapshotManifest"]
