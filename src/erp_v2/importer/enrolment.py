@@ -40,7 +40,18 @@ from typing import Any, Final
 
 import sqlalchemy as sa
 
-from erp_v2.importer import asset_register, legacy_quotes, payslip_lines, project_tasks, status_maps, stock_history
+from erp_v2.importer import (
+    asset_register,
+    claims,
+    disposals,
+    draft_first,
+    journal_kinds,
+    legacy_quotes,
+    payslip_lines,
+    project_tasks,
+    status_maps,
+    stock_history,
+)
 from erp_v2.importer.minting import (
     MAP_MINTS,
     VEHICLE_ASSET_SOURCE_PREFIX,
@@ -190,8 +201,66 @@ def _case_severity_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict
     return status_maps.status_map("case_severity_by_legacy")
 
 
-def _requisition_status_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
-    return status_maps.status_map("requisition_status_by_legacy")
+def _rfq_method_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map("rfq_method_by_legacy")
+
+
+def _evaluation_status_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map("evaluation_status_by_legacy")
+
+
+def _asset_disposal_method_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map("asset_disposal_method_by_legacy")
+
+
+def _journal_kind_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map(journal_kinds.MAP_NAME)  # the counted build is in COUNTED_MAP_BUILDERS
+
+
+def _bank_account_status_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map("bank_account_status_by_legacy")
+
+
+def _bank_statement_status_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map("bank_statement_status_by_legacy")
+
+
+def _outcome_action_status_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map("outcome_action_status_by_legacy")
+
+
+def _training_program_status_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map("training_program_status_by_legacy")
+
+
+def _fund_status_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map("fund_status_by_legacy")
+
+
+def _grievance_severity_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map("grievance_severity_by_legacy")
+
+
+def _plain_map(name: str) -> Any:
+    def build(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+        return status_maps.status_map(name)
+
+    return build
+
+
+# closed lower-case maps with no row-level basis (review M9): one builder each, the map itself is the answer
+PLAIN_TYPE_MAPS: Final = (
+    "case_action_type_by_legacy",
+    "separation_type_by_legacy",
+    "qualification_type_by_legacy",
+    "incident_type_by_legacy",
+    "maintenance_type_by_legacy",
+    "fund_type_by_legacy",
+    "appropriation_type_by_legacy",
+    "commitment_type_by_legacy",
+    "checklist_template_type_by_legacy",
+    "lease_classification_by_legacy",
+)
 
 
 def _requisition_urgency_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
@@ -328,6 +397,30 @@ def ticket_comment_basis(source: sa.Connection) -> dict[Any, dict[str, Any]]:
 
 def _ticket_comment_basis(source: sa.Connection, dest: sa.Connection) -> dict[Any, dict[str, Any]]:
     return ticket_comment_basis(source)
+
+
+def _claim_status_basis(source: sa.Connection, dest: sa.Connection) -> dict[Any, dict[str, Any]]:
+    return claims.claim_status_basis(source)[0]
+
+
+def _claim_landed(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return claims.claim_landed(source)
+
+
+def _claim_action_basis(source: sa.Connection, dest: sa.Connection) -> dict[Any, dict[str, Any]]:
+    return claims.claim_action_basis(source)
+
+
+def _draft_first_basis(family: draft_first.Family) -> Any:
+    return lambda source, dest: draft_first.basis(source, family)
+
+
+def _draft_first_landed(family: draft_first.Family) -> Any:
+    return lambda source, dest: draft_first.landed(source, family)
+
+
+def _asset_disposal_basis(source: sa.Connection, dest: sa.Connection) -> dict[Any, dict[str, Any]]:
+    return disposals.basis(source)
 
 
 def _customer_status_by_active_flag(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
@@ -1499,6 +1592,12 @@ MAP_BUILDERS: Final[Mapping[str, Any]] = {
     "task_priority_by_legacy": _task_priority_by_legacy,
     "task_status_by_legacy": _task_status_by_legacy,
     "ticket_comment_basis": _ticket_comment_basis,
+    **{f.basis_map: _draft_first_basis(f) for f in draft_first.FAMILIES.values()},
+    **{f.landed_map: _draft_first_landed(f) for f in draft_first.FAMILIES.values()},
+    disposals.MAP_NAME: _asset_disposal_basis,
+    claims.STATUS_MAP: _claim_status_basis,
+    claims.LANDED_MAP: _claim_landed,
+    claims.ACTION_MAP: _claim_action_basis,
     "qualification_basis": _qualification_basis,
     "vehicle_incident_basis": _vehicle_incident_basis,
     "customer_status_by_active_flag": _customer_status_by_active_flag,
@@ -1508,7 +1607,17 @@ MAP_BUILDERS: Final[Mapping[str, Any]] = {
     "ticket_status_by_legacy": _ticket_status_by_legacy,
     "maintenance_status_by_legacy": _maintenance_status_by_legacy,
     "offer_status_by_legacy": _offer_status_by_legacy,
-    "requisition_status_by_legacy": _requisition_status_by_legacy,
+    "rfq_method_by_legacy": _rfq_method_by_legacy,
+    "evaluation_status_by_legacy": _evaluation_status_by_legacy,
+    "asset_disposal_method_by_legacy": _asset_disposal_method_by_legacy,
+    **{name: _plain_map(name) for name in PLAIN_TYPE_MAPS},
+    "journal_kind_by_legacy": _journal_kind_by_legacy,
+    "bank_account_status_by_legacy": _bank_account_status_by_legacy,
+    "bank_statement_status_by_legacy": _bank_statement_status_by_legacy,
+    "outcome_action_status_by_legacy": _outcome_action_status_by_legacy,
+    "training_program_status_by_legacy": _training_program_status_by_legacy,
+    "fund_status_by_legacy": _fund_status_by_legacy,
+    "grievance_severity_by_legacy": _grievance_severity_by_legacy,
     "requisition_urgency_by_legacy": _requisition_urgency_by_legacy,
     "form_version_status_by_legacy": _form_version_status_by_legacy,
     "legacy_lowercase_status": _legacy_lowercase_status,
@@ -1560,6 +1669,8 @@ MAP_BUILDERS: Final[Mapping[str, Any]] = {
 # own branch in ``EnrolmentMaps.get``.
 COUNTED_MAP_BUILDERS: Final[Mapping[str, Any]] = {
     "asset_assignment_basis": lambda source, dest: asset_assignment_basis(source),
+    claims.STATUS_MAP: lambda source, dest: claims.claim_status_basis(source),
+    journal_kinds.MAP_NAME: lambda source, dest: journal_kinds.basis(source),
     "asset_register_basis": lambda source, dest: asset_register_basis(source),
     "pay_component_kind": lambda source, dest: pay_component_kind_basis(source),
     "payslip_line": lambda source, dest: payslip_line_basis(source),

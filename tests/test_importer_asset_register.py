@@ -369,6 +369,8 @@ def test_every_register_condition_is_counted_and_reaches_the_census_and_the_gate
     }
     found = census.collect_assumptions(maps.assumptions(), (), snapshot)
     section = census.build_table_census(
+        paid_claims_payable=0,
+        walk_incomplete=0,
         apply=True,
         snapshot=snapshot,
         reports=list(reports.values()),

@@ -144,6 +144,8 @@ def test_partial_source_read_failure_is_incomplete_and_closes_cursor():
     # The census sees the full count (3), not what was read (1): the table is NOT balanced.
     assert report.source_total == 3
     section = census.build_table_census(
+        paid_claims_payable=0,
+        walk_incomplete=0,
         apply=True,
         snapshot={report.source_table: 3},
         reports=[report],
@@ -165,7 +167,7 @@ def test_refusals_survive_parent_blocks_and_do_not_supply_children():
     )
     child = sa.Table("children", metadata, sa.Column("id", sa.String), sa.Column("ref", sa.ForeignKey(settlement.c.id)))
     parent_spec = TransformSpec("parents_src", "parents", {}, ("blocked",), ())
-    child_spec = TransformSpec("children_src", "children", {"id": "id"}, (), ())
+    child_spec = TransformSpec("children_src", "children", {"id": "id", "ref": "ref"}, (), ())
     refusal = _spec()
     kept, skipped = partition_parent_blocked(
         (parent_spec, refusal, child_spec),

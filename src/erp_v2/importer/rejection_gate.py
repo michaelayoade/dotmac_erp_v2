@@ -63,6 +63,19 @@ from erp_v2.importer.census import (
 FORMAT_VERSION: Final = 2
 MODES: Final = ("apply", "dry_run")
 PURPOSES: Final = ("rehearsal", "production")
+# Refusals that exist only until a Starter release lets the importer land the rows (review S1): a claim v2 has no paid
+# word for, a claim or requisition that needs the submit step, an order that needs an outside source. No ruling may
+# hold them for production: a list that tries is refused when it is loaded.
+REHEARSAL_ONLY_CODES: Final = frozenset(
+    f"transform_queue:{reason}"
+    for reason in (
+        "claim_paid_state_unavailable",
+        "claim_submit_step_needs_receipts",
+        "order_outside_source_unavailable",
+        "order_submit_step_unavailable",
+        "requisition_submit_step_unavailable",
+    )
+)
 SCOPES: Final = ("rehearsal", "production")
 RULES: Final = ("exact", "all_source_rows")
 WILDCARD_COLUMN: Final = "*"
@@ -243,6 +256,8 @@ def parse_allow_list(raw: bytes, *, expected_sha256: str) -> AllowList:
             raise AllowListError(f"{where}: scope must be one of {list(SCOPES)}")
         if scope == "rehearsal" and document["purpose"] == "production":
             raise AllowListError(f"{where}: a production list cannot hold a rehearsal-scope entry")
+        if (scope == "production" or document["purpose"] == "production") and row["code"] in REHEARSAL_ONLY_CODES:
+            raise AllowListError(f"{where}: {row['code']} is a temporary refusal and cannot be ruled for production")
         digest = row.get("keys_sha256")
         if rule == "exact" and (not isinstance(digest, str) or _SHA.match(digest) is None):
             raise AllowListError(f"{where}: an exact entry needs keys_sha256 (64 lowercase hex)")

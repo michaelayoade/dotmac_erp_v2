@@ -69,4 +69,20 @@ def safe_detail(exc: BaseException) -> str:
     return "no SQLSTATE; message withheld"
 
 
-__all__ = ["safe_detail"]
+TRIGGER_REFUSAL_SQLSTATE = "P0001"
+TRIGGER_REFUSAL_REASON = "destination trigger refused row (SQLSTATE P0001)"
+
+
+def is_trigger_refusal(exc: BaseException) -> bool:
+    """B-3: True only for a destination trigger's own refusal (``RAISE EXCEPTION``, SQLSTATE P0001) arriving as a
+    ProgrammingError. Every other ProgrammingError (undefined table or column, syntax, permission) is a fault of the
+    run, never a refused row, and still stops it."""
+
+    import sqlalchemy as sa
+
+    if not isinstance(exc, sa.exc.ProgrammingError):
+        return False
+    return _sqlstate(getattr(exc, "orig", None)) == TRIGGER_REFUSAL_SQLSTATE
+
+
+__all__ = ["TRIGGER_REFUSAL_REASON", "TRIGGER_REFUSAL_SQLSTATE", "is_trigger_refusal", "safe_detail"]

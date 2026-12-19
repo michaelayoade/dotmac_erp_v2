@@ -40,7 +40,7 @@ from erp_v2.importer.history_cutoff import (
     undated_predicate,
     unit_refusal_predicate,
 )
-from erp_v2.importer.receipt_detail import safe_detail
+from erp_v2.importer.receipt_detail import TRIGGER_REFUSAL_REASON, is_trigger_refusal, safe_detail
 from erp_v2.importer.spec import TransformSpec
 from erp_v2.importer.sub_origin import (
     SUB_CUSTOMER_REFERENCE_REASON,
@@ -225,8 +225,20 @@ def _flush_batch(
             destination_connection.execute(insert_sql, [params for _key, params in batch])
         report.written += len(batch)
         return
-    except (sa.exc.IntegrityError, sa.exc.DataError) as exc:
+    except (sa.exc.IntegrityError, sa.exc.DataError, sa.exc.ProgrammingError) as exc:
+        if isinstance(exc, sa.exc.ProgrammingError) and not is_trigger_refusal(exc):
+            raise  # B-3: only a trigger's own refusal (P0001) is a refused row; any other fault stops the run
         if len(batch) == 1:
+            if is_trigger_refusal(exc):
+                report.exceptions.append(
+                    RowException(
+                        source_table=spec.source_table,
+                        source_key=batch[0][0],
+                        column="*",
+                        reason=TRIGGER_REFUSAL_REASON,
+                    )
+                )
+                return
             orig_name = type(exc.orig).__name__ if exc.orig is not None else ""
             if fk_retry is not None and ("ForeignKey" in orig_name or "FOREIGN KEY" in str(exc.orig).upper()):
                 fk_retry.append(batch[0])

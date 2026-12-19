@@ -32,6 +32,7 @@ from erp_v2.importer.e2 import E2_PAIRINGS, FLEET_PAIRINGS
 from erp_v2.importer.enrolment import EnrolmentMaps
 from erp_v2.importer.executor import execute_transform
 from erp_v2.importer.spec import DestinationColumn, UniqueWinner, build_spec
+from erp_v2.importer.transitions import run_transitions
 from erp_v2.importer.waves36 import ALL_WAVE_PAIRINGS, build_specs
 
 ASSETS = asset_models.Base.metadata.tables["mod_assets.assets"]
@@ -74,7 +75,7 @@ LEGACY_COLUMNS = {
         "requisition_number",
         "requisition_date",
         "requester_id",
-        "created_by_id",
+        "created_by_user_id",
         "urgency",
         "justification",
         "currency_code",
@@ -104,8 +105,8 @@ MAINTENANCE = [
 # (v1 status, v1 urgency, landed status, landed urgency); None = refused
 REQUISITIONS_ROWS = [
     ("DRAFT", "NORMAL", "draft", "normal"),
-    ("SUBMITTED", "URGENT", "submitted", "urgent"),
-    ("BUDGET_VERIFIED", "NORMAL", "budget_verified", "normal"),
+    ("SUBMITTED", "URGENT", None, None),  # waiting for approval needs Starter's submit step: a named refusal
+    ("BUDGET_VERIFIED", "NORMAL", None, None),
     ("APPROVED", "EMERGENCY", "approved", "emergency"),
     ("REJECTED", "NORMAL", "rejected", "normal"),
     ("CANCELLED", "NORMAL", "cancelled", "normal"),
@@ -164,7 +165,7 @@ def _create_source(c, schema: str, seeded: dict) -> None:
     )
     c.exec_driver_sql(
         "CREATE TABLE purchase_requisition (requisition_id uuid, requisition_number text, requisition_date date, "
-        "requester_id text, created_by_id text, urgency text, justification text, currency_code text, "
+        "requester_id text, created_by_user_id text, urgency text, justification text, currency_code text, "
         "total_estimated_amount numeric, status text, created_at timestamptz, updated_at timestamptz)"
     )
     for i, (status, _landed) in enumerate(ATTENDANCE_REQUESTS):
@@ -178,7 +179,7 @@ def _create_source(c, schema: str, seeded: dict) -> None:
     for i, (status, _landed) in enumerate(MAINTENANCE):
         c.execute(
             sa.text(
-                "INSERT INTO maintenance_record VALUES (:i, :t, :v, 'Service', 'routine', '2026-04-01', NULL, :s, "
+                "INSERT INTO maintenance_record VALUES (:i, :t, :v, 'PREVENTIVE', 'Service', '2026-04-01', NULL, :s, "
                 "now(), now())"
             ),
             dict(i=_uid(200, i), t=tenant, v=seeded["profile"], s=status),
@@ -233,6 +234,8 @@ def _land(engine) -> dict:
                 reports[spec.destination_table] = execute_transform(
                     src, c, spec, id_maps=maps.for_spec(spec), run_constants={"tenant_id": tenant}
                 )
+            # the real run walks draft-first documents to their final word right after the landing (transitions.py)
+            run_transitions(src, c, tuple(specs))
             after = raw_counts()
             tid = dict(t=tenant)
 
@@ -298,6 +301,8 @@ def test_requisitions_land_with_mapped_status_and_urgency(landed_world) -> None:
     assert landed_world["landed"]["requisitions"] == expected
     reasons = _reasons(landed_world["reports"][REQUISITIONS])
     assert reasons == {
+        str(_uid(300, 1)): "transform_queue:requisition_submit_step_unavailable",
+        str(_uid(300, 2)): "transform_queue:requisition_submit_step_unavailable",
         str(_uid(300, 6)): "transform_queue:purchase_requisition_status_unmapped",
         str(_uid(300, 7)): "transform_queue:purchase_requisition_urgency_unmapped",
     }
@@ -317,6 +322,8 @@ def test_the_census_balances_the_real_landings_against_independent_counts(landed
     assert landed_world["before"] == dict.fromkeys(landed_world["before"], 0)
     assert landed_world["after"] == {r.destination_table: r.written for r in reports}
     section = census.build_table_census(
+        paid_claims_payable=0,
+        walk_incomplete=0,
         apply=True,
         snapshot=landed_world["snapshot"],
         reports=reports,
@@ -330,12 +337,15 @@ def test_the_census_balances_the_real_landings_against_independent_counts(landed
     assert section["failures"]["check1_unbalanced"] == [] and section["proven"] is True
     by_destination = {e["destination_table"]: e for e in section["entries"]}
     assert by_destination[REQUISITIONS]["refused"] == {
+        "transform_queue:requisition_submit_step_unavailable": 2,
         "transform_queue:purchase_requisition_status_unmapped": 1,
         "transform_queue:purchase_requisition_urgency_unmapped": 1,
     }
     # a destination that does not match the plain counts is caught (the check is not self-proving)
     tampered = dict(landed_world["after"], hr_attendance_requests=landed_world["after"]["hr_attendance_requests"] + 1)
     broken = census.build_table_census(
+        paid_claims_payable=0,
+        walk_incomplete=0,
         apply=True,
         snapshot=landed_world["snapshot"],
         reports=reports,
@@ -485,6 +495,8 @@ def test_the_lines_of_a_losing_invoice_are_refused_and_the_winners_lines_land(en
     assert line_report.written == 2 and line_report.refused == 2
 
     section = census.build_table_census(
+        paid_claims_payable=0,
+        walk_incomplete=0,
         apply=True,
         snapshot={f"{schema}.src_inv": 3, f"{schema}.src_line": 4},
         reports=[invoice_report, line_report],

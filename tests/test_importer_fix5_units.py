@@ -422,6 +422,8 @@ def _census_with(landed: dict[str, Any] | None, **kwargs):
 
     report = TransformReport(source_table=src, destination_table=dst, read=3, written=3, exceptions=[], source_total=3)
     return census.build_table_census(
+        paid_claims_payable=0,
+        walk_incomplete=0,
         apply=True,
         snapshot={src: 3},
         reports=[report],

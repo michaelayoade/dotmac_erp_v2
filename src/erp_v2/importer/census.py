@@ -95,6 +95,11 @@ MAP_ASSUMPTION_TABLES: Final[Mapping[str, tuple[str, str]]] = {
     # Stock history (design c0-asset-stock-design 2.2): counts landing as a computed change, supplier returns that lower
     # stock, costs estimated or capped, value released at zero quantity, receipts v1 never costed.
     "stock_movement_basis": ("public.inventory_transaction", "mod_inventory.stock_movements"),
+    # Claims (design c0-status-words 3.3): expired claims landing cancelled; approved claims with nothing left to pay
+    # (refused with the paid ones).
+    "claim_status_basis": ("public.expense_claim", "mod_expenses.expense_claims"),
+    # Journal types (design c0-status-words 7.2): recurring journals landing as standard, revaluations as adjustment.
+    "journal_kind_by_legacy": ("public.journal_entry", "mod_accounting.journal_entries"),
 }
 MINT_ASSUMPTION_TABLES: Final[Mapping[str, tuple[str, str]]] = {
     "vehicle_assets": ("public.vehicle", "mod_assets.assets"),
@@ -423,6 +428,8 @@ def build_table_census(
     stock_history_blocks: int = 0,
     stock_history_unsettled: int = 0,
     stock_balances_not_rebuilt: int = 0,
+    paid_claims_payable: int | None = None,
+    walk_incomplete: int | None = None,
 ) -> dict[str, Any]:
     """The receipt's ``table_census`` section.
 
@@ -529,6 +536,8 @@ def build_table_census(
         and not stock_history_blocks
         and not stock_history_unsettled
         and not stock_balances_not_rebuilt
+        and paid_claims_payable == 0
+        and walk_incomplete == 0
         and destination_before is not None
         and destination_after is not None
     )
@@ -573,6 +582,13 @@ def build_table_census(
             # every run (a rehearsal can rule them); passed here only for a PRODUCTION run, which they hold.
             "stock_history_needs_store_count": int(stock_history_unsettled),
             "stock_balances_not_rebuilt": int(stock_balances_not_rebuilt),
+            # Design c0-status-words 3.5: v1 paid claims (and approved claims with nothing left to pay) standing in a
+            # payable v2 state. Must be 0; None means the check could not be taken (the census then cannot prove).
+            # Like the landed-value check it is not a gate family: no ruling accepts it.
+            "paid_claims_in_payable_state": paid_claims_payable,
+            # Review M1: claims and procurement documents left short of the word the walk planned (named per row as
+            # walk_incomplete). Must be 0; None means not checked. Like the paid check, no ruling accepts it.
+            "walk_incomplete": walk_incomplete,
             "dry_run_never_proven": not apply,
         },
     }

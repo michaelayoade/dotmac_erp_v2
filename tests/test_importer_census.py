@@ -43,7 +43,7 @@ def _census(reports, **kwargs):
     kwargs.setdefault("destination_after", {DST: 3})
     # The landed-value check (importer fix 5) was taken and found nothing; its own tests are in test_importer_fix5_units
     kwargs.setdefault("landed_values", {"checked": [], "unreadable": [], "unavailable": []})
-    return census.build_table_census(reports=reports, **kwargs)
+    return census.build_table_census(paid_claims_payable=0, walk_incomplete=0, reports=reports, **kwargs)
 
 
 # --- stable codes -------------------------------------------------------------------------------------------------

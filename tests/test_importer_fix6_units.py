@@ -541,6 +541,8 @@ def _census_of(src, dst, reports, maps):
     }
     found = census.collect_assumptions(maps.assumptions(), (), snapshot)
     section = census.build_table_census(
+        paid_claims_payable=0,
+        walk_incomplete=0,
         apply=True,
         snapshot=snapshot,
         reports=list(reports.values()),

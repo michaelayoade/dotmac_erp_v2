@@ -30,16 +30,39 @@ from erp_v2.importer.unique_winner import check_rank_labels
 from erp_v2.migrate import EXPECTED_HEADS
 
 
+def filled_columns(specs: Sequence[TransformSpec]) -> set[str]:
+    """Destination columns the given specs write (source map, constants, defaults, computed, lookups, rewrites)."""
+
+    filled: set[str] = set()
+    for spec in specs:
+        for part in (spec.column_map, spec.constants, spec.defaults, spec.computed, spec.lookups, spec.fk_rewrites):
+            filled.update(part)
+    return filled
+
+
 def _fk_parents(
     dest: str,
     destination_tables: Mapping[str, Any],
     known_dests: set[str],
+    filled: set[str] | None = None,
 ) -> set[str]:
+    """Parent tables of ``dest`` that its specs must wait for.
+
+    ``filled`` (B-1): when given, a foreign key none of whose local columns the importer fills never makes the child
+    wait for its parent (claims -> expense_requests, orders -> bid_evaluations: the link column stays empty). A link
+    that IS filled still waits, so a missing parent keeps refusing the child by name.
+    """
+
     table = destination_tables.get(dest)
     if table is None:
         return set()
     parents: set[str] = set()
     for fk in table.foreign_keys:
+        if filled is not None:
+            # tenant_id is part of every composite key and is supplied by the run: judge the link by its other columns
+            link = [col.name for col in fk.constraint.columns if col.name != "tenant_id"]
+            if link and not any(name in filled for name in link):
+                continue
         parent = fk.column.table
         key = f"{parent.schema}.{parent.name}" if parent.schema else parent.name
         if key in known_dests and key != dest:
@@ -67,13 +90,15 @@ def partition_parent_blocked(
     all_dests = {s.destination_table for s in all_specs}
     runnable_dests = {s.destination_table for s in runnable if s.source_row_refusal is None}
     map_parents: dict[str, set[str]] = {}
+    filled_by_dest: dict[str, set[str]] = {}
     for spec in runnable:
         map_parents.setdefault(spec.destination_table, set()).update(destination_dependencies((spec,)) & all_dests)
+        filled_by_dest.setdefault(spec.destination_table, set()).update(filled_columns((spec,)))
     changed = True
     while changed:
         changed = False
         for dest in sorted(runnable_dests):
-            parents = _fk_parents(dest, destination_tables, all_dests) | map_parents[dest]
+            parents = _fk_parents(dest, destination_tables, all_dests, filled_by_dest[dest]) | map_parents[dest]
             if parents - runnable_dests:
                 runnable_dests.discard(dest)
                 changed = True

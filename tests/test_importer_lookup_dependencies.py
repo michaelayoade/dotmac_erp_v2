@@ -47,9 +47,17 @@ def test_real_pairings_import_items_before_first_cached_unit_lookup(item_ref):
         src.execute(sa.text("CREATE TABLE public.item (id TEXT, base_uom TEXT)"))
         src.execute(sa.text("INSERT INTO public.item VALUES ('item-1', 'kg')"))
         # No source unit column: inventory base_uom is the declared authority.
-        src.execute(sa.text("CREATE TABLE public.purchase_order_line (id TEXT, item_ref TEXT)"))
         src.execute(
-            sa.text("INSERT INTO public.purchase_order_line VALUES ('line-1', :item_ref)"), {"item_ref": item_ref}
+            sa.text(
+                "CREATE TABLE public.purchase_order_line (id TEXT, item_ref TEXT, po_id TEXT, quantity_ordered TEXT, "
+                "quantity_received TEXT)"
+            )
+        )
+        # the order pairing's line rewrite (order_not_landed) reads the orders: none here
+        src.execute(sa.text("CREATE TABLE public.purchase_order (po_id TEXT, status TEXT)"))
+        src.execute(
+            sa.text("INSERT INTO public.purchase_order_line (id, item_ref) VALUES ('line-1', :item_ref)"),
+            {"item_ref": item_ref},
         )
         metadata = sa.MetaData()
         items = sa.Table(
@@ -72,7 +80,9 @@ def test_real_pairings_import_items_before_first_cached_unit_lookup(item_ref):
         tables = {ITEMS: items, LINES: lines}
         pairings = tuple(next(p for p in ALL_WAVE_PAIRINGS if p.destination == name) for name in (LINES, ITEMS))
         specs, generated = build_specs(
-            pairings, {"public.item": ("id", "base_uom"), "public.purchase_order_line": ("id", "item_ref")}, tables
+            pairings,
+            {"public.item": ("id", "base_uom"), "public.purchase_order_line": ("id", "item_ref", "po_id")},
+            tables,
         )
         assert not generated and all(spec.executable for spec in specs)
         ordered = order_specs(specs, tables)
@@ -80,7 +90,7 @@ def test_real_pairings_import_items_before_first_cached_unit_lookup(item_ref):
         maps = EnrolmentMaps(src, dst)
         receipt = run_import(src, dst, ordered, enrolment=maps)
         # the items pairing also declares the closed costing map (importer fix 5); it builds without rows to read
-        assert receipt.enrolment_maps == {"inventory_item": 1, "item_costing_method_by_legacy": 6}
+        assert receipt.enrolment_maps == {"inventory_item": 1, "item_costing_method_by_legacy": 6, "order_landed": 0}
         assert maps.get("inventory_item") == {"item-1": {"base_uom": "kg"}}
         assert receipt.reports[0].written == 1
         if item_ref == "item-1":
@@ -104,6 +114,7 @@ def test_blocked_map_producer_blocks_consumers_and_fk_descendants():
         "children", metadata, sa.Column("line_id", sa.String, sa.ForeignKey(f"{LINES}.id")), schema="mod_procurement"
     )
     producer, consumer, child = _spec(ITEMS), _spec(LINES, lookup=True), _spec("mod_procurement.children")
+    child = replace(child, column_map={"id": "id", "line_id": "line_id"})  # the link is filled (B-1)
     all_specs = (child, consumer, producer)
     tables = {LINES: lines, child.destination_table: children}
     assert partition_parent_blocked(all_specs, (child, consumer), tables) == ((), (child, consumer))

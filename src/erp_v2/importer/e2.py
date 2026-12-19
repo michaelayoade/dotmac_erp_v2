@@ -98,7 +98,11 @@ E2_PAIRINGS: Final[tuple[Pairing, ...]] = (
         "public.appraisal_appeal",
         note="mediation/committee detail collapses into status+notes at rehearsal",
     ),
-    Pairing("hr_appraisal_outcome_actions", "public.appraisal_outcome_action"),
+    Pairing(
+        "hr_appraisal_outcome_actions",
+        "public.appraisal_outcome_action",
+        fk_rewrites={"status": "outcome_action_status_by_legacy"},
+    ),
     # discipline slice
     Pairing(
         "hr_disciplinary_cases",
@@ -110,7 +114,7 @@ E2_PAIRINGS: Final[tuple[Pairing, ...]] = (
     ),
     Pairing("hr_case_responses", "public.case_response"),
     Pairing("hr_case_witnesses", "public.case_witness"),
-    Pairing("hr_case_actions", "public.case_action"),
+    Pairing("hr_case_actions", "public.case_action", fk_rewrites={"action_type": "case_action_type_by_legacy"}),
     Pairing(
         "hr_case_documents",
         "public.case_document",
@@ -122,6 +126,7 @@ E2_PAIRINGS: Final[tuple[Pairing, ...]] = (
         "hr_grievances",
         "public.grievance",
         renames={"number": "grievance_number"},
+        fk_rewrites={"severity": "grievance_severity_by_legacy"},
     ),
     # recruitment slice
     Pairing(
@@ -156,6 +161,7 @@ E2_PAIRINGS: Final[tuple[Pairing, ...]] = (
         "hr_checklist_templates",
         "public.checklist_template",
         renames={"code": "template_code", "name": "template_name"},
+        fk_rewrites={"template_type": "checklist_template_type_by_legacy"},
     ),
     Pairing(
         "hr_checklist_template_items",
@@ -179,7 +185,7 @@ E2_PAIRINGS: Final[tuple[Pairing, ...]] = (
         "hr_employee_separations",
         "public.employee_separation",
         renames={"exit_interview_notes": "exit_interview"},
-        fk_rewrites={"status": "legacy_lowercase_status"},
+        fk_rewrites={"status": "legacy_lowercase_status", "separation_type": "separation_type_by_legacy"},
     ),
     Pairing("hr_clearance_items", "public.clearance_item"),
     Pairing(
@@ -206,6 +212,7 @@ E2_PAIRINGS: Final[tuple[Pairing, ...]] = (
         "hr_training_programs",
         "public.training_program",
         renames={"code": "program_code", "name": "program_name"},
+        fk_rewrites={"status": "training_program_status_by_legacy"},
     ),
     Pairing(
         "hr_training_events",
@@ -217,6 +224,7 @@ E2_PAIRINGS: Final[tuple[Pairing, ...]] = (
         "hr_qualifications",
         "public.employee_qualification",
         renames={"name": "qualification_name", "document_file_id": "document_id"},
+        fk_rewrites={"qualification_type": "qualification_type_by_legacy"},
         lookups={"is_verified": ("qualification_basis", "id", "is_verified")},
         note="importer small fixes 7: a qualification HR deleted in v1 (is_active false; v2 has no such column) is a "
         "named refusal, qualification_deleted_in_v1, through the qualification_basis map, which carries is_verified "
@@ -257,6 +265,7 @@ FLEET_PAIRINGS: Final[tuple[Pairing, ...]] = (
         "fleet_incidents",
         "public.vehicle_incident",
         renames={"profile_id": "vehicle_id"},
+        fk_rewrites={"incident_type": "incident_type_by_legacy"},
         lookups={"severity": ("vehicle_incident_basis", "id", "severity")},
         note="importer small fixes 7: an incident deleted in v1 (is_active false; v2 has no such column) is a named "
         "refusal, incident_deleted_in_v1, through the vehicle_incident_basis map, which carries severity unchanged; "
@@ -266,7 +275,7 @@ FLEET_PAIRINGS: Final[tuple[Pairing, ...]] = (
         "fleet_maintenance_records",
         "public.maintenance_record",
         renames={"profile_id": "vehicle_id"},
-        fk_rewrites={"status": "maintenance_status_by_legacy"},
+        fk_rewrites={"status": "maintenance_status_by_legacy", "maintenance_type": "maintenance_type_by_legacy"},
     ),
     Pairing(
         "fleet_vehicle_documents",
@@ -279,7 +288,12 @@ FLEET_PAIRINGS: Final[tuple[Pairing, ...]] = (
 )
 
 PUBLIC_SECTOR_PAIRINGS: Final[tuple[Pairing, ...]] = (
-    Pairing("ps_funds", "public.fund", renames={"code": "fund_code", "name": "fund_name"}),
+    Pairing(
+        "ps_funds",
+        "public.fund",
+        renames={"code": "fund_code", "name": "fund_name"},
+        fk_rewrites={"status": "fund_status_by_legacy", "fund_type": "fund_type_by_legacy"},
+    ),
     Pairing(
         "ps_appropriations",
         "public.appropriation",
@@ -289,11 +303,13 @@ PUBLIC_SECTOR_PAIRINGS: Final[tuple[Pairing, ...]] = (
             "fiscal_year_ref": "fiscal_year_id",
             "account_ref": "account_id",
         },
+        fk_rewrites={"appropriation_type": "appropriation_type_by_legacy"},
     ),
     Pairing(
         "ps_commitments",
         "public.commitment",
         renames={"number": "commitment_number"},
+        fk_rewrites={"commitment_type": "commitment_type_by_legacy"},
         note="journal refs and allotment/dimension detail are rehearsal residue",
     ),
     Pairing("ps_commitment_lines", "public.commitment_line", renames={"account_ref": "account_id"}),
@@ -315,6 +331,7 @@ LEASE_PAIRINGS: Final[tuple[Pairing, ...]] = (
             "lessor_ref": "lessor_supplier_id",
             "discount_rate": "discount_rate_used",
         },
+        fk_rewrites={"classification": "lease_classification_by_legacy"},
         note="options/index-linkage terms are enrolment residue; schedules regenerate and reconcile",
     ),
     Pairing(

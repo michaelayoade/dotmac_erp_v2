@@ -48,10 +48,11 @@ from uuid import UUID
 
 import sqlalchemy as sa
 
+from erp_v2.importer import claims, draft_first
 from erp_v2.importer.executor import RowException
 from erp_v2.importer.history_cutoff import REFUSAL_REQUIRED, HistoryCutoffRefused, bind, not_landed_predicate
 from erp_v2.importer.ledger_complete import NO_MODULE_STATUS_REASON
-from erp_v2.importer.receipt_detail import safe_detail
+from erp_v2.importer.receipt_detail import TRIGGER_REFUSAL_REASON, is_trigger_refusal, safe_detail
 from erp_v2.importer.spec import TransformSpec
 from erp_v2.importer.unique_winner import superseded_keys
 
@@ -85,6 +86,18 @@ _LIFECYCLES: dict[str, dict[str, tuple[str, ...] | None]] = {
         "REJECTED": None,
     },
 }
+
+# Claims (design c0-status-words 3.3): the path is keyed by the v2 word the per-claim map chose, not by the v1 word
+# (the map also reads amounts and origin), and the walk starts from the lower-case initial word.
+_LIFECYCLES["mod_expenses.expense_claims"] = dict(claims.PATHS)
+_INITIAL_STATUS: dict[str, str] = {
+    "mod_accounting.fiscal_periods": "FUTURE",
+    "mod_expenses.expense_claims": claims.INITIAL,
+}
+# Procurement documents (design B-2): land draft, get their lines, then one step to the word the closed map chose.
+for _family in draft_first.FAMILIES.values():
+    _LIFECYCLES[_family.destination] = draft_first.DirectPaths()
+    _INITIAL_STATUS[_family.destination] = draft_first.INITIAL
 
 # Extra SET clause applied on the journal DRAFT->POSTED step.
 # Source = legacy journal ID (UUIDs are preserved, so `id` IS the
@@ -127,6 +140,9 @@ class VoidGovernance:
         return f"{MIGRATION_APPROVER_PREFIX}{self.migration_actor}"
 
 
+WALK_INCOMPLETE_REASON = "walk_incomplete"
+
+
 @dataclass
 class TransitionOutcome:
     destination_table: str
@@ -139,6 +155,45 @@ class TransitionOutcome:
     # flags only, never the stamp values.
     void_stamp_evidence: list[dict[str, Any]] = field(default_factory=list)
     exceptions: list[RowException] = field(default_factory=list)
+    # Claims and draft-first documents found short of their planned word after the walk (None: not checked, a dry run).
+    walk_incomplete: int | None = None
+
+
+def _norm_id(value: Any) -> str:
+    return str(value).replace("-", "").lower()
+
+
+def _verify_walk(dest: sa.Connection, spec: TransformSpec, plan: dict[Any, str], outcome: TransitionOutcome) -> None:
+    """Compare v2's words with the plan (review M1). An update that changes no row and raises nothing (a trigger that
+    skips it) leaves a document in draft with nothing in the report: name every such row ``walk_incomplete``. A planned
+    row absent from v2 was refused by name at landing and is not named twice."""
+
+    wanted = {_norm_id(key): word for key, word in plan.items()}
+    named = {_norm_id(e.source_key) for e in outcome.exceptions}
+    ids = list(plan)
+    short = 0
+    for start in range(0, len(ids), 10000):
+        rows = dest.execute(
+            sa.text(f"SELECT id, CAST(status AS text) FROM {spec.destination_table} WHERE id IN :ids").bindparams(  # noqa: S608
+                sa.bindparam("ids", expanding=True)
+            ),
+            {"ids": ids[start : start + 10000]},
+        ).all()
+        for row_id, word in rows:
+            key = _norm_id(row_id)
+            if key in named or wanted.get(key) in (None, word):
+                continue
+            short += 1
+            named.add(key)
+            outcome.exceptions.append(
+                RowException(
+                    source_table=spec.source_table,
+                    source_key=str(row_id),
+                    column="status",
+                    reason=WALK_INCOMPLETE_REASON,
+                )
+            )
+    outcome.walk_incomplete = short
 
 
 def _update_batch(
@@ -155,7 +210,19 @@ def _update_batch(
         with dest.begin_nested():
             result = dest.execute(sql, rows)
         return int(result.rowcount or 0)
-    except (sa.exc.IntegrityError, sa.exc.DataError) as exc:
+    except (sa.exc.IntegrityError, sa.exc.DataError, sa.exc.ProgrammingError) as exc:
+        if isinstance(exc, sa.exc.ProgrammingError) and not is_trigger_refusal(exc):
+            raise  # B-3: only a trigger's own refusal (P0001) is a refused row; any other fault stops the run
+        if len(rows) == 1 and is_trigger_refusal(exc):
+            outcome.exceptions.append(
+                RowException(
+                    source_table=spec.source_table,
+                    source_key=str(rows[0]["row_id"]),
+                    column="status",
+                    reason=f"transition to {target_status} refused: {TRIGGER_REFUSAL_REASON}",
+                )
+            )
+            return 0
         if len(rows) == 1:
             outcome.exceptions.append(
                 RowException(
@@ -393,19 +460,32 @@ def _run_family(
         cutoff_where = " WHERE NOT " + not_landed_predicate(
             spec.history_cutoff, spec.source_table, id_source, spec.column_map.get("journal_id")
         )
-    select_sql = (
+    select_sql: sa.TextClause | None = (
         bind(f"SELECT {id_source}, status FROM {spec.source_table}{cutoff_where}", history_cutoff)  # noqa: S608
         if cutoff_where and history_cutoff is not None
         else sa.text(f"SELECT {id_source}, status FROM {spec.source_table}")  # noqa: S608
     )
     by_status: dict[str, list[Any]] = {}
+    plan: dict[Any, str] | None = None
+    if spec.destination_table == claims.CLAIM_TABLE:
+        # Claims are grouped by the word the per-claim map chose; refused claims never landed and are not walked.
+        plan = claims.final_statuses(source)
+        select_sql = None
+    elif spec.destination_table in draft_first.FAMILIES:
+        # Same for procurement documents: the closed map decides, and a refused document is not walked.
+        plan = draft_first.final_statuses(source, draft_first.FAMILIES[spec.destination_table])
+        select_sql = None
+    if plan is not None:
+        for doc_id, final in plan.items():
+            by_status.setdefault(final, []).append(doc_id)
     # A loser of a declared unique winner was refused at the executor ("duplicate_key_superseded:..."): it was never
     # imported, so it has no status to walk and must not get a second, false "row imported" exception.
     superseded = superseded_keys(source, spec, id_source) if spec.unique_winner is not None else frozenset()
-    for row in source.execute(select_sql).mappings():
-        if superseded and str(row[id_source]) in superseded:
-            continue
-        by_status.setdefault(str(row["status"]), []).append(row[id_source])
+    if select_sql is not None:
+        for row in source.execute(select_sql).mappings():
+            if superseded and str(row[id_source]) in superseded:
+                continue
+            by_status.setdefault(str(row["status"]), []).append(row[id_source])
 
     # Journal REVERSED rows: the module trigger only accepts the
     # POSTED -> REVERSED update when reversal_journal_id changes
@@ -553,7 +633,7 @@ def _run_family(
             from_status = (
                 path[path.index(target) - 1]
                 if path.index(target) > 0
-                else ("FUTURE" if spec.destination_table == "mod_accounting.fiscal_periods" else "DRAFT")
+                else _INITIAL_STATUS.get(spec.destination_table, "DRAFT")
             )
             moved = 0
             for start in range(0, len(moving), _BATCH):
@@ -595,6 +675,8 @@ def _run_family(
                         .all()
                     )
                 moving = still
+    if plan is not None and not dry_run:
+        _verify_walk(dest, spec, plan, outcome)
     return outcome
 
 
@@ -650,6 +732,8 @@ def run_transitions(
         "mod_accounting.fiscal_periods",
         "mod_accounting.journal_entries",
         "mod_payables.supplier_invoices",
+        claims.CLAIM_TABLE,
+        *draft_first.FAMILIES,
     ):
         spec = by_dest.get(dest_table)
         if spec is None:

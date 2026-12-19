@@ -117,15 +117,56 @@ CASE_SEVERITY_REFUSED: Final[tuple[str, ...]] = ()
 # --- procurement, fleet, attendance (section 1.3) -----------------------------------------------------------------
 
 # v1 RequisitionStatus -> procurement_requisition_status. CONVERTED is refused: v2 `sourced` is not the same fact.
+# SUBMITTED and BUDGET_VERIFIED are refused by name until the importer runs Starter's submit step: a requisition landed
+# there has no content digest, so procurement then refuses its budget step, approval and rejection (review M5).
 REQUISITION_STATUS_MAPPED: Final[Mapping[str, str]] = {
     "DRAFT": "draft",
-    "SUBMITTED": "submitted",
-    "BUDGET_VERIFIED": "budget_verified",
     "APPROVED": "approved",
     "REJECTED": "rejected",
     "CANCELLED": "cancelled",
 }
-REQUISITION_STATUS_REFUSED: Final = ("CONVERTED",)
+REQUISITION_SUBMIT_STEP: Final = "requisition_submit_step_unavailable"
+REQUISITION_SUBMIT_STEP_WORDS: Final = ("SUBMITTED", "BUDGET_VERIFIED")
+REQUISITION_STATUS_REFUSED: Final = ("CONVERTED", *REQUISITION_SUBMIT_STEP_WORDS)
+
+# v1 RFQStatus -> sourcing_events.status (procurement_sourcing_status): the same words, lower case (design 5).
+RFQ_STATUS_MAPPED: Final[Mapping[str, str]] = {
+    "DRAFT": "draft",
+    "PUBLISHED": "published",
+    "CLOSED": "closed",
+    "EVALUATED": "evaluated",
+    "AWARDED": "awarded",
+    "CANCELLED": "cancelled",
+}
+# v1 ProcurementMethod -> sourcing_events.method (procurement_sourcing_method): the same words, lower case.
+RFQ_METHOD_MAPPED: Final[Mapping[str, str]] = {
+    "DIRECT": "direct",
+    "SELECTIVE": "selective",
+    "OPEN_COMPETITIVE": "open_competitive",
+}
+# v1 QuotationResponseStatus -> bid_submissions.status (procurement_bid_status).
+QUOTATION_STATUS_MAPPED: Final[Mapping[str, str]] = {
+    "RECEIVED": "submitted",
+    "UNDER_EVALUATION": "under_evaluation",
+    "ACCEPTED": "selected",
+    "REJECTED": "rejected",
+}
+# v1 EvaluationStatus -> bid_evaluations.status (procurement_evaluation_status). v2 only holds finished evaluations, so
+# DRAFT and IN_PROGRESS are refused by their own name, `evaluation_not_finished`.
+EVALUATION_STATUS_MAPPED: Final[Mapping[str, str]] = {"COMPLETED": "completed", "APPROVED": "approved"}
+EVALUATION_NOT_FINISHED: Final = "evaluation_not_finished"
+EVALUATION_NOT_FINISHED_WORDS: Final = ("DRAFT", "IN_PROGRESS")
+# v1 DisposalType -> asset_disposals.method (ck_asset_disposals_method): lower case, SCRAPPING -> scrap and
+# INSURANCE_CLAIM -> insurance (design 6).
+DISPOSAL_METHOD_MAPPED: Final[Mapping[str, str]] = {
+    "SALE": "sale",
+    "SCRAPPING": "scrap",
+    "DONATION": "donation",
+    "THEFT": "theft",
+    "INSURANCE_CLAIM": "insurance",
+    "TRADE_IN": "trade_in",
+    "TRANSFER": "transfer",
+}
 
 # v1 UrgencyLevel; purchase_requisitions.urgency is free text in v2 whose default is "normal".
 REQUISITION_URGENCY_MAPPED: Final[Mapping[str, str]] = {
@@ -343,6 +384,100 @@ ACTIVE_RETIRED_MAPPED: Final[Mapping[Any, str]] = {True: "active", False: "retir
 PAY_CATALOGUE_ACTIVE_MAPPED: Final[Mapping[Any, str]] = {True: "active", False: "retired", None: "retired"}
 
 # Maps whose NULL is not an error (see ASSET_EVENT_STATE_MAPPED).
+# --- journal types, bank words and plain lower-case maps (design c0-status-words 7.1, 7.2, PR 4) -----------------
+# v1 JournalType -> journal_entries.kind (ck: STANDARD, ADJUSTMENT, CLOSING, OPENING, REVERSAL). RECURRING lands as
+# STANDARD and REVALUATION as ADJUSTMENT (the amounts do not change; each is counted by name, see journal_kinds.py);
+# INTERCOMPANY and CONSOLIDATION have no v2 kind and stay refused.
+JOURNAL_KIND_MAPPED: Final[Mapping[str, str]] = {
+    "STANDARD": "STANDARD",
+    "ADJUSTMENT": "ADJUSTMENT",
+    "CLOSING": "CLOSING",
+    "OPENING": "OPENING",
+    "REVERSAL": "REVERSAL",
+    "RECURRING": "STANDARD",
+    "REVALUATION": "ADJUSTMENT",
+}
+JOURNAL_KIND_REFUSED: Final = ("INTERCOMPANY", "CONSOLIDATION")
+# v1 BankAccountStatus is lower case already; v2 has no `inactive` (ck_bank_accounts_status): refused by name.
+BANK_ACCOUNT_STATUS_MAPPED: Final[Mapping[str, str]] = {
+    "active": "active",
+    "suspended": "suspended",
+    "closed": "closed",
+}
+BANK_ACCOUNT_STATUS_REFUSED: Final = ("inactive",)
+# v1 BankStatementStatus is lower case already; v2 has no `processing` (ck_bank_statements_status): refused by name.
+BANK_STATEMENT_STATUS_MAPPED: Final[Mapping[str, str]] = {
+    "imported": "imported",
+    "reconciled": "reconciled",
+    "closed": "closed",
+}
+BANK_STATEMENT_STATUS_REFUSED: Final = ("processing",)
+# Upper case beside v2's lower case; nothing reads it (design 7.1: cosmetic).
+OUTCOME_ACTION_STATUS_MAPPED: Final[Mapping[str, str]] = {
+    "PENDING": "pending",
+    "COMPLETED": "completed",
+    "CANCELLED": "cancelled",
+}
+TRAINING_PROGRAM_STATUS_MAPPED: Final[Mapping[str, str]] = {
+    "DRAFT": "draft",
+    "ACTIVE": "active",
+    "ARCHIVED": "archived",
+}
+FUND_STATUS_MAPPED: Final[Mapping[str, str]] = {"ACTIVE": "active", "FROZEN": "frozen", "CLOSED": "closed"}
+GRIEVANCE_SEVERITY_MAPPED: Final[Mapping[str, str]] = {
+    "LOW": "low",
+    "MEDIUM": "medium",
+    "HIGH": "high",
+    "CRITICAL": "critical",
+}
+
+
+# Type words (design 7.2 and review M9): v1 writes capitals, v2 reads lower case. Each map is closed on v1's own enum:
+# every word is that word in lower case, anything else (an unknown word, NULL, a lower-case or padded word) is refused.
+def _lower_case(*words: str) -> Mapping[str, str]:
+    return {word: word.lower() for word in words}
+
+
+CASE_ACTION_TYPE_MAPPED: Final = _lower_case(
+    "VERBAL_WARNING",
+    "WRITTEN_WARNING",
+    "FINAL_WARNING",
+    "SUSPENSION_PAID",
+    "SUSPENSION_UNPAID",
+    "DEMOTION",
+    "SALARY_REDUCTION",
+    "TRANSFER",
+    "MANDATORY_TRAINING",
+    "PROBATION",
+    "TERMINATION",
+    "NO_ACTION",
+    "EXONERATED",
+)
+SEPARATION_TYPE_MAPPED: Final = _lower_case(
+    "RESIGNATION", "TERMINATION", "RETIREMENT", "REDUNDANCY", "CONTRACT_END", "DEATH", "OTHER"
+)
+QUALIFICATION_TYPE_MAPPED: Final = _lower_case(
+    "HIGH_SCHOOL",
+    "DIPLOMA",
+    "ASSOCIATE",
+    "BACHELORS",
+    "MASTERS",
+    "DOCTORATE",
+    "PROFESSIONAL",
+    "CERTIFICATION",
+    "OTHER",
+)
+INCIDENT_TYPE_MAPPED: Final = _lower_case("ACCIDENT", "THEFT", "VANDALISM", "BREAKDOWN", "TRAFFIC_VIOLATION", "OTHER")
+MAINTENANCE_TYPE_MAPPED: Final = _lower_case(
+    "PREVENTIVE", "CORRECTIVE", "INSPECTION", "TIRE", "BODY", "ACCIDENT_REPAIR"
+)
+FUND_TYPE_MAPPED: Final = _lower_case("GENERAL", "CAPITAL", "SPECIAL", "DONOR", "TRUST", "REVOLVING", "CONSOLIDATED")
+APPROPRIATION_TYPE_MAPPED: Final = _lower_case("ORIGINAL", "SUPPLEMENTARY", "VIREMENT_IN", "VIREMENT_OUT", "REDUCTION")
+COMMITMENT_TYPE_MAPPED: Final = _lower_case("PURCHASE_ORDER", "CONTRACT", "PAYROLL", "OTHER")
+# v2 allows only onboarding and separation (ck on hr_checklist_templates.template_type)
+CHECKLIST_TEMPLATE_TYPE_MAPPED: Final = _lower_case("ONBOARDING", "SEPARATION")
+LEASE_CLASSIFICATION_MAPPED: Final = _lower_case("FINANCE", "OPERATING", "SHORT_TERM", "LOW_VALUE")
+
 NULL_PASSES: Final = frozenset({"asset_event_state_by_legacy", "asset_condition_by_legacy"})
 
 # map name (as declared in a pairing's fk_rewrites) -> (refusal reason, mapped labels, ruled-out labels)
@@ -361,6 +496,40 @@ STATUS_MAP_SPECS: Final[Mapping[str, tuple[str, Mapping[Any, str], tuple[Any, ..
         REQUISITION_STATUS_MAPPED,
         REQUISITION_STATUS_REFUSED,
     ),
+    "rfq_status_by_legacy": ("sourcing_event_status_unmapped", RFQ_STATUS_MAPPED, ()),
+    "rfq_method_by_legacy": ("sourcing_event_method_unmapped", RFQ_METHOD_MAPPED, ()),
+    "quotation_status_by_legacy": ("bid_submission_status_unmapped", QUOTATION_STATUS_MAPPED, ()),
+    "evaluation_status_by_legacy": (
+        "bid_evaluation_status_unmapped",
+        EVALUATION_STATUS_MAPPED,
+        EVALUATION_NOT_FINISHED_WORDS,
+    ),
+    "asset_disposal_method_by_legacy": ("asset_disposal_method_unmapped", DISPOSAL_METHOD_MAPPED, ()),
+    "case_action_type_by_legacy": ("case_action_type_unmapped", CASE_ACTION_TYPE_MAPPED, ()),
+    "separation_type_by_legacy": ("employee_separation_type_unmapped", SEPARATION_TYPE_MAPPED, ()),
+    "qualification_type_by_legacy": ("qualification_type_unmapped", QUALIFICATION_TYPE_MAPPED, ()),
+    "incident_type_by_legacy": ("vehicle_incident_type_unmapped", INCIDENT_TYPE_MAPPED, ()),
+    "maintenance_type_by_legacy": ("maintenance_record_type_unmapped", MAINTENANCE_TYPE_MAPPED, ()),
+    "fund_type_by_legacy": ("fund_type_unmapped", FUND_TYPE_MAPPED, ()),
+    "appropriation_type_by_legacy": ("appropriation_type_unmapped", APPROPRIATION_TYPE_MAPPED, ()),
+    "commitment_type_by_legacy": ("commitment_type_unmapped", COMMITMENT_TYPE_MAPPED, ()),
+    "checklist_template_type_by_legacy": ("checklist_template_type_unmapped", CHECKLIST_TEMPLATE_TYPE_MAPPED, ()),
+    "lease_classification_by_legacy": ("lease_classification_unmapped", LEASE_CLASSIFICATION_MAPPED, ()),
+    "journal_kind_by_legacy": ("journal_entry_kind_unmapped", JOURNAL_KIND_MAPPED, JOURNAL_KIND_REFUSED),
+    "bank_account_status_by_legacy": (
+        "bank_account_status_unmapped",
+        BANK_ACCOUNT_STATUS_MAPPED,
+        BANK_ACCOUNT_STATUS_REFUSED,
+    ),
+    "bank_statement_status_by_legacy": (
+        "bank_statement_status_unmapped",
+        BANK_STATEMENT_STATUS_MAPPED,
+        BANK_STATEMENT_STATUS_REFUSED,
+    ),
+    "outcome_action_status_by_legacy": ("outcome_action_status_unmapped", OUTCOME_ACTION_STATUS_MAPPED, ()),
+    "training_program_status_by_legacy": ("training_program_status_unmapped", TRAINING_PROGRAM_STATUS_MAPPED, ()),
+    "fund_status_by_legacy": ("fund_status_unmapped", FUND_STATUS_MAPPED, ()),
+    "grievance_severity_by_legacy": ("grievance_severity_unmapped", GRIEVANCE_SEVERITY_MAPPED, ()),
     "requisition_urgency_by_legacy": ("purchase_requisition_urgency_unmapped", REQUISITION_URGENCY_MAPPED, ()),
     "maintenance_status_by_legacy": ("maintenance_record_status_unmapped", MAINTENANCE_MAPPED, ()),
     "attendance_request_status_by_legacy": (
@@ -412,7 +581,14 @@ def status_map(name: str) -> dict[Any, Any]:
     """The closed total map registered under ``name`` (a fresh dict per call)."""
 
     reason, mapped, refused = STATUS_MAP_SPECS[name]
-    return build_map(reason, mapped, refused, null_ok=name in NULL_PASSES)
+    result = build_map(reason, mapped, refused, null_ok=name in NULL_PASSES)
+    if name == "requisition_status_by_legacy":
+        for word in REQUISITION_SUBMIT_STEP_WORDS:  # waiting for approval needs the submit step: its own name
+            result[word] = {REFUSAL_KEY: REQUISITION_SUBMIT_STEP}
+    if name == "evaluation_status_by_legacy":
+        for word in EVALUATION_NOT_FINISHED_WORDS:  # a v1 evaluation that is not finished has its own name
+            result[word] = {REFUSAL_KEY: EVALUATION_NOT_FINISHED}
+    return result
 
 
 __all__ = [

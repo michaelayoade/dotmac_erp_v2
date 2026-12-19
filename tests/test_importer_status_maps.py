@@ -91,6 +91,12 @@ V1_LABELS = {
 }
 
 
+# closed maps whose answer is read through the per-document draft-first basis, not as a rewrite map of a pairing
+DRAFT_FIRST_STATUS_MAPS = frozenset(
+    {"requisition_status_by_legacy", "rfq_status_by_legacy", "quotation_status_by_legacy"}
+)
+
+
 def _labels(name: str) -> tuple[set[str], set[str]]:
     _reason, mapped, refused = sm.STATUS_MAP_SPECS[name]
     return set(mapped), set(refused)
@@ -117,6 +123,8 @@ def test_every_v1_label_is_mapped_or_a_named_refusal(name) -> None:
         entry = built[label]
         if label in mapped:
             assert entry == sm.STATUS_MAP_SPECS[name][1][label]
+        elif name == "requisition_status_by_legacy" and label in sm.REQUISITION_SUBMIT_STEP_WORDS:
+            assert entry == {sm.REFUSAL_KEY: sm.REQUISITION_SUBMIT_STEP}  # its own name (review M5)
         else:
             assert entry == {sm.REFUSAL_KEY: reason}
     # NULL and any unlisted label are refused by name, never passed through
@@ -134,7 +142,8 @@ def test_ruled_out_labels() -> None:
     assert _labels("applicant_status_by_legacy")[1] == {"SELECTED", "OFFER_ACCEPTED"}
     assert _labels("interview_status_by_legacy")[1] == {"IN_PROGRESS"}
     assert _labels("offer_status_by_legacy")[1] == {"PENDING_APPROVAL", "APPROVED"}
-    assert _labels("requisition_status_by_legacy")[1] == {"CONVERTED"}
+    # SUBMITTED and BUDGET_VERIFIED wait for approval: they need Starter's submit step (review M5)
+    assert _labels("requisition_status_by_legacy")[1] == {"CONVERTED", "SUBMITTED", "BUDGET_VERIFIED"}
     # e2_0042 widens ck_hr_cases_severity (ruling M1): MODERATE is mapped, never rewritten to minor or major
     assert _labels("case_severity_by_legacy")[1] == set()
     assert sm.CASE_SEVERITY_MAPPED["MODERATE"] == "moderate"
@@ -196,6 +205,10 @@ def test_requisition_values_are_starter_statuses() -> None:
 
 def test_builders_are_registered_and_return_the_closed_maps() -> None:
     for name in sm.STATUS_MAP_SPECS:
+        if name in DRAFT_FIRST_STATUS_MAPS:
+            # read only through the draft-first basis of the document (importer/draft_first.py), never as a rewrite
+            assert name not in MAP_BUILDERS
+            continue
         assert MAP_BUILDERS[name](None, None) == sm.status_map(name)
 
 
@@ -243,11 +256,13 @@ def test_pairings_declare_the_ruled_maps() -> None:
     cases = _pairing("hr_disciplinary_cases")
     assert cases.fk_rewrites == {"status": "case_status_by_legacy", "severity": "case_severity_by_legacy"}
     assert _pairing("hr_attendance_requests").fk_rewrites == {"status": "attendance_request_status_by_legacy"}
-    assert _pairing("fleet_maintenance_records").fk_rewrites == {"status": "maintenance_status_by_legacy"}
-    assert _pairing("mod_procurement.purchase_requisitions").fk_rewrites == {
-        "status": "requisition_status_by_legacy",
-        "urgency": "requisition_urgency_by_legacy",
+    assert _pairing("fleet_maintenance_records").fk_rewrites == {
+        "status": "maintenance_status_by_legacy",
+        "maintenance_type": "maintenance_type_by_legacy",
     }
+    requisitions = _pairing("mod_procurement.purchase_requisitions")
+    assert requisitions.fk_rewrites == {"urgency": "requisition_urgency_by_legacy"}
+    assert requisitions.lookups == {"status": ("requisition_basis", "id", "status")}  # draft first (design B-2)
 
 
 def _land(labels, name="applicant_status_by_legacy"):

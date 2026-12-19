@@ -466,11 +466,13 @@ def test_partition_parent_blocked_skips_children_of_unrun_parents() -> None:
     tables = {"mod.parents": parents, "mod.children": children, "mod.free": free}
 
     def _spec(dst: str):
+        # the children spec fills its link column, as a real pairing does (an unfilled link no longer blocks: B-1)
         return build_spec(
             source_table=dst,
             destination_table=dst,
-            source_columns=("id",),
-            destination_columns=(DestinationColumn("id", nullable=False, has_default=False),),
+            source_columns=("id", "parent_id") if dst == "mod.children" else ("id",),
+            destination_columns=(DestinationColumn("id", nullable=False, has_default=False),)
+            + ((DestinationColumn("parent_id", nullable=True, has_default=False),) if dst == "mod.children" else ()),
         )
 
     all_specs = (_spec("mod.parents"), _spec("mod.children"), _spec("mod.free"))
