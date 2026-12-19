@@ -165,13 +165,16 @@ WAVE2_PAIRINGS: Final[tuple[Pairing, ...]] = (
         "public.salary_component",
         renames={
             "name": "component_name",
-            "kind": "component_type",
             "expense_account_ref": "expense_account_id",
             "liability_account_ref": "liability_account_id",
         },
-        fk_rewrites={"kind": "pay_component_kind_by_legacy"},
+        # The kind is decided by the COMPONENT (design c0-payslip-lines 3.1): v1 types the employer pension DEDUCTION,
+        # v2 holds it as an employer cost. A type nobody ruled is a named refusal.
+        lookups={"kind": ("pay_component_kind", "id", "kind")},
         constants={"status": "active"},
-        note="account refs are opaque strings in the module; legacy UUIDs stringify at enrolment",
+        note="account refs are opaque strings in the module; legacy UUIDs stringify at enrolment; "
+        "kind comes from the pay_component_kind map, not from component_type (the employer pension is an "
+        "employer cost)",
     ),
     Pairing(
         "mod_payroll.pay_structures",
@@ -279,8 +282,9 @@ WAVE2_PAIRINGS: Final[tuple[Pairing, ...]] = (
         note="historical slips import as calculation evidence; parity gate is "
         "run-total equality. assignment_id/proration_factor/"
         "employer_liability_amount come from the payroll_calculation "
-        "enrolment computation (exact assignment match, payment/working "
-        "days ratio, employer-kind line sum) - unresolved slips exception",
+        "enrolment computation (the one assignment overlapping the slip period, payment/working "
+        "days ratio, employer-kind line sum) - unresolved slips exception; slips not POSTED/PAID, or in a run "
+        "that is not POSTED, are named refusals",
     ),
     Pairing(
         "mod_payroll.payroll_calculation_lines",
@@ -289,12 +293,13 @@ WAVE2_PAIRINGS: Final[tuple[Pairing, ...]] = (
         lookups={
             "component_code": _COMPONENT_LOOKUP["component_code"],
             "component_kind": _COMPONENT_LOOKUP["component_kind"],
-            "calculation_method": ("payroll_line_method", "id", "calculation_method"),
+            "calculation_method": ("payslip_line", "id", "calculation_method"),
         },
         note="also fed by salary_slip_deduction (second spec, same destination); "
-        "component_name copies from the legacy line snapshot; "
-        "calculation_method resolves from the converted rule set via the "
-        "payroll_line_method enrolment map",
+        "component_name copies from the legacy line snapshot; amounts are copied, never computed; "
+        "calculation_method is `input` for every line (an amount supplied from outside, with its legacy evidence "
+        "reference) and comes from the payslip_line enrolment map, which refuses ALL lines of a payslip that is not "
+        "posted or whose lines do not add up to its recorded totals (the totals still land)",
     ),
     Pairing(
         "mod_payroll.payroll_calculation_lines",
@@ -303,7 +308,7 @@ WAVE2_PAIRINGS: Final[tuple[Pairing, ...]] = (
         lookups={
             "component_code": _COMPONENT_LOOKUP["component_code"],
             "component_kind": _COMPONENT_LOOKUP["component_kind"],
-            "calculation_method": ("payroll_line_method", "id", "calculation_method"),
+            "calculation_method": ("payslip_line", "id", "calculation_method"),
         },
         note="see earning pairing",
     ),

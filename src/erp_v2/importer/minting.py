@@ -36,6 +36,8 @@ from typing import Any, Final
 
 import sqlalchemy as sa
 
+from erp_v2.importer import payslip_lines
+
 _NS = uuid.NAMESPACE_URL
 
 
@@ -98,6 +100,7 @@ MINT_TARGET_TABLES: Final[tuple[str, ...]] = (
     "mod_banking.bank_institutions",
     "mod_documents.document_libraries",
     "mod_documents.document_type_versions",
+    "mod_payroll.employee_pay_assignments",
     "mod_payroll.pay_rule_bases",
     "mod_payroll.pay_structure_revisions",
     "mod_procurement.sourcing_event_lines",
@@ -643,9 +646,17 @@ def mint_pay_rule_bases(source: sa.Connection, dest: sa.Connection, ctx: MintCon
     result = MintResult("pay_rule_bases")
     components = list(
         source.execute(
-            sa.text("SELECT component_id, organization_id, abbr FROM salary_component WHERE abbr IS NOT NULL")
+            sa.text(
+                "SELECT component_id, organization_id, abbr, component_code, is_statutory "
+                "FROM salary_component WHERE abbr IS NOT NULL"
+            )
         ).mappings()
     )
+    # a rule of a statutory component is refused by the import (design F-3), so it gets no basis rows either
+    statutory = {
+        _norm(c["component_id"]): payslip_lines.is_statutory_component(c["component_code"], c["is_statutory"])
+        for c in components
+    }
     abbr_component = {(_norm(c["organization_id"]), str(c["abbr"])): _norm(c["component_id"]) for c in components}
     known_abbrs = {str(c["abbr"]) for c in components}
     existing = {
@@ -660,7 +671,8 @@ def mint_pay_rule_bases(source: sa.Connection, dest: sa.Connection, ctx: MintCon
     for table, pk in (("salary_structure_earning", "earning_id"), ("salary_structure_deduction", "deduction_id")):
         legacy = source.execute(
             sa.text(
-                f"SELECT {pk} AS rule_id, structure_id, amount, amount_based_on_formula, formula, condition "  # noqa: S608
+                f"SELECT {pk} AS rule_id, structure_id, component_id, amount, amount_based_on_formula, formula, "  # noqa: S608
+                "condition "
                 f"FROM {table}"
             )
         ).mappings()
@@ -673,6 +685,8 @@ def mint_pay_rule_bases(source: sa.Connection, dest: sa.Connection, ctx: MintCon
                 known_abbrs=known_abbrs,
             )
             if conversion is None or conversion.method != "percentage":
+                continue
+            if statutory.get(_norm(row["component_id"])):
                 continue
             tenant = tenant_by_structure.get(_norm(row["structure_id"]))
             rule_id = _norm(row["rule_id"])
@@ -1269,6 +1283,97 @@ def mint_vehicle_assets(source: sa.Connection, dest: sa.Connection, ctx: MintCon
     return result
 
 
+# --- payroll: closed, historical pay assignments for payslips v1 never assigned (ruling P2) ------------------------
+
+
+def mint_pay_assignment_history(source: sa.Connection, dest: sa.Connection, ctx: MintContext) -> MintResult:
+    """One CLOSED, imported pay assignment per v1 payslip whose employee had no assignment overlapping its period.
+
+    v2 needs an assignment behind every calculation, and v1 had none for 25 payslips (9 people). The entry covers only
+    that payslip's period, on the payslip's own pay structure, with status ``ended`` and source reference
+    ``legacy-payslip-history:<slip id>``. v2's payroll looks only at ``active`` assignments, so it can never be used for
+    new payroll. Nothing is copied from the payslip but its period: no amount, no rate.
+
+    A payslip is only covered when it would otherwise land (POSTED or PAID, in a POSTED run, its employee imported, its
+    structure's v1 revision minted). A payslip whose employee has an assignment on ANOTHER structure in that period is
+    not covered: the assignment is a fact v1 recorded, so the payslip stays a named refusal. Ids are derived from the
+    payslip id (re-runs are byte-identical) and an entry already present is counted ``existing``. The counts reach the
+    receipt's assumptions, so the gate must list them.
+
+    "No assignment" is judged on the assignments that LANDED in the destination, not on v1's table: a v1 assignment
+    that was itself refused leaves its payslip uncovered by v1's own record yet covered here, so the gate count would
+    then differ from the expected one and the run cannot pass unseen."""
+
+    if ctx.tenant_id is None:
+        raise MintRefusal("pay_assignment_history minting requires MintContext.tenant_id (assignments are per tenant)")
+    result = MintResult(payslip_lines.HISTORY_ASSIGNMENT_STEP)
+    tenant = _norm(ctx.tenant_id)
+    prefix = payslip_lines.HISTORY_ASSIGNMENT_SOURCE_PREFIX
+    revision_by_structure = {
+        _norm(structure_id): _norm(revision_id)
+        for revision_id, structure_id in dest.execute(
+            sa.text("SELECT id, structure_id FROM mod_payroll.pay_structure_revisions WHERE version = 1")
+        )
+    }
+    employees = {
+        str(_norm(r[0])).replace("-", "").lower() for r in dest.execute(sa.text("SELECT id FROM mod_people.employees"))
+    }
+    windows: dict[str, list[tuple[Any, Any]]] = {}
+    existing_refs: set[str] = set()
+    for employee_ref, effective_from, effective_to, source_ref in dest.execute(
+        sa.text(
+            "SELECT employee_ref, effective_from, effective_to, source_ref FROM mod_payroll.employee_pay_assignments"
+        )
+    ):
+        windows.setdefault(str(employee_ref).replace("-", "").lower(), []).append((effective_from, effective_to))
+        if str(source_ref).startswith(prefix):
+            existing_refs.add(str(source_ref))
+    rows: list[dict[str, Any]] = []
+    people: set[str] = set()
+    for slip in sorted(
+        payslip_lines.read_slips(source), key=lambda s: (payslip_lines.day(s.start_date) or "", str(s.slip_id))
+    ):
+        if payslip_lines.slip_refusal(slip) is not None or slip.employee_id is None:
+            continue
+        person = str(slip.employee_id).replace("-", "").lower()
+        revision = revision_by_structure.get(_norm(slip.structure_id))
+        start, end = payslip_lines.day(slip.start_date), payslip_lines.day(slip.end_date)
+        if person not in employees or revision is None or start is None or end is None:
+            continue  # the payslip itself is refused by name downstream (soft parent / lookup)
+        if f"{prefix}{slip.slip_id}" in existing_refs:
+            result.existing += 1
+            continue
+        if _norm(slip.organization_id) != tenant:
+            result.blockers.append("a payslip belongs to another organisation than the run's tenant")
+            continue
+        if any(payslip_lines.overlaps(a, b, start, end) for a, b in windows.get(person, ())):
+            continue  # an assignment overlaps the period: used as it is (or, on another structure, a named refusal)
+        windows.setdefault(person, []).append((start, end))
+        people.add(person)
+        rows.append(
+            {
+                "id": _mint_id(payslip_lines.HISTORY_ASSIGNMENT_STEP, tenant, str(slip.slip_id)),
+                "tenant_id": tenant,
+                "employee_ref": str(slip.employee_id),  # the text a UUID takes in the varchar column
+                "revision_id": revision,
+                "effective_from": date.fromisoformat(start),
+                "effective_to": date.fromisoformat(end),
+                "source_ref": f"{prefix}{slip.slip_id}",
+                "source_version": "1",
+                "status": "ended",
+                "created_at": _now(ctx),
+                "updated_at": _now(ctx),
+            }
+        )
+    _insert(dest, "mod_payroll.employee_pay_assignments", rows)
+    result.created = len(rows)
+    result.details = {
+        payslip_lines.COUNT_HISTORY_ASSIGNMENT: len(rows),
+        payslip_lines.COUNT_HISTORY_PEOPLE: len(people),
+    }
+    return result
+
+
 MINT_STEPS: Final[tuple[tuple[str, Any], ...]] = (
     ("kernel_tenants", mint_kernel_tenants),
     ("functional_currency_settings", mint_functional_currency_settings),
@@ -1282,6 +1387,7 @@ MINT_STEPS: Final[tuple[tuple[str, Any], ...]] = (
     ("bank_institutions_from_accounts", mint_bank_institutions_from_accounts),
     ("payee_bank_instructions", mint_payee_bank_instructions),
     (VEHICLE_ASSET_STEP, mint_vehicle_assets),
+    (payslip_lines.HISTORY_ASSIGNMENT_STEP, mint_pay_assignment_history),
 )
 
 # Enrolment map name -> mint step that must run before the map builds.
@@ -1298,6 +1404,9 @@ MAP_MINTS: Final[Mapping[str, str]] = {
     "bank_institution_by_account": "bank_institutions_from_accounts",
     # Ruling M3: every vehicle needs an asset, so the register entries are minted before the vehicle map is read.
     "vehicle_asset": VEHICLE_ASSET_STEP,
+    # Ruling P2: a payslip with no assignment overlapping its period gets a closed, historical one before the
+    # calculations are matched to assignments (the assignments themselves have landed by then).
+    "payroll_calculation": payslip_lines.HISTORY_ASSIGNMENT_STEP,
 }
 
 

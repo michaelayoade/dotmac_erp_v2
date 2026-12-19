@@ -40,7 +40,7 @@ from typing import Any, Final
 
 import sqlalchemy as sa
 
-from erp_v2.importer import legacy_quotes, status_maps
+from erp_v2.importer import legacy_quotes, payslip_lines, status_maps
 from erp_v2.importer.minting import (
     MAP_MINTS,
     VEHICLE_ASSET_SOURCE_PREFIX,
@@ -274,22 +274,18 @@ def _interview_round(source: sa.Connection, dest: sa.Connection) -> dict[Any, di
     return mapping
 
 
+PAYROLL_RUN_NOT_POSTED: Final = "payroll_run_status_not_posted"
+
+
 def _payroll_run_status_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
-    # mod_payroll run statuses: draft/approved/finalized/cancelled.
-    # Legacy POSTED runs are locked with slips + GL evidence, which
-    # is the module's finalized. SUBMITTED/SLIPS_CREATED have no
-    # exact module state - unmapped, named exceptions (2 live runs).
-    return {
-        "POSTED": "finalized",
-        "FINALIZED": "finalized",
-        "APPROVED": "approved",
-        "DRAFT": "draft",
-        "CANCELLED": "cancelled",
-        "draft": "draft",
-        "approved": "approved",
-        "finalized": "finalized",
-        "cancelled": "cancelled",
-    }
+    # Closed total map (design c0-payslip-lines section 4): only POSTED (locked with slips and GL evidence, which is
+    # the module's finalized) and FINALIZED runs migrate. DRAFT, APPROVED, CANCELLED and every other v1 status
+    # (PENDING, SLIPS_CREATED, SUBMITTED, NULL, an unknown label) are named refusals, never a guess: a run that v1 never
+    # finished must not land beside lines, where only empty account references would stand between it and a posting.
+    return status_maps.build_map(
+        PAYROLL_RUN_NOT_POSTED,
+        {"POSTED": "finalized", "FINALIZED": "finalized", "finalized": "finalized"},
+    )
 
 
 def _account_class_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
@@ -362,19 +358,29 @@ def account_posting_receipt(reading: AccountPostingReading) -> dict[str, Any]:
     return {**body, "sha256": canonical_sha(body)}
 
 
-def _pay_component_kind_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
-    # Module CHECK: earning/deduction/employer_liability/information.
-    # Legacy payroll component types are uppercase singular.
-    return {
-        "EARNING": "earning",
-        "DEDUCTION": "deduction",
-        "EMPLOYER_LIABILITY": "employer_liability",
-        "INFORMATION": "information",
-        "earning": "earning",
-        "deduction": "deduction",
-        "employer_liability": "employer_liability",
-        "information": "information",
-    }
+def pay_component_kind_basis(source: sa.Connection) -> tuple[dict[Any, dict[str, Any]], dict[str, int]]:
+    """The v2 kind of every v1 component, decided by the COMPONENT (design 3.1, finding H1).
+
+    The employer pension is an employer cost (``employer_liability``): v1 types it DEDUCTION because it has only two
+    types, but a v2 structure that used it as a deduction would really take it from pay. Every other component follows
+    its v1 type; a type nobody ruled is a named refusal. The count (never a value) is a gate family."""
+
+    mapping: dict[Any, dict[str, Any]] = {}
+    reclassified = 0
+    for component_id, code, component_type in source.execute(
+        sa.text("SELECT component_id, component_code, component_type FROM salary_component")
+    ):
+        kind = payslip_lines.component_kind(code, component_type)
+        if kind is None:
+            _put(mapping, "pay_component_kind", component_id, {"_refusal": payslip_lines.REASON_COMPONENT_TYPE})
+            continue
+        _put(mapping, "pay_component_kind", component_id, {"kind": kind})
+        reclassified += kind != payslip_lines.type_kind(component_type)
+    return mapping, {payslip_lines.COUNT_EMPLOYER_COST: reclassified}
+
+
+def _pay_component_kind(source: sa.Connection, dest: sa.Connection) -> dict[Any, dict[str, Any]]:
+    return pay_component_kind_basis(source)[0]
 
 
 def _workflow_status_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
@@ -635,50 +641,41 @@ def _convert_row(row: Mapping[str, Any], abbrs: set[str]):
     )
 
 
-def _rule_conversions(source: sa.Connection) -> dict[tuple[Any, Any], Any]:
-    """(structure_id, component_id) -> RuleConversion for line methods.
+def _statutory_components(source: sa.Connection) -> dict[Any, bool]:
+    """component id -> whether v1 computes its amount in code (tax bands, statutory rates): design F-3."""
 
-    Ambiguous keys (same component twice in one structure with
-    different conversions) are dropped - lines then exception.
-    """
-
-    abbrs = _known_abbrs(source)
-    conversions: dict[tuple[Any, Any], Any] = {}
-    ambiguous: set[tuple[Any, Any]] = set()
-    for table in ("salary_structure_earning", "salary_structure_deduction"):
-        rows = source.execute(
-            sa.text(
-                f"SELECT structure_id, component_id, amount, amount_based_on_formula, formula, condition "  # noqa: S608
-                f"FROM {table}"
-            )
-        ).mappings()
-        for row in rows:
-            conversion = _convert_row(row, abbrs)
-            if conversion is None:
-                continue
-            key = (_norm(row["structure_id"]), _norm(row["component_id"]))
-            if key in conversions and conversions[key] != conversion:
-                ambiguous.add(key)
-            conversions[key] = conversion
-    return {k: v for k, v in conversions.items() if k not in ambiguous}
+    return {
+        _norm(component_id): payslip_lines.is_statutory_component(code, is_statutory)
+        for component_id, code, is_statutory in source.execute(
+            sa.text("SELECT component_id, component_code, is_statutory FROM salary_component")
+        )
+    }
 
 
 def _payroll_rule_conversion(source: sa.Connection, dest: sa.Connection) -> dict[Any, dict[str, Any]]:
     """Per legacy rule row: typed method, rate, and fixed amount (fixed only).
 
-    Unconvertible formulas produce NO entry - the executor then
-    exception-queues the rule for a human ruling (see payroll_formula).
+    A rule of a STATUTORY component (PAYE, PENSION, NHF, employer pension) is a named refusal whatever its formula
+    says: v1 ignores that row and computes the amount in code (PAYE from tax bands), so a v2 rule built from it would
+    state a rate or a fixed amount v1 never used (design F-3: PAYE would read as fixed, at 0.00). Other
+    unconvertible formulas produce NO entry - the executor then exception-queues the rule for a human ruling (see
+    payroll_formula).
     """
 
     abbrs = _known_abbrs(source)
+    statutory = _statutory_components(source)
     mapping: dict[Any, dict[str, Any]] = {}
     for table, pk in (("salary_structure_earning", "earning_id"), ("salary_structure_deduction", "deduction_id")):
         rows = source.execute(
             sa.text(
-                f"SELECT {pk} AS key, amount, amount_based_on_formula, formula, condition FROM {table}"  # noqa: S608
+                f"SELECT {pk} AS key, component_id, amount, amount_based_on_formula, formula, condition "  # noqa: S608
+                f"FROM {table}"
             )
         ).mappings()
         for row in rows:
+            if statutory.get(_norm(row["component_id"])):
+                _put(mapping, "payroll_rule_conversion", row["key"], {"_refusal": payslip_lines.REASON_STATUTORY_RULE})
+                continue
             conversion = _convert_row(row, abbrs)
             if conversion is None:
                 continue
@@ -695,34 +692,57 @@ def _payroll_rule_conversion(source: sa.Connection, dest: sa.Connection) -> dict
     return mapping
 
 
-def _payroll_line_method(source: sa.Connection, dest: sa.Connection) -> dict[Any, dict[str, Any]]:
-    conversions = _rule_conversions(source)
-    slip_structure = {
-        _norm(r[0]): _norm(r[1]) for r in source.execute(sa.text("SELECT slip_id, structure_id FROM salary_slip"))
-    }
+def payslip_line_basis(source: sa.Connection) -> tuple[dict[Any, dict[str, Any]], dict[str, int]]:
+    """Per v1 payslip line: the method ``input`` (an amount supplied from outside, never computed), or a named refusal.
+
+    The payslip is judged as a whole (``payslip_lines.judge``): a payslip that is not POSTED or PAID, or sits in a run
+    that is not POSTED, or whose lines do not add up to its recorded totals, has ALL its lines refused by name, and its
+    totals still land as v1 recorded them (design 3.2). Nothing is adjusted. The counts (payslips, never values) are
+    gate families: the nets v1 rounded, the payslips whose lines a check refused (the payslip itself may still be
+    refused later for another reason, for example an employee that was not imported), those among them that held an
+    employer line, and payslips with no line at all.
+    """
+
     mapping: dict[Any, dict[str, Any]] = {}
-    for table in ("salary_slip_earning", "salary_slip_deduction"):
-        rows = source.execute(
-            sa.text(f"SELECT line_id AS key, slip_id, component_id FROM {table}")  # noqa: S608
-        ).mappings()
-        for row in rows:
-            conversion = conversions.get((slip_structure.get(_norm(row["slip_id"])), _norm(row["component_id"])))
-            if conversion is None:
-                continue
-            _put(mapping, "payroll_line_method", row["key"], {"calculation_method": conversion.method})
-    return mapping
+    counts = {
+        payslip_lines.COUNT_NET_ROUNDED: 0,
+        payslip_lines.COUNT_TOTALS_KEPT: 0,
+        payslip_lines.COUNT_EMPLOYER_DROPPED: 0,
+        payslip_lines.COUNT_NO_LINES: 0,
+    }
+    for slip in payslip_lines.read_slips(source):
+        reason = payslip_lines.slip_refusal(slip)
+        verdict = payslip_lines.Verdict(None)
+        if reason is None:
+            verdict = payslip_lines.judge(slip)
+            reason = verdict.reason
+            if not slip.lines:
+                counts[payslip_lines.COUNT_NO_LINES] += 1
+            elif reason is not None:
+                counts[payslip_lines.COUNT_TOTALS_KEPT] += 1
+                # the payslip then lands with an employer cost of 0 although v1 held one: counted, never silent
+                if any(line.kind == "employer_liability" for line in slip.lines):
+                    counts[payslip_lines.COUNT_EMPLOYER_DROPPED] += 1
+            elif verdict.net_rounded:
+                counts[payslip_lines.COUNT_NET_ROUNDED] += 1
+        for line in slip.lines:
+            entry = {"_refusal": reason} if reason else {"calculation_method": payslip_lines.LINE_METHOD}
+            _put(mapping, "payslip_line", line.line_id, entry)
+    return mapping, counts
 
 
-def _same_id(a: object, b: object) -> bool:
-    return str(a).replace("-", "") == str(b).replace("-", "")
+def _payslip_line(source: sa.Connection, dest: sa.Connection) -> dict[Any, dict[str, Any]]:
+    return payslip_line_basis(source)[0]
 
 
 def _payroll_calculation(source: sa.Connection, dest: sa.Connection) -> dict[Any, dict[str, Any]]:
     """Per legacy slip: assignment, proration factor, employer liability.
 
-    Assignment resolution is exact-match only (employee + structure
-    revision + slip start inside the effective window); ambiguous or
-    unmatched slips get no entry and exception at execution.
+    A payslip that is not POSTED or PAID, or whose run is not POSTED, is a named refusal. The assignment is the one
+    assignment of that employee on the slip's structure that OVERLAPS the slip period (design 3.1: a mid-month starter
+    is assigned inside the period, and v2's own payroll looks at the period end); none, or more than one, gives no entry
+    and the slip is a named exception at execution. The employer liability is the sum of the slip's employer lines when
+    its lines land (else 0): the totals of a slip and its lines then always agree.
     """
 
     revision_structure = {
@@ -737,44 +757,29 @@ def _payroll_calculation(source: sa.Connection, dest: sa.Connection) -> dict[Any
             )
         ).mappings()
     )
-    employer_components = {
-        _norm(r[0])
-        for r in dest.execute(sa.text("SELECT id FROM mod_payroll.pay_components WHERE kind = 'employer_liability'"))
-    }
-    employer_sums: dict[Any, Decimal] = {}
-    for table in ("salary_slip_earning", "salary_slip_deduction"):
-        for slip_id, component_id, amount in source.execute(
-            sa.text(f"SELECT slip_id, component_id, amount FROM {table}")  # noqa: S608
-        ):
-            if _norm(component_id) in employer_components and amount is not None:
-                key = _norm(slip_id)
-                employer_sums[key] = employer_sums.get(key, Decimal(0)) + Decimal(str(amount))
     mapping: dict[Any, dict[str, Any]] = {}
-    slips = source.execute(
-        sa.text(
-            "SELECT slip_id, employee_id, structure_id, start_date, payment_days, total_working_days FROM salary_slip"
-        )
-    ).mappings()
-    for slip in slips:
+    for slip in payslip_lines.read_slips(source):
+        slip_key = slip.slip_id
+        refusal = payslip_lines.slip_refusal(slip)
+        if refusal is not None:
+            _put(mapping, "payroll_calculation", slip_key, {"_refusal": refusal})
+            continue
         try:
-            working = Decimal(str(slip["total_working_days"]))
-            factor = Decimal(str(slip["payment_days"])) / working if working else None
+            working = Decimal(str(slip.working_days))
+            factor = Decimal(str(slip.payment_days)) / working if working else None
         except (InvalidOperation, TypeError, ValueError):
             factor = None
         if factor is None:
             continue
-        start = str(slip["start_date"])[:10]
         candidates = [
             a
             for a in assignments
-            if _same_id(a["employee_ref"], slip["employee_id"])
-            and _same_id(revision_structure.get(_norm(a["revision_id"])), slip["structure_id"])
-            and str(a["effective_from"])[:10] <= start
-            and (a["effective_to"] is None or start <= str(a["effective_to"])[:10])
+            if payslip_lines.same_id(a["employee_ref"], slip.employee_id)
+            and payslip_lines.same_id(revision_structure.get(_norm(a["revision_id"])), slip.structure_id)
+            and payslip_lines.overlaps(a["effective_from"], a["effective_to"], slip.start_date, slip.end_date)
         ]
         if len(candidates) != 1:
             continue
-        slip_key = _norm(slip["slip_id"])
         _put(
             mapping,
             "payroll_calculation",
@@ -782,7 +787,7 @@ def _payroll_calculation(source: sa.Connection, dest: sa.Connection) -> dict[Any
             {
                 "assignment_id": _norm(candidates[0]["id"]),
                 "proration_factor": factor,
-                "employer_liability_amount": employer_sums.get(slip_key, Decimal(0)),
+                "employer_liability_amount": payslip_lines.employer_cost(slip, payslip_lines.judge(slip)),
             },
         )
     return mapping
@@ -1342,7 +1347,7 @@ MAP_BUILDERS: Final[Mapping[str, Any]] = {
     "form_version_status_by_legacy": _form_version_status_by_legacy,
     "legacy_lowercase_status": _legacy_lowercase_status,
     "payroll_run_status_by_legacy": _payroll_run_status_by_legacy,
-    "pay_component_kind_by_legacy": _pay_component_kind_by_legacy,
+    "pay_component_kind": _pay_component_kind,
     "workflow_status_by_legacy": _workflow_status_by_legacy,
     "bank_direction_by_type": _bank_direction_by_type,
     "bank_institution_by_account": _bank_institution_by_account,
@@ -1359,7 +1364,7 @@ MAP_BUILDERS: Final[Mapping[str, Any]] = {
     "lot_status": _lot_status,
     "pay_component": _pay_component,
     "payroll_calculation": _payroll_calculation,
-    "payroll_line_method": _payroll_line_method,
+    "payslip_line": _payslip_line,
     "payment_intent_terms": _payment_intent_terms,
     "person_party": _person_party,
     "payroll_rule_conversion": _payroll_rule_conversion,
@@ -1383,6 +1388,15 @@ MAP_BUILDERS: Final[Mapping[str, Any]] = {
     "user_party": _user_party,
     "vehicle_asset": _vehicle_asset,
     "vehicle_document_file": _vehicle_document_file,
+}
+
+
+# Maps whose build also counts what the importer decided (never a value): the counts reach the receipt's assumptions,
+# the census and the gate (``census.MAP_ASSUMPTION_TABLES`` names the tables each is about). ``asset_condition`` has its
+# own branch in ``EnrolmentMaps.get``.
+COUNTED_MAP_BUILDERS: Final[Mapping[str, Any]] = {
+    "pay_component_kind": lambda source, dest: pay_component_kind_basis(source),
+    "payslip_line": lambda source, dest: payslip_line_basis(source),
 }
 
 
@@ -1551,6 +1565,8 @@ class EnrolmentMaps:
             elif name == "asset_condition":
                 # Ruling M2: the condition is assumed where v1 has no evidence; the counts are the receipt's record.
                 self._cache[name], self._assumptions[name] = asset_condition_basis(self._source)
+            elif name in COUNTED_MAP_BUILDERS:
+                self._cache[name], self._assumptions[name] = COUNTED_MAP_BUILDERS[name](self._source, self._dest)
             else:
                 self._cache[name] = builder(self._source, self._dest)
                 if name == "supplier_payment_schedule" and self._transform_params is not None:
@@ -1590,6 +1606,7 @@ class EnrolmentMaps:
 
 __all__ = [
     "CHART_TABLES",
+    "COUNTED_MAP_BUILDERS",
     "MAP_BUILDERS",
     "MAP_DESTINATION_DEPENDENCIES",
     "AccountPostingReading",
@@ -1597,6 +1614,8 @@ __all__ = [
     "MapConflict",
     "account_posting_receipt",
     "destination_dependencies",
+    "pay_component_kind_basis",
+    "payslip_line_basis",
     "read_account_posting",
     "required_maps",
     "unbuilt_maps",
