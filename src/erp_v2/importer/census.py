@@ -417,6 +417,7 @@ def build_table_census(
     landed_values: Mapping[str, Any] | None = None,
     stock_history_blocks: int = 0,
     stock_history_unsettled: int = 0,
+    stock_balances_not_rebuilt: int = 0,
 ) -> dict[str, Any]:
     """The receipt's ``table_census`` section.
 
@@ -522,6 +523,7 @@ def build_table_census(
         and not landed_not_run
         and not stock_history_blocks
         and not stock_history_unsettled
+        and not stock_balances_not_rebuilt
         and destination_before is not None
         and destination_after is not None
     )
@@ -565,6 +567,7 @@ def build_table_census(
             # Histories whose v1 figure is a known error with no store count in v1 after it: counted for the gate in
             # every run (a rehearsal can rule them); passed here only for a PRODUCTION run, which they hold.
             "stock_history_needs_store_count": int(stock_history_unsettled),
+            "stock_balances_not_rebuilt": int(stock_balances_not_rebuilt),
             "dry_run_never_proven": not apply,
         },
     }

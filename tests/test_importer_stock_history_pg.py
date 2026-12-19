@@ -67,6 +67,8 @@ SOURCE_DDL = {
         "erpnext_id text, source_document_type text"
     ),
     "sync_entity": "source_system text, source_doctype text, source_name text, target_id uuid",
+    "inventory_count": "count_id uuid, status text, posted_at timestamptz",
+    "inventory_count_line": "count_id uuid, item_id uuid, warehouse_id uuid, lot_id uuid",
     "posted_ledger_line": (
         "journal_entry_id uuid, account_code text, debit_amount numeric(20,2), credit_amount numeric(20,2)"
     ),
@@ -226,6 +228,17 @@ def test_mixed_histories_land_with_named_lines_and_reconcile_on_the_real_schema(
                     sa.text("INSERT INTO sync_entity VALUES ('erpnext', 'Stock Ledger Entry', :n, :t)"),
                     {"n": sle, "t": ids[name]},
                 )
+        # v1 posted a store count of i6 after its last movement: its figure is then the real stock, so the history is
+        # settled and its chain (8) gets one cutover line to v1's 6
+        count_id = uuid4()
+        c.execute(
+            sa.text("INSERT INTO inventory_count VALUES (:c, 'POSTED', :at)"),
+            {"c": count_id, "at": datetime(2026, 1, 20, tzinfo=UTC)},
+        )
+        c.execute(
+            sa.text("INSERT INTO inventory_count_line VALUES (:c, :i, :w, NULL)"),
+            {"c": count_id, "i": i6, "w": warehouse},
+        )
         c.execute(
             sa.text("INSERT INTO posted_ledger_line VALUES (:j1, '1300', 50, 0), (:j2, '1300', 0, 20)"),
             {"j1": journal1, "j2": journal2},

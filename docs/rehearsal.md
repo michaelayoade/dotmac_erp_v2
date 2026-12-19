@@ -655,17 +655,22 @@ ledger line changes.** Every movement lands or is listed by id once; nothing is 
   **never plus the starting stock**), ONE named cutover line covers the difference, unless v1's figure is a known error
   (below). (6) Only a history whose v1 on-hand is itself negative, or that a count leaves below zero, is refused, whole,
   by name; both keep the census unproven and no ruling can accept them.
-- **Known v1 errors are not written as corrections.** v1 adds every RETURN to its on-hand and ignores the quantity of an
-  ERPNext count, so for those histories v1 SHOWS a figure that its own movements contradict. A history is "needing a
-  store count" when it has a row v1's sum adds with the opposite sign of the change it made (a supplier return), an
-  ERPNext count that moves the level, or starts above zero, and v1 holds no later store count (a COUNT_ADJUSTMENT
-  created after the last such row, or a count line POSTED after it in `inventory_count`/`inventory_count_line`; a posted
-  count that agrees with v1's screen writes no movement, so those tables are read). Such a history gets **no cutover
-  line**: v2 keeps the level the movements reach (only the part of an opening line above the stock the history started
-  with is taken back). It is counted as `stock_history_needs_store_count`, one per history, a gate family a **rehearsal**
-  can rule (scope `rehearsal`). In a run whose manifest purpose is `production` it also keeps the census unproven
-  (`failures.stock_history_needs_store_count`), so production is held until v1 has a later store count. The final
-  extract must include `inventory_count`, `inventory_count_line` and `sync.sync_entity`.
+- **One hold rule: v1's figure must be PROVEN, or the history is held** (`_figure_is_proven`). v1 adds every RETURN to
+  its on-hand and ignores the quantity of an ERPNext count, so its figure can contradict its own movements. Instead of
+  listing known mistakes, the rule proves the figure: the recorded before/after steps of the imported (ERPNext) rows
+  must join into one unbroken path from 0 to the figure v1 took over, v1's own rows must join from there to v1's
+  figure, and where the steps alone do not fix the ends the order by name and by date must join too; or a later whole
+  count (a COUNT_ADJUSTMENT with no lot, or a count line POSTED after the last imported row in
+  `inventory_count`/`inventory_count_line`) exists after every imported row and v1's steps after it join. A supplier
+  return, a count that disagrees, starting stock used up first, a missing row or a one-lot count all break the path. A
+  held history gets **no cutover line**: v2 keeps the level the movements reach, never below zero (only the part of an
+  opening line above the stock the history started with is taken back). It is counted as
+  `stock_history_needs_store_count`, one per history, a gate family a **rehearsal** can rule (scope `rehearsal`), and the
+  receipt (also a dry run) gives `held_by_reason` (`lot_count`, `steps_do_not_join`, `order_unproven`, `count_not_final`)
+  so the store's list can be sized. In a run whose purpose is not `rehearsal` it also keeps the census unproven
+  (`failures.stock_history_needs_store_count`). The limit: when ERPNext names are out of time order, the dates are
+  equal and the history holds a count or nets to zero, the data holds no proof either way. The final extract must
+  include `inventory_count`, `inventory_count_line` and `sync.sync_entity`.
 - **Where the code differs from the design (the stricter reading is taken).** v1 infers a sign from the stored
   quantity when a movement's before equals its after; here such a movement (other than a count) is listed, never
   guessed. v1's valuation sets the level only for before = after with a total cost and a level above zero; design test 4
@@ -707,12 +712,15 @@ ledger line changes.** Every movement lands or is listed by id once; nothing is 
   stock page is empty and an issue fails as "0 available". The module's `rebuild_balance` (and every other write
   function of `dotmac_inventory.service`) imports `dotmac_kernel.db`, which the kernel refuses under the strict runtime
   binding every v2 process uses, so the rebuild cannot run until Starter's inventory package stops importing it. **The
-  production import stays blocked until a rebuild command exists and works.** The command is built on the local branch
-  `erp/stock-balance-rebuild-20261219` and follows in its own PR; nothing here loosens the binding or sets a dummy URL.
+  production import stays blocked until a rebuild command exists and works.** The command follows in its own PR;
+  nothing here loosens the binding or sets a dummy URL. The block is enforced, not only written: every run whose purpose
+  is not `rehearsal` and that carries stock movements has the census failure `stock_balances_not_rebuilt`, which keeps
+  it unproven. The follow-up PR removes the failure together with the working command.
 - **For the store and Finance.** v1 has no screen that creates a supplier return, so no new ones appear; a v1 count
   repairs the old ones. Count first the histories listed as needing a store count (supplier returns, ERPNext counts,
   histories that started above zero), the negative ones and the ones whose last recorded quantity differs; an item v1
-  shows at zero or below needs a full count. Finance: v1 posts every RETURN as goods coming in, so account 1300 may be too
+  shows at zero or below needs a full count: **tick "full count"** (a count added by hand for such an item makes v1
+  assume 0 and show a wrong figure). Finance: v1 posts every RETURN as goods coming in, so account 1300 may be too
   high by twice their cost; check whether they have journals and correct with a normal reviewed journal.
 - **Open points.** (a) Named lines carry no lot, so a lot whose v1 quantity differs from v2's is reported, not fixed.
   (b) Whether the store can count every listed item before the switch is Michael's decision; the code holds a production
@@ -726,13 +734,11 @@ ledger line changes.** Every movement lands or is listed by id once; nothing is 
   history (`count_movement`, `posted_count_line` or none) and the receipt counts `settled_by_count_movement` and
   `settled_by_posted_count_line`. `movements_say` is what the movements alone reach, without the importer's own
   opening stock.
-- **An ERPNext count is judged against v1's own level.** v1's sum ignores the quantity of that count and has none of the
-  importer's extra opening stock, so the count is compared with the level without it, before the "no change" test. A
-  count that disagrees is a known error and holds the history for a store count; one that agrees is not.
-- **A count of one lot** (a `COUNT_ADJUSTMENT` with a lot) is an ordinary change of that lot. It neither resets the
-  item nor settles it.
-- **What the store must do.** Count the **whole warehouse, with no location chosen.** A count of one lot, or one shelf
-  location, is not a count of the item: a lot row or lot line is ignored when settling, and a one-location count
+- **A count of one lot** (a `COUNT_ADJUSTMENT` with a lot) always holds the history. v1's count sheet never makes lot
+  lines, and a lot line typed in has a system quantity of 0, so the difference is the whole counted quantity and v1
+  adds it to the item. A later count cannot clear it safely, because the same sheet can post a whole-item line after it.
+- **What the store must do.** Count the **whole warehouse, with no location chosen, and never enter a count for a single
+  lot.** A count of one lot, or one shelf location, is not a count of the item: a lot row or lot line is ignored when settling, and a one-location count
   cannot be told apart in the extract, so it would settle the whole item wrongly. Inactive items that hold stock are
   settled in v1 first (re-activated, or counted to zero).
 - **Order of the packet.**

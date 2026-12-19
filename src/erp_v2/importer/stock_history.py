@@ -27,6 +27,18 @@ The rule (design 2.2), checked against the v1 code (``wac_valuation.py``, ``bala
 6. **Refuse by name only where v1's on-hand is itself negative** (the whole history is listed, and the census cannot
    be proven while any such history exists: that cannot be ruled away).
 
+**The invariant, and the one hold rule** (review E1; ``_figure_is_proven``). Two figures matter: v1's figure (what v1
+shows) and what the movements say (the changes added up, each whole count setting the level, none of the importer's
+own opening stock). A history is *settled* when v1's figure is PROVEN right, and then v2 ends at it; otherwise it is
+*held* and v2 ends at what the movements say, never below zero. The running level never goes below zero and the landed
+rows and lines add up to v2's end. v1's figure is proven only if the recorded before/after steps of the imported
+(ERPNext) rows join into ONE path from 0 to the figure v1 took over, the steps of v1's own rows join from there to
+v1's figure, and (where the steps alone do not fix the ends) the order by name and by date also joins; or a later whole
+count exists after every imported row and v1's steps after it join. A supplier return, a count that disagrees, starting
+stock used up first, a missing row, or a count of one lot all break the path, so no list of known mistakes is needed.
+The limit: when ERPNext names are out of time order, the dates are equal AND the history holds a count or nets to zero,
+the data holds no proof either way; such a history can still settle on a wrong figure.
+
 Named lines are ``adjustment`` movements with the source reference ``legacy-stock-line:<reason>:<item>:<warehouse>``
 (reason ``opening_line`` or ``cutover_line``); they are never a receipt, an issue or a sale. Their quantity is the
 whole of what they carry: the history is the (item, warehouse) in the reference.
@@ -105,6 +117,12 @@ COUNT_ORDER_WITHOUT_NAME: Final = "stock_order_without_erpnext_name"
 # A history where v1's figure is a known error (a supplier return v1 adds back, an ERPNext count v1 ignores, stock it
 # started with) and no store count in v1 came after it: no line is written for the error; the store must count.
 COUNT_NEEDS_STORE_COUNT: Final = "stock_history_needs_store_count"
+# Why a history is held (named for the store's list; the decision itself is ``_figure_is_proven``).
+HOLD_LOT_COUNT: Final = "lot_count"  # a count entered for one lot: v1 adds the whole count to the item
+HOLD_STEPS_BROKEN: Final = "steps_do_not_join"  # a missing or unexplained step (supplier return, starting stock)
+HOLD_ORDER_UNPROVEN: Final = "order_unproven"  # the steps join but the names and dates do not prove the order
+HOLD_COUNT_NOT_FINAL: Final = "count_not_final"  # a count exists, but v1's steps after it do not join
+HOLD_REASONS: Final = (HOLD_LOT_COUNT, HOLD_STEPS_BROKEN, HOLD_ORDER_UNPROVEN, HOLD_COUNT_NOT_FINAL)
 COUNTS: Final = (
     COUNT_COUNT_LANDED,
     COUNT_RETURN_DECREASE,
@@ -290,6 +308,7 @@ class HistoryPlan:
     # What settled the history: "count_movement" (a later whole-item COUNT_ADJUSTMENT) or "posted_count_line" (a count
     # line posted after the last known error, with no movement). None: nothing to settle, or unsettled.
     settled_by: str | None = None
+    hold_reason: str | None = None  # why it needs a store count (``HOLD_*``)
     cancels_opening: bool = False  # the cutover line only takes back the importer's own opening stock
 
     @property
@@ -352,6 +371,12 @@ class StockPlan:
         """Histories needing a store count in v1 (rulable in a rehearsal; a production run is held)."""
 
         return sum(h.needs_store_count and h.refusal is None for h in self.histories)
+
+    def held_by_reason(self) -> dict[str, int]:
+        """The held histories by named reason (every reason is shown, also at 0), so the store's list can be sized."""
+
+        held = Counter(h.hold_reason for h in self.histories if h.needs_store_count and h.refusal is None)
+        return {reason: held.get(reason, 0) for reason in HOLD_REASONS}
 
     def by_reason(self) -> dict[str, int]:
         return dict(sorted(Counter(r.refusal for r in self.rows.values() if r.refusal is not None).items()))
@@ -555,6 +580,72 @@ def _take_out(state: _State, quantity: Decimal, unit: Decimal, raw_value: Decima
     return value, capped, released
 
 
+def _unbroken(rows: Sequence[SourceMovement], begin: Decimal, end: Decimal) -> bool:
+    """Read in this order, every row starts where the one before it ended, from ``begin`` to ``end``."""
+
+    at = begin
+    for m in rows:
+        if m.before != at:
+            return False
+        at = m.after
+    return at == end
+
+
+def _joined(rows: Sequence[SourceMovement], begin: Decimal, end: Decimal) -> bool:
+    """The recorded steps (before -> after) form ONE unbroken path from ``begin`` to ``end``, in whatever order."""
+
+    if not rows:
+        return begin == end
+    balance: dict[Decimal, int] = defaultdict(int)
+    next_to: dict[Decimal, set[Decimal]] = defaultdict(set)
+    for m in rows:
+        balance[m.before] += 1
+        balance[m.after] -= 1
+        next_to[m.before].add(m.after)
+        next_to[m.after].add(m.before)
+    balance[begin] -= 1
+    balance[end] += 1
+    reached, todo = {begin}, [begin]
+    while todo:
+        new = next_to.get(todo.pop(), set()) - reached
+        reached |= new
+        todo.extend(new)
+    return not any(balance.values()) and reached == set(next_to)
+
+
+def _figure_is_proven(
+    eligible: Sequence[SourceMovement], on_hand: Decimal, store_counted_at: datetime | None
+) -> tuple[bool, str | None, str | None]:
+    """(v1's on-hand is proven right, what settled it, why it is held). Anything not proven needs a store count.
+
+    The reason is only a name for the store's list (``HOLD_*``); it plays no part in the decision."""
+
+    if any(_word(m) == "COUNT_ADJUSTMENT" and m.lot is not None for m in eligible):
+        # v1 adds the whole lot count to the item (count.py:443): never right, never settled
+        return False, None, HOLD_LOT_COUNT
+    imported = [m for m in eligible if m.name is not None or m.voucher in ERPNEXT_VOUCHERS]
+    own = [m for m in eligible if m.name is None and m.voucher not in ERPNEXT_VOUCHERS]
+    taken_over = sum((v1_signed_quantity(m) for m in imported), ZERO)  # v1's figure when ERPNext stopped
+    joined = _joined(imported, ZERO, taken_over) and _joined(own, taken_over, on_hand)
+    proven, why = joined, HOLD_STEPS_BROKEN
+    if proven and imported and (taken_over == 0 or any(is_count(m) for m in imported)):
+        # the steps alone do not fix where the path starts and ends: the order must prove it, by name and by date
+        dated = sorted(imported, key=lambda m: (m.occurred_at or _EPOCH, m.name or ""))
+        proven = _unbroken(imported, ZERO, taken_over) and _unbroken(dated, ZERO, taken_over)
+        why = HOLD_ORDER_UNPROVEN
+    if proven:
+        return True, None, None
+    counted = [m.created_at for m in own if _word(m) == "COUNT_ADJUSTMENT" and m.created_at is not None]
+    by_line = store_counted_at is not None and store_counted_at > max(counted, default=_EPOCH)
+    last = max([*counted, *([store_counted_at] if store_counted_at else [])], default=None)
+    if last is None or any((m.created_at or _EPOCH) >= last for m in imported):
+        return False, None, why
+    later = [m for m in own if (m.created_at or _EPOCH) > last]
+    if not _joined(later, on_hand - sum((v1_signed_quantity(m) for m in later), ZERO), on_hand):
+        return False, None, HOLD_COUNT_NOT_FINAL
+    return True, "posted_count_line" if by_line else "count_movement", None
+
+
 def _plan_history(
     item: str,
     warehouse: str,
@@ -595,17 +686,9 @@ def _plan_history(
     level = opening_quantity
     quantity: dict[str, Decimal] = {}
     listed: dict[str, str] = {}
-    # v1's sum ignores the quantity of an ERPNext count, so a count that disagrees with v1's OWN level is a known error.
-    # v1's level has none of the importer's extra opening stock, which only the first count absorbs (review D7), so the
-    # count is judged against the level without it, before the "no change" test.
-    problem_times: list[datetime] = []
-    extra = opening_quantity - start
     for m in eligible:
         if is_count(m):
             counted = m.after or ZERO
-            if _word(m) == "ADJUSTMENT" and counted != level - extra:
-                problem_times.append(m.created_at or _EPOCH)
-            extra = ZERO
             if counted < 0:
                 return refused(REFUSE_NEGATIVE_AFTER_COUNT)
             change = counted - level
@@ -622,31 +705,9 @@ def _plan_history(
             return refused(REFUSE_NEGATIVE_AFTER_COUNT)
         quantity[m.key] = change
     end = level
-    # --- is v1's figure a known error that only a store count can settle? (never a cutover line for these)
-    # A row v1's sum adds with the OPPOSITE sign of the change it made (a supplier return), an ERPNext count that moves
-    # the level (v1's sum ignores its quantity 0), or stock the history started with. It is settled when v1 holds a
-    # later store count: a COUNT_ADJUSTMENT created after the last such row, or a count line posted after it.
-    for m in eligible:
-        change_of = quantity.get(m.key)
-        if change_of is None or is_count(m) or _word(m) == "COUNT_ADJUSTMENT":
-            continue
-        signed = v1_signed_quantity(m)
-        if signed != 0 and signed == -change_of:
-            problem_times.append(m.created_at or _EPOCH)
-    if started and first is not None:
-        problem_times.append(first.created_at or _EPOCH)
-    needs_store_count = False
-    settled_by: str | None = None
-    if problem_times:
-        last_problem = max(problem_times)
-        # A count of one lot does not settle the item: only a count row with no lot does (C3).
-        by_movement = any(
-            _word(m) == "COUNT_ADJUSTMENT" and m.lot is None and (m.created_at or _EPOCH) > last_problem
-            for m in eligible
-        )
-        by_line = store_counted_at is not None and store_counted_at > last_problem
-        settled_by = "count_movement" if by_movement else ("posted_count_line" if by_line else None)
-        needs_store_count = settled_by is None
+    # --- is v1's figure proven right? If not, the history needs a store count and gets no cutover line (the invariant).
+    proven, settled_by, hold_reason = _figure_is_proven(eligible, on_hand, store_counted_at)
+    needs_store_count = not proven
     # --- value replay: opening line, the movements in order, the cutover line
     state = _State()
     rows: dict[str, RowPlan] = {}
@@ -767,6 +828,7 @@ def _plan_history(
         movements_say=q6(end if has_count else end - (opening_quantity - start)),
         has_lots=any(m.lot is not None for m in ordered),
         settled_by=settled_by,
+        hold_reason=hold_reason,
         cancels_opening=needs_store_count and cutover is not None,
     )
     return plan, rows
@@ -895,6 +957,7 @@ def histories_detail(plan: StockPlan, source: sa.Connection | None = None) -> di
                 "last_recorded_after_differs_from_shown": h.last_after_differs,
                 "needs_store_count": h.needs_store_count,
                 "settled_by": h.settled_by,
+                "hold_reason": h.hold_reason,
                 "opening_line": None if h.opening is None else format(h.opening.quantity_delta, "f"),
                 "cutover_line": None if h.cutover is None else format(h.cutover.quantity_delta, "f"),
             }
@@ -930,6 +993,7 @@ def summary(plan: StockPlan) -> dict[str, Any]:
         "settled_by_posted_count_line": sum(h.settled_by == "posted_count_line" for h in plan.histories),
         "negative_on_hand_histories": plan.blocking_histories,
         "histories_needing_store_count": plan.unsettled_histories,
+        "held_by_reason": plan.held_by_reason(),
         "movements_named_by_erpnext": sum(m.name is not None for m in plan.movements.values()),
         "movements_without_erpnext_name": sum(m.name is None for m in plan.movements.values()),
         "counted": plan.counts(),

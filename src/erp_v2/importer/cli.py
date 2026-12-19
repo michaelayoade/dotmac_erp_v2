@@ -1055,6 +1055,14 @@ def _stock_unsettled(plan: stock_history.StockPlan | None, purpose: str) -> int:
     return plan.unsettled_histories if plan is not None and purpose != "rehearsal" else 0
 
 
+def _stock_balances_not_rebuilt(plan: stock_history.StockPlan | None, purpose: str) -> int:
+    """1 for every run that is not a rehearsal and carries stock movements: the importer writes movements only and
+    the balances projection cannot be rebuilt yet (the rebuild command is a follow-up PR), so v2's stock page would be
+    empty and every issue would fail. The follow-up PR removes this failure together with the working command."""
+
+    return 1 if plan is not None and purpose != "rehearsal" and plan.source_movements > 0 else 0
+
+
 def _stock_lines_made(post_mints: Sequence[MintResult]) -> bool:
     """The named-lines step ran and was neither refused nor blocked (review C6). ``--mint`` alone proves nothing."""
 
@@ -1470,6 +1478,7 @@ def cmd_execute(args: argparse.Namespace) -> int:
             landed_values=landed_values,
             stock_history_blocks=(enrolment.stock_plan().blocking_histories if enrolment.stock_plan() else 0),
             stock_history_unsettled=_stock_unsettled(enrolment.stock_plan(), manifest.purpose),
+            stock_balances_not_rebuilt=_stock_balances_not_rebuilt(enrolment.stock_plan(), manifest.purpose),
         )
         gate_families = gate.collect_families(attributed, census_section)
         gate_section = gate.evaluate(
