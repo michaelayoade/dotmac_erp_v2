@@ -80,6 +80,11 @@ _SUPERSEDED_KEYS: Final[Mapping[str, tuple[str, str]]] = {
 # `details`. Value: (source table, destination table) the counts are about.
 MAP_ASSUMPTION_TABLES: Final[Mapping[str, tuple[str, str]]] = {
     "asset_condition": ("public.asset", "mod_assets.assets"),
+    # Asset register without values (design c0-asset-stock-design 3.5): assets whose v1 value columns wait for Finance's
+    # signed list, serials and tags withheld as shared, sites that land as an id with no name yet, component links and
+    # holders the register cannot show; assignments that v1 closed without an end date.
+    "asset_register_basis": ("public.asset", "mod_assets.assets"),
+    "asset_assignment_basis": ("public.asset_assignment", "mod_assets.asset_assignments"),
     # Payslip lines (design c0-payslip-lines): components the importer re-typed as employer cost; payslips whose v1
     # net was rounded, whose totals land without lines, or that have no line at all.
     "pay_component_kind": ("public.salary_component", "mod_payroll.pay_components"),

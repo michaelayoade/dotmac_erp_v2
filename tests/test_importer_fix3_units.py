@@ -134,7 +134,8 @@ def _asset_landing(statuses: dict[str, str | None]) -> tuple[Any, dict[str, tupl
             sa.text("INSERT INTO asset VALUES (:k, 't1', :n, :n, 'c1', :s)"), {"k": key, "n": f"N-{key}", "s": status}
         )
     dst = _conn(
-        "CREATE TABLE assets (id TEXT, tenant_id TEXT, code TEXT, name TEXT, kind TEXT, state TEXT, condition TEXT)"
+        "CREATE TABLE assets (id TEXT, tenant_id TEXT, code TEXT, name TEXT, kind TEXT, state TEXT, condition TEXT, "
+        "serial_number TEXT, tag TEXT)"
     )
     spec = build_spec(
         source_table="asset",
@@ -142,7 +143,7 @@ def _asset_landing(statuses: dict[str, str | None]) -> tuple[Any, dict[str, tupl
         source_columns=("asset_id", "organization_id", "asset_number", "asset_name", "category_id", "status"),
         destination_columns=tuple(
             DestinationColumn(n, nullable=False, has_default=False)
-            for n in ("id", "tenant_id", "code", "name", "kind", "state", "condition")
+            for n in ("id", "tenant_id", "code", "name", "kind", "state", "condition", "serial_number", "tag")
         ),
         renames=pairing.renames,
         fk_rewrites=pairing.fk_rewrites,
@@ -181,12 +182,11 @@ def test_assets_land_with_the_mapped_state_and_the_assumed_condition() -> None:
     assert reasons == dict.fromkeys(("BOGUS", "NULLED"), "transform_queue:asset_state_unmapped")
     assert all("BOGUS" not in e.reason for e in report.exceptions)  # the label never reaches the receipt
     # the condition assumption is counted over the source assets: 1 evidence, 1 damaged, 7 good
-    assert maps.assumptions() == {
-        "asset_condition": {
-            "asset_condition_from_evidence": 1,
-            "asset_condition_assumed_good": 7,
-            "asset_condition_assumed_damaged": 1,
-        }
+    # (importer fix 7: the register map is built for the same spec; its counts: test_importer_asset_register.py)
+    assert maps.assumptions()["asset_condition"] == {
+        "asset_condition_from_evidence": 1,
+        "asset_condition_assumed_good": 7,
+        "asset_condition_assumed_damaged": 1,
     }
 
 

@@ -116,8 +116,6 @@ def test_batch2_computations() -> None:
             "INSERT INTO quote_line VALUES ('q1','tc1')",
             "INSERT INTO quote_line VALUES ('q2','tc1')",
             "INSERT INTO quote_line VALUES ('q2','tc2')",
-            "CREATE TABLE organization (organization_id TEXT, functional_currency_code TEXT)",
-            "INSERT INTO organization VALUES ('t1','NGN')",
             "CREATE TABLE asset (asset_id TEXT, status TEXT)",
             "INSERT INTO asset VALUES ('a1','IN_USE')",
             "INSERT INTO asset VALUES ('a2','FAULTY')",
@@ -157,7 +155,6 @@ def test_batch2_computations() -> None:
             "weighted_total": "62",
         }
         assert maps.get("quote_tax_rate") == {"q1": {"tax_rate": Decimal("7.5")}}
-        assert maps.get("tenant_currency") == {"t1": {"currency_code": "NGN"}}
         # evidence first (a1: the latest enum-exact condition); without it FAULTY is damaged and the rest good (M2)
         assert maps.get("asset_condition") == {
             "a1": {"condition": "fair"},

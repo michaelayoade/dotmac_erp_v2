@@ -654,10 +654,14 @@ def mint_pay_rule_bases(source: sa.Connection, dest: sa.Connection, ctx: MintCon
             )
         ).mappings()
     )
-    # a rule of a statutory component is refused by the import (design F-3), so it gets no basis rows either
+    # a rule of a statutory component is refused by the import (design F-3), so it gets no basis rows either. Read over
+    # EVERY component, not only those with an abbreviation (importer small fixes 7): the rule map refuses by the same
+    # unfiltered list, so a statutory component without an abbreviation must not get base rows for a refused rule.
     statutory = {
-        _norm(c["component_id"]): payslip_lines.is_statutory_component(c["component_code"], c["is_statutory"])
-        for c in components
+        _norm(component_id): payslip_lines.is_statutory_component(code, is_statutory)
+        for component_id, code, is_statutory in source.execute(
+            sa.text("SELECT component_id, component_code, is_statutory FROM salary_component")
+        )
     }
     abbr_component = {(_norm(c["organization_id"]), str(c["abbr"])): _norm(c["component_id"]) for c in components}
     known_abbrs = {str(c["abbr"]) for c in components}

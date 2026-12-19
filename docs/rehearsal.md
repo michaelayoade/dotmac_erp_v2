@@ -631,7 +631,10 @@ approved list and its gate were approved with "Go: build the three PRs" (registe
   landed: a task that is absent for no reason is the finding `task_missing_without_a_reason` and `balanced` is false.
   Landed tasks are also compared on project, status word, parent link (`parent_link_differs`) and assignee through the
   v1 employee's person id (`assignee_differs`); an assignee whose person never landed as a party is refused by name
-  (soft parent) and is not expected. It is not wired into `execute`; the packet runs it over the landed destination and
+  (soft parent) and is not expected. Such tasks are counted and named by task id
+  (`assignee_person_not_landed`, `assignee_person_not_landed_tasks`; small fixes 7), and an assignee row that exists for
+  one of them anyway is the finding `assignee_row_for_person_not_landed`, so one lost row plus one wrong extra row can
+  no longer cancel out in the totals. It is not wired into `execute`; the packet runs it over the landed destination and
   the snapshot.
 - **Dates.** `starts_at`, `due_at` and `completed_at` are dates at 00:00 UTC (the UTC session pin of fix 5; `completed_at`
   is written as an explicit UTC midnight, so it does not depend on the session). Compare as dates.
@@ -748,3 +751,102 @@ ledger line changes.** Every movement lands or is listed by id once; nothing is 
      neither refused nor blocked; a refused step leaves the count at the planned lines and the run is not accepted.
   3. **Stop: stock totals are not yet rebuilt.** The rebuild step does not exist in this PR (see above), so a
      production import does not go on until it does and works.
+
+### Importer fix 7: the asset register without values
+
+- **What lands.** v1 `fa.asset` lands in `mod_assets.assets` (code, name, kind, state, condition, serial number, tag,
+  site id, acquisition date) and v1 `hr.asset_assignment` in `mod_assets.asset_assignments` (who holds it, with the end
+  date, the expected return date, both conditions and the transfer link). Ids are kept. **No value lands:** cost,
+  depreciation, impairment, revaluation, book value, life, method, start date and currency wait for Finance's signed
+  list and a Starter finance change (a held book). No book, depreciation line, accounting event, consequence or journal
+  row is created, so no asset can be depreciated or posted by this step.
+- **Values are accounted for, never dropped and never refused.** Every v1 asset that holds a figure (any money column
+  other than zero, or a depreciation start date) is counted in `asset_values_waiting_for_signed_list`; assets with no
+  cost figure at all in `asset_cost_missing_waiting_for_signed_list`. Both are counted over every source asset, a refused
+  one included, because the signed list covers all of them. They are counts of assets, never an amount.
+- **Refused by name** (`transform_queue:<code>`, one row each in the census and the gate): `asset_state_unmapped` (closed
+  map; unknown, lower-case and NULL words), `asset_code_unusable`, `asset_name_unusable` (blank or over-long),
+  `asset_assignment_status_unmapped`, `asset_assignment_condition_unmapped`,
+  `asset_assignment_two_active_for_one_asset` (both assignments), `asset_assignment_active_with_end_date`. An assignment
+  whose asset did not land is refused by the foreign key guard, and one whose holder never landed as a party is refused as
+  `foreign key parent absent in destination parties (soft_parent:custodian_id)` (the asset still lands).
+- **Counted conditions** (gate families `assumption:<code>`, each needs a ruling): `asset_serial_withheld_duplicate` and
+  `asset_tag_withheld_duplicate` (shared by two landing assets, withheld from both, assets land),
+  `asset_location_reference_without_site` (the site id lands, the name waits for Starter people 0.1.0a3),
+  `asset_parent_link_not_carried`, `asset_holder_without_active_assignment`, `asset_holder_differs_from_active_assignment`
+  (source `public.asset`), and `asset_assignment_closed_without_end_date` (source `public.asset_assignment`).
+- **The vehicle entries** (`legacy-vehicle:` source references, made by the `vehicle_assets` mint after the specs) are
+  outside all of this: no cost, no book. The reconciliation counts them apart (v1 assets + minted entries = v2 assets).
+- **Landed-value check.** `mod_assets.assets.state` and `.condition` and `mod_assets.asset_assignments.status`,
+  `.condition_on_issue` and `.condition_on_return` are on the list read from the locked dotmac-assets enums.
+- **Reconciliation** (`asset_register.reconcile(source, destination, tenant_id=..., receipt=...)`, SELECT only; counts, state
+  words and table names): source assets = landed + named refusals; destination assets = landed + minted vehicle entries;
+  source assignments = landed + named refusals; the six finance tables (depreciation runs, books, depreciation lines,
+  events, consequences, consequence lines) hold no row. Every landed asset is compared with v1 on code, name, kind,
+  condition, site, acquired date, state, serial and tag; every landed assignment on asset, holder (the employee's
+  person, not just some landed party), start, end and expected-return dates, both conditions and the transfer link
+  (a link to an assignment that did not land is lost and named). An asset or assignment that v1 never held, or that the
+  judgement refuses but the destination holds, is a finding. An asset absent for no reason is
+  `asset_missing_without_a_reason`; an unreadable finance table is a finding, never zero.
+- **It runs at the end of `execute`** (review R-4), over what an APPLY landed, only when the run landed the register tables.
+  The result is the receipt section `asset_register_reconciliation` (`ran`, `balanced`, `reason`, `error`, `assets`,
+  `assignments`, `value_rows`, `findings`). Findings are grouped as kind, scope and count, never one line per row. Its
+  totals (source, landed, refused, for assets and for assignments) are compared with the receipt's own transform totals;
+  a difference is the finding `receipt_total_differs`. Cases:
+  - **apply, balanced:** `ran: true, balanced: true`.
+  - **apply, not balanced, cannot run, raises, or only one of the two tables ran:** `balanced: false` (with `reason`
+    `reconciliation_raised` or `only_one_register_table_ran` where it applies). The run is `complete: false` and
+    `accepted: false`; the receipt is still written. Both the source read and the destination read are in savepoints.
+  - **dry run:** nothing is written, so nothing is compared: `ran: false, balanced: null, reason: dry_run`. It is never a
+    pass and never a failure, and does not affect `complete`.
+  - **neither table in the run:** the section is `null`; the gate still lists the missing tables.
+  Totals are compared, not reasons: after the custodian guard an assignment can carry a different name here and in the
+  receipt. **The run packet must:** on an apply, stop unless `asset_register_reconciliation.balanced` is **true**
+  (`false` and `null` both stop; `null` on an apply means the section is missing), and record its totals next to the
+  census. For a dry run it must read `reason: dry_run` as "not checked", not as a pass. Before the final extract the
+  packet must also confirm that `serial_number`, `barcode`, `custodian_employee_id` and `returned_on` exist in the
+  extract (a missing column reads as blank and the check cannot see it), and, if
+  `asset_serial_withheld_duplicate` is not 0, compare those serials with the vehicle chassis numbers (M-2).
+- **Depreciation runs.** Every v1 depreciation run is refused by name (`depreciation_run_not_migrated`, source
+  `public.depreciation_run`, destination `mod_finance.depreciation_runs`): they are evidence in the snapshot only.
+- **Merged states.** FULLY_DEPRECIATED lands `in_service`, IN_STORE and NOT_IN_USE land `registered`, UNDER_REPAIR lands
+  `out_of_service`; the three counts `asset_fully_depreciated_lands_in_service`, `asset_in_store_lands_registered`,
+  `asset_under_repair_lands_out_of_service` keep the lost distinction visible. The book step must use v1's status
+  word and the signed list, never the v2 state.
+- **Not covered here.** Opening books and any value (Finance's list, Starter finance 0.3.0a1); the site name (people
+  0.1.0a3); asset classes; the 266 undumped v1 tables; the other pairings that copy upper-case v1 words into lower-case
+  columns (asset disposals, purchase orders, RFQs, supplier quotations, bid evaluations, expense claims: the #122
+  review, section 5).
+
+### Importer small fixes 7
+
+- **Deleted ticket comments.** v1 deletes a comment by setting `is_active` false (NOT NULL, default true; the row stays).
+  The `ticket_comment_basis` map refuses those by name, `transform_queue:comment_deleted_in_v1`, one row each in the census
+  and the gate; they never land. The map reads only the two flags, never the text. Other v1 tables whose `is_active` stays
+  residue are listed in the PR text; only ticket comments are changed here.
+- **Asset custodian.** An asset assignment whose custodian never landed as a party is refused by name
+  (`foreign key parent absent in destination parties (soft_parent:custodian_id)`), like a task assignee. The v2 asset
+  has no custodian column, so the asset still lands without that holding.
+- **Task reconcile.** See the reconciliation paragraph above: tasks whose person never landed are counted and named.
+- **Statutory component without an abbreviation.** Its percentage rule is refused by the rule map and now gets no basis
+  rows either (the statutory list is read over every component, not only those with an abbreviation).
+
+#### Importer small fixes 7, second part (activity flags of the v1 review)
+
+- **Customers** (`customer_status_by_active_flag`). v1 `is_active` true lands `ACTIVE`, false `SUSPENDED`; nothing lands
+  `PROSPECT` and nothing is `CLOSED`. An inactive customer is never refused (the AR opening needs the account). The map
+  alone does not block invoicing a `SUSPENDED` customer in v2; that is an ERP v2 follow-up to land before AR goes live.
+  After the import, customers by status must equal v1's active and inactive counts and no row may be `PROSPECT`.
+- **Five reference tables** (`active_retired_status_by_active_flag`): pay components, pay structures, tax jurisdictions,
+  tax codes and bank institutions land `active` or `retired` from v1 `is_active`. A NULL is possible in v1 only for pay
+  components and pay structures (nullable columns), and v1 treats NULL as off, so for those two a NULL lands `retired`
+  (`pay_catalogue_status_by_active_flag`; a refusal would have taken the structure's assignments and payslips with it);
+  for the other three a NULL is the named refusal `transform_queue:active_flag_unmapped`. Retired counts must equal v1's
+  inactive counts (for pay components and structures: rows where `is_active` is not true), and this is checked before `tax_seed`, which needs exactly one `active` jurisdiction per tenant: a
+  tenant whose v1 has none active, or more than one, still stops there by design.
+- **Warehouses** keep their receiving and shipping switches (`allows_receipts`, `allows_issues`).
+- **Deleted qualifications and vehicle incidents** are refused by name, `qualification_deleted_in_v1` and
+  `incident_deleted_in_v1` (maps `qualification_basis`, `vehicle_incident_basis`; no text is read), like
+  `comment_deleted_in_v1`. Each count must equal the count of inactive rows in v1. All three codes need the gate ruling at
+  rehearsal.
+- Out of this change: the asset assignment status and condition words (see the asset register section above), and the review's follow-ups.

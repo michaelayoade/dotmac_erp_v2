@@ -40,7 +40,7 @@ from typing import Any, Final
 
 import sqlalchemy as sa
 
-from erp_v2.importer import legacy_quotes, payslip_lines, project_tasks, status_maps, stock_history
+from erp_v2.importer import asset_register, legacy_quotes, payslip_lines, project_tasks, status_maps, stock_history
 from erp_v2.importer.minting import (
     MAP_MINTS,
     VEHICLE_ASSET_SOURCE_PREFIX,
@@ -218,6 +218,39 @@ def _asset_event_type_by_legacy(source: sa.Connection, dest: sa.Connection) -> d
     return status_maps.status_map("asset_event_type_by_legacy")
 
 
+def _asset_assignment_status_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map("asset_assignment_status_by_legacy")
+
+
+def _asset_condition_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map("asset_condition_by_legacy")
+
+
+def asset_register_basis(source: sa.Connection) -> tuple[dict[Any, dict[str, Any]], dict[str, int]]:
+    """Per v1 asset: the serial number and tag it lands with, or a named refusal (asset register, no values).
+
+    A blank code or name is refused by name; a serial or tag that two landing assets share is withheld from both and
+    counted; the v1 value columns are counted as waiting for Finance's signed list (``asset_register.py``). Counts of
+    assets only, never a figure, a serial or a name."""
+
+    return asset_register.asset_basis(source)
+
+
+def asset_assignment_basis(source: sa.Connection) -> tuple[dict[Any, dict[str, Any]], dict[str, int]]:
+    """Per v1 asset assignment: the end date it lands with, or a named refusal (two active assignments for one asset,
+    an active assignment with an end date). Closed assignments with no end date are counted."""
+
+    return asset_register.assignment_basis(source)
+
+
+def _asset_register_basis(source: sa.Connection, dest: sa.Connection) -> dict[Any, dict[str, Any]]:
+    return asset_register_basis(source)[0]
+
+
+def _asset_assignment_basis(source: sa.Connection, dest: sa.Connection) -> dict[Any, dict[str, Any]]:
+    return asset_assignment_basis(source)[0]
+
+
 def _project_status_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
     return status_maps.status_map("project_status_by_legacy")
 
@@ -269,6 +302,91 @@ def stock_movement_basis(source: sa.Connection) -> tuple[dict[Any, dict[str, Any
 
 def _stock_movement_basis(source: sa.Connection, dest: sa.Connection) -> dict[Any, dict[str, Any]]:
     return stock_movement_basis(source)[0]
+
+
+REASON_COMMENT_DELETED: Final = "comment_deleted_in_v1"
+
+
+def ticket_comment_basis(source: sa.Connection) -> dict[Any, dict[str, Any]]:
+    """Per v1 ticket comment: whether it lands (and its visibility flag), or a named refusal (importer small fixes 7).
+
+    v1 deletes a ticket comment by setting ``is_active`` to false (the column is NOT NULL, default true; the row stays).
+    A comment deleted in v1 must not reappear in v2: it is refused by name, ``comment_deleted_in_v1``, and counted
+    through the census and the gate like every refusal. A NULL (impossible in v1) is read as not deleted. Only the two
+    flags are read: no comment text reaches this map, a reason or a count."""
+
+    mapping: dict[Any, dict[str, Any]] = {}
+    rows = source.execute(sa.text("SELECT comment_id, is_internal, is_active FROM ticket_comment")).mappings()
+    for row in rows:
+        if row["is_active"] is not None and not row["is_active"]:
+            entry: dict[str, Any] = {"_refusal": REASON_COMMENT_DELETED}
+        else:
+            entry = {"is_internal": bool(row["is_internal"])}
+        _put(mapping, "ticket_comment_basis", row["comment_id"], entry)
+    return mapping
+
+
+def _ticket_comment_basis(source: sa.Connection, dest: sa.Connection) -> dict[Any, dict[str, Any]]:
+    return ticket_comment_basis(source)
+
+
+def _customer_status_by_active_flag(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map("customer_status_by_active_flag")
+
+
+def _active_retired_status_by_active_flag(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map("active_retired_status_by_active_flag")
+
+
+def _pay_catalogue_status_by_active_flag(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map("pay_catalogue_status_by_active_flag")
+
+
+REASON_QUALIFICATION_DELETED: Final = "qualification_deleted_in_v1"
+REASON_INCIDENT_DELETED: Final = "incident_deleted_in_v1"
+
+
+def _soft_deleted_basis(
+    source: sa.Connection, *, map_name: str, table: str, key: str, carry: str, reason: str
+) -> dict[Any, dict[str, Any]]:
+    """Per v1 row of a table that deletes by setting ``is_active`` false: the row's ``carry`` value, or a named refusal.
+
+    ``carry`` is a column the v2 pairing reads through this map (a lookup) so that the refusal can act on the row; its
+    value passes through unchanged (a NULL stays NULL). A NULL ``is_active`` (impossible in v1: NOT NULL) is read as not
+    deleted. The names are fixed code literals, never input. No other column is read, so no text reaches the map."""
+
+    mapping: dict[Any, dict[str, Any]] = {}
+    rows = source.execute(sa.text(f"SELECT {key} AS k, {carry} AS c, is_active AS a FROM {table}")).mappings()  # noqa: S608
+    for row in rows:
+        entry = {"_refusal": reason} if row["a"] is not None and not row["a"] else {carry: row["c"]}
+        _put(mapping, map_name, row["k"], entry)
+    return mapping
+
+
+def _qualification_basis(source: sa.Connection, dest: sa.Connection) -> dict[Any, dict[str, Any]]:
+    """Qualifications HR deleted in v1 (``is_active`` false) are refused by name, ``qualification_deleted_in_v1``."""
+
+    return _soft_deleted_basis(
+        source,
+        map_name="qualification_basis",
+        table="employee_qualification",
+        key="qualification_id",
+        carry="is_verified",
+        reason=REASON_QUALIFICATION_DELETED,
+    )
+
+
+def _vehicle_incident_basis(source: sa.Connection, dest: sa.Connection) -> dict[Any, dict[str, Any]]:
+    """Vehicle incidents deleted in v1 (``is_active`` false) are refused by name, ``incident_deleted_in_v1``."""
+
+    return _soft_deleted_basis(
+        source,
+        map_name="vehicle_incident_basis",
+        table="vehicle_incident",
+        key="incident_id",
+        carry="severity",
+        reason=REASON_INCIDENT_DELETED,
+    )
 
 
 def _ticket_status_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
@@ -630,11 +748,6 @@ def _journal_number_by_entry(source: sa.Connection, dest: sa.Connection) -> dict
         sa.text("SELECT id AS key, number AS journal_number FROM mod_accounting.journal_entries")
     ).mappings()
     return _lookup(rows, "journal_number_by_entry", ("journal_number",))
-
-
-def _fiscal_period(source: sa.Connection, dest: sa.Connection) -> dict[Any, dict[str, Any]]:
-    rows = dest.execute(sa.text("SELECT id AS key, end_date AS end_date FROM mod_accounting.fiscal_periods")).mappings()
-    return _lookup(rows, "fiscal_period", ("end_date",))
 
 
 def _inventory_item(source: sa.Connection, dest: sa.Connection) -> dict[Any, dict[str, Any]]:
@@ -1198,13 +1311,6 @@ def _quote_tax_rate(source: sa.Connection, dest: sa.Connection) -> dict[Any, dic
     return mapping
 
 
-def _tenant_currency(source: sa.Connection, dest: sa.Connection) -> dict[Any, dict[str, Any]]:
-    rows = source.execute(
-        sa.text("SELECT organization_id AS key, functional_currency_code AS currency_code FROM organization")
-    ).mappings()
-    return _lookup(rows, "tenant_currency", ("currency_code",))
-
-
 # Ruling M2: v1 never recorded a condition, so an asset without evidence is registered as Starter's own default
 # (`AssetCreate.condition` is GOOD), and the 16 that v1 marks faulty as damaged. The counts go to the receipt.
 ASSET_CONDITION_ASSUMED_GOOD: Final = "asset_condition_assumed_good"
@@ -1361,6 +1467,10 @@ MAP_BUILDERS: Final[Mapping[str, Any]] = {
     "agreement_family": _agreement_family,
     "approval_request_policy": _approval_request_policy,
     "asset_condition": _asset_condition,
+    "asset_assignment_basis": _asset_assignment_basis,
+    "asset_assignment_status_by_legacy": _asset_assignment_status_by_legacy,
+    "asset_condition_by_legacy": _asset_condition_by_legacy,
+    "asset_register_basis": _asset_register_basis,
     "asset_event_state_by_legacy": _asset_event_state_by_legacy,
     "asset_event_type_by_legacy": _asset_event_type_by_legacy,
     "asset_state_by_legacy": _asset_state_by_legacy,
@@ -1388,6 +1498,12 @@ MAP_BUILDERS: Final[Mapping[str, Any]] = {
     "stock_movement_basis": _stock_movement_basis,
     "task_priority_by_legacy": _task_priority_by_legacy,
     "task_status_by_legacy": _task_status_by_legacy,
+    "ticket_comment_basis": _ticket_comment_basis,
+    "qualification_basis": _qualification_basis,
+    "vehicle_incident_basis": _vehicle_incident_basis,
+    "customer_status_by_active_flag": _customer_status_by_active_flag,
+    "active_retired_status_by_active_flag": _active_retired_status_by_active_flag,
+    "pay_catalogue_status_by_active_flag": _pay_catalogue_status_by_active_flag,
     "ticket_priority_by_legacy": _ticket_priority_by_legacy,
     "ticket_status_by_legacy": _ticket_status_by_legacy,
     "maintenance_status_by_legacy": _maintenance_status_by_legacy,
@@ -1409,7 +1525,6 @@ MAP_BUILDERS: Final[Mapping[str, Any]] = {
     "expense_evaluation_batch": _expense_evaluation_batch,
     "journal_line": _journal_line,
     "journal_number_by_entry": _journal_number_by_entry,
-    "fiscal_period": _fiscal_period,
     "inventory_item": _inventory_item,
     "lot_status": _lot_status,
     "pay_component": _pay_component,
@@ -1433,7 +1548,6 @@ MAP_BUILDERS: Final[Mapping[str, Any]] = {
     "supplier_invoice_transforms": _transform_map_needs_run_inputs,
     "supplier_payment_schedule": _supplier_payment_schedule,
     "tax_authority_by_level": _tax_authority_by_level,
-    "tenant_currency": _tenant_currency,
     "user_label": _user_label,
     "user_party": _user_party,
     "vehicle_asset": _vehicle_asset,
@@ -1445,6 +1559,8 @@ MAP_BUILDERS: Final[Mapping[str, Any]] = {
 # the census and the gate (``census.MAP_ASSUMPTION_TABLES`` names the tables each is about). ``asset_condition`` has its
 # own branch in ``EnrolmentMaps.get``.
 COUNTED_MAP_BUILDERS: Final[Mapping[str, Any]] = {
+    "asset_assignment_basis": lambda source, dest: asset_assignment_basis(source),
+    "asset_register_basis": lambda source, dest: asset_register_basis(source),
     "pay_component_kind": lambda source, dest: pay_component_kind_basis(source),
     "payslip_line": lambda source, dest: payslip_line_basis(source),
     "project_task_basis": lambda source, dest: project_task_basis(source),
@@ -1674,6 +1790,8 @@ __all__ = [
     "EnrolmentMaps",
     "MapConflict",
     "account_posting_receipt",
+    "asset_assignment_basis",
+    "asset_register_basis",
     "destination_dependencies",
     "pay_component_kind_basis",
     "payslip_line_basis",

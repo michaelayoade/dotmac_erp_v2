@@ -1373,3 +1373,15 @@ def test_e1_enumeration_a_settled_history_always_ends_at_the_real_stock() -> Non
                         else:
                             assert history.v1_on_hand == D(real) == history.v2_end, context
     assert checked > 1000 and held > 0
+
+
+def test_the_stock_section_alone_can_keep_a_run_incomplete_and_unaccepted() -> None:
+    from erp_v2.importer import cli
+
+    assert not cli._stock_section_blocks({"ran": True, "named_lines_not_made": 0})
+    assert not cli._stock_section_blocks({"ran": False})
+    assert cli._stock_section_blocks({"ran": True, "named_lines_not_made": 2})
+    assert cli._stock_section_blocks({"ran": True, "named_lines_not_made": 0, "side_file_error": "OSError"})
+    source = Path(cli.__file__).read_text()
+    assert source.count("not _stock_section_blocks(stock_section)") == 2  # `complete` and `accepted`
+    assert "and not asset_reconciliation_failed" in source  # the asset reconciliation keeps both of its own

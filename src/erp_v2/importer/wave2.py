@@ -169,11 +169,13 @@ WAVE2_PAIRINGS: Final[tuple[Pairing, ...]] = (
             "name": "component_name",
             "expense_account_ref": "expense_account_id",
             "liability_account_ref": "liability_account_id",
+            "status": "is_active",
         },
         # The kind is decided by the COMPONENT (design c0-payslip-lines 3.1): v1 types the employer pension DEDUCTION,
         # v2 holds it as an employer cost. A type nobody ruled is a named refusal.
         lookups={"kind": ("pay_component_kind", "id", "kind")},
-        constants={"status": "active"},
+        # importer small fixes 7 (review M-3, N-1): v1 is_active -> active / retired; NULL is off in v1, so retired
+        fk_rewrites={"status": "pay_catalogue_status_by_active_flag"},
         note="account refs are opaque strings in the module; legacy UUIDs stringify at enrolment; "
         "kind comes from the pay_component_kind map, not from component_type (the employer pension is an "
         "employer cost)",
@@ -181,9 +183,10 @@ WAVE2_PAIRINGS: Final[tuple[Pairing, ...]] = (
     Pairing(
         "mod_payroll.pay_structures",
         "public.salary_structure",
-        renames={"code": "structure_code", "name": "structure_name"},
-        constants={"status": "active"},
-        note="minor_units derives from tenant currency config at enrolment (no legacy column)",
+        renames={"code": "structure_code", "name": "structure_name", "status": "is_active"},
+        fk_rewrites={"status": "pay_catalogue_status_by_active_flag"},
+        note="status from v1 is_active: active / retired, NULL retired like false (importer small fixes 7); "
+        "minor_units derives from tenant currency config at enrolment (no legacy column)",
     ),
     Pairing(
         "mod_payroll.pay_structure_revisions",
@@ -339,19 +342,21 @@ WAVE2_PAIRINGS: Final[tuple[Pairing, ...]] = (
             "name": "jurisdiction_name",
             "subdivision_code": "state_province",
             "authority_id": "jurisdiction_level",
+            "status": "is_active",
         },
-        constants={"status": "active"},
-        fk_rewrites={"authority_id": "tax_authority_by_level"},
-        note="authority_id: legacy jurisdiction_level rewritten through the "
-        "enrolment map built when authorities are GENERATED (one per level); "
+        fk_rewrites={"authority_id": "tax_authority_by_level", "status": "active_retired_status_by_active_flag"},
+        note="status from v1 is_active: active / retired, NULL refused by name (importer small fixes 7: a retired "
+        "jurisdiction must not count as the one active jurisdiction tax_seed requires); authority_id: legacy "
+        "jurisdiction_level rewritten through the enrolment map built when authorities are GENERATED (one per level); "
         "a level with no generated authority is an exception",
     ),
     Pairing(
         "mod_tax.tax_codes",
         "public.tax_code",
-        renames={"code": "tax_code", "name": "tax_name", "tax_kind_code": "tax_type"},
-        constants={"status": "active"},
-        note="jurisdiction_id renames in place (UUID preserved)",
+        renames={"code": "tax_code", "name": "tax_name", "tax_kind_code": "tax_type", "status": "is_active"},
+        fk_rewrites={"status": "active_retired_status_by_active_flag"},
+        note="jurisdiction_id renames in place (UUID preserved); status from v1 is_active: active / retired, NULL "
+        "refused by name (importer small fixes 7)",
     ),
     Pairing(
         "mod_tax.tax_rules",

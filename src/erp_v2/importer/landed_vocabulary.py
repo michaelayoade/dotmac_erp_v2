@@ -42,6 +42,7 @@ def landed_vocabulary() -> tuple[VocabularyColumn, ...]:
     importer lands, or may land once v1 holds rows)."""
 
     from dotmac_approvals.contracts import ApprovalState, DecisionAction
+    from dotmac_assets.contracts import AssetCondition, AssetState, AssignmentStatus
     from dotmac_commercial_agreements.models import AgreementStatus
     from dotmac_forms.contracts import FieldType
     from dotmac_inventory.contracts import CostingMethod, LotStatus, MovementKind, ReservationStatus, SerialStatus
@@ -55,8 +56,17 @@ def landed_vocabulary() -> tuple[VocabularyColumn, ...]:
 
     projects, tickets, inventory, forms = "dotmac-projects", "dotmac-ticketing", "dotmac-inventory", "dotmac-forms"
     approvals, agreements = "dotmac-approvals", "dotmac-commercial-agreements"
+    assets = "dotmac-assets"
     payroll = "dotmac-payroll"
     return (
+        # The asset register (importer fix 7): the state and condition of an asset and the status and conditions of an
+        # assignment each land through a closed map; the module also has a database check on each, so this names an
+        # unreadable word after a pin move, never instead of the check.
+        VocabularyColumn("mod_assets.assets", "state", assets, values(AssetState)),
+        VocabularyColumn("mod_assets.assets", "condition", assets, values(AssetCondition)),
+        VocabularyColumn("mod_assets.asset_assignments", "status", assets, values(AssignmentStatus)),
+        VocabularyColumn("mod_assets.asset_assignments", "condition_on_issue", assets, values(AssetCondition)),
+        VocabularyColumn("mod_assets.asset_assignments", "condition_on_return", assets, values(AssetCondition)),
         VocabularyColumn("mod_projects.projects", "status", projects, values(ProjectStatus)),
         VocabularyColumn("mod_projects.projects", "priority", projects, values(ProjectPriority)),
         # Milestones (milestone_status_by_legacy, constant priority) and v1 tasks (task_status_by_legacy,

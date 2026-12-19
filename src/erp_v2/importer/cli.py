@@ -36,8 +36,8 @@ from types import SimpleNamespace
 import sqlalchemy as sa
 from sqlalchemy.pool import NullPool
 
+from erp_v2.importer import asset_register, legacy_quotes, stock_history
 from erp_v2.importer import census as table_census
-from erp_v2.importer import legacy_quotes, stock_history
 from erp_v2.importer import rejection_gate as gate
 from erp_v2.importer.destination_guard import (
     INCOMPLETE_CODE,
@@ -1063,6 +1063,13 @@ def _stock_balances_not_rebuilt(plan: stock_history.StockPlan | None, purpose: s
     return 1 if plan is not None and purpose != "rehearsal" and plan.source_movements > 0 else 0
 
 
+def _stock_section_blocks(section: Mapping[str, object]) -> bool:
+    """The stock section alone keeps the run incomplete AND unaccepted: the side file could not be written, or named
+    lines the plan calls for were not made (``--mint`` absent, or the step refused or blocked)."""
+
+    return "side_file_error" in section or bool(section.get("named_lines_not_made"))
+
+
 def _stock_lines_made(post_mints: Sequence[MintResult]) -> bool:
     """The named-lines step ran and was neither refused nor blocked (review C6). ``--mint`` alone proves nothing."""
 
@@ -1384,6 +1391,19 @@ def cmd_execute(args: argparse.Namespace) -> int:
             landed_values: dict[str, object] | None = check_landed_values(dest_conn, dest_tables, census_tenant)
         except Exception:
             landed_values = None  # not taken: the census then cannot prove
+        # Asset register reconciliation (review R-4): over what THIS run landed, with its totals checked against the
+        # receipt's own. An apply only: a dry run writes no assets, so its section says it was skipped.
+        try:
+            asset_reconciliation = asset_register.receipt_section(
+                source_conn, dest_conn, result.reports, census_tenant, dry_run=not args.apply
+            )
+        except Exception as exc:  # a reconciliation that raises is named, never a lost receipt after the commit
+            asset_reconciliation = {
+                "ran": False,
+                "balanced": False,
+                "reason": "reconciliation_raised",
+                "error": type(exc).__name__,
+            }
         # Lifecycle staging: fiscal periods / journals / payables
         # documents were inserted at their module-mandated initial
         # status; walk them to legacy final states now that every
@@ -1403,6 +1423,13 @@ def cmd_execute(args: argparse.Namespace) -> int:
             dest_conn.rollback()
     transition_exceptions = [e for outcome in transitions for e in outcome.exceptions]
     transforms_section, transforms_incomplete = _transforms_receipt(enrolment, Path(args.receipt))
+    # A register that does not reconcile (a wrong holder, an extra row, a value row, totals that differ from the
+    # receipt) keeps the run incomplete and unaccepted.
+    # (a dry run writes no assets: its section says it was skipped, `balanced: null`, and never blocks; an apply
+    # blocks unless the section says `balanced: true`)
+    asset_reconciliation_failed = asset_reconciliation is not None and (
+        asset_reconciliation["balanced"] is False or (bool(args.apply) and asset_reconciliation["balanced"] is not True)
+    )
     # Written after the apply commit: a failure here must not lose the receipt; it marks the run incomplete instead.
     cutoff_side_error: str | None = None
     try:
@@ -1420,9 +1447,9 @@ def cmd_execute(args: argparse.Namespace) -> int:
         and not transition_exceptions
         and not sub_origin["incomplete"]
         and not transforms_incomplete
+        and not asset_reconciliation_failed
         and cutoff_side_error is None
-        and "side_file_error" not in stock_section
-        and not stock_section.get("named_lines_not_made")
+        and not _stock_section_blocks(stock_section)
         and not resolution.get("refusal_sources_incomplete")
         and not destination_guard.not_empty
     )
@@ -1543,6 +1570,8 @@ def cmd_execute(args: argparse.Namespace) -> int:
         and ledger_ok
         and not source_unreadable
         and not sub_origin["incomplete"]
+        and not asset_reconciliation_failed
+        and not _stock_section_blocks(stock_section)
     )
     exceptions_sha = exceptions_sha256(
         (*result.exceptions, *transition_exceptions),
@@ -1571,6 +1600,7 @@ def cmd_execute(args: argparse.Namespace) -> int:
         "exceptions_sha256": exceptions_sha,
         "exceptions": _exception_rows(attributed, (*result.exceptions, *transition_exceptions)),
         "sub_origin": sub_origin,
+        "asset_register_reconciliation": asset_reconciliation,
         "legacy_quotes": legacy_quotes.receipt_section(result.reports, dry_run=not args.apply),
         "stock_history": stock_section,
         "destination_guard": destination_guard.as_dict(),

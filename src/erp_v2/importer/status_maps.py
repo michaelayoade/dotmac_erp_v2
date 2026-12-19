@@ -26,12 +26,13 @@ UNMAPPED_KEY: Final = "_unmapped"  # == executor.TRANSFORM_UNMAPPED_KEY
 
 
 def build_map(
-    reason: str, mapped: Mapping[str, str], refused: Iterable[str] = (), *, null_ok: bool = False
+    reason: str, mapped: Mapping[Any, str], refused: Iterable[Any] = (), *, null_ok: bool = False
 ) -> dict[Any, Any]:
     """Closed total map: ``mapped`` labels translate, ``refused`` labels and everything else are named refusals.
 
-    NULL is refused too, unless ``null_ok``: the map then carries no NULL entry, so a NULL value passes through to the
-    column (for an optional column such as a lifecycle event's previous state)."""
+    NULL is refused too, unless ``null_ok`` or the map itself maps NULL (``None`` among ``mapped``: the ruled answer is
+    kept, never overwritten by a refusal). With ``null_ok`` the map carries no NULL entry, so a NULL value passes
+    through to the column (for an optional column such as a lifecycle event's previous state)."""
 
     refusal = {REFUSAL_KEY: reason}
     result: dict[Any, Any] = {label: dict(refusal) for label in refused}
@@ -39,7 +40,7 @@ def build_map(
     if overlap:
         raise ValueError(f"labels both mapped and refused: {sorted(overlap)}")
     result.update(mapped)
-    if not null_ok:
+    if not null_ok and None not in mapped:
         result[None] = dict(refusal)
     result[UNMAPPED_KEY] = dict(refusal)
     return result
@@ -168,6 +169,26 @@ ASSET_STATE_MAPPED: Final[Mapping[str, str]] = {
 # The same translation for a lifecycle event's previous/new state. Both columns are optional, so NULL passes through;
 # any other label (for example a maintenance status carried by a maintenance event) is a named refusal.
 ASSET_EVENT_STATE_MAPPED: Final[Mapping[str, str]] = ASSET_STATE_MAPPED
+
+# v1 hr.AssignmentStatus -> mod_assets.asset_assignments.status (ck_asset_assignments_status). ISSUED is the one current
+# holder (v1 refuses a second ISSUED row for an asset in its service); the other three are closed assignments. The
+# v1 words are the enum NAMES (upper case): a lower-case or unknown word is a named refusal.
+ASSET_ASSIGNMENT_STATUS_MAPPED: Final[Mapping[str, str]] = {
+    "ISSUED": "active",
+    "RETURNED": "returned",
+    "TRANSFERRED": "transferred",
+    "LOST": "lost",
+}
+
+# v1 hr.AssetCondition -> the Starter dotmac-assets AssetCondition (ck_asset_assignments_issue_condition and
+# ck_asset_assignments_return_condition). Both columns are optional, so NULL passes through.
+ASSET_CONDITION_MAPPED: Final[Mapping[str, str]] = {
+    "NEW": "new",
+    "GOOD": "good",
+    "FAIR": "fair",
+    "POOR": "poor",
+    "DAMAGED": "damaged",
+}
 
 # v1 AssetLifecycleEvent.event_type -> the Starter dotmac-assets event names (service.py). OWNERSHIP_CHANGED has no
 # exact v2 name and keeps its v1 label; the free-form maintenance label (<entity>_<from>_TO_<to>) is not listed, so it
@@ -304,11 +325,28 @@ FORM_FIELD_TYPE_MAPPED: Final[Mapping[str, str]] = {
 FORM_SUBMISSION_STATUS_MAPPED: Final[Mapping[str, str]] = {"SUBMITTED": "submitted"}
 FORM_SUBMISSION_STATUS_REFUSED: Final = ("VOIDED",)
 
+# v1 ``is_active`` (a boolean) -> a v2 customer account status (importer small fixes 7, review H-1). v1 deactivation is
+# reversible (it refuses invoices and receipts, and the flag can be set again), so it is ``SUSPENDED``, never ``CLOSED``
+# (final). Nothing lands as ``PROSPECT``. The v2 words are upper case (dotmac_customers AccountStatus). The keys are the
+# two booleans: a NULL or any other value is a named refusal (v1 holds a NOT NULL boolean, so none is expected).
+CUSTOMER_ACTIVE_MAPPED: Final[Mapping[Any, str]] = {True: "ACTIVE", False: "SUSPENDED"}
+
+# v1 ``is_active`` -> the status of a reference row that v2 holds as ``active`` or ``retired`` (pay components, pay
+# structures, tax jurisdictions, tax codes, bank institutions; review M-3). One shared closed map. v1 hides a row with
+# the flag false; it is retired, not refused, because history (assignments, payslips, invoices) still points at it.
+ACTIVE_RETIRED_MAPPED: Final[Mapping[Any, str]] = {True: "active", False: "retired"}
+
+# The same flag for the two payroll catalogue tables only (pay components, pay structures; review N-1). Their v1 column
+# is nullable with no database default, and v1 reads NULL as off everywhere (every picker tests ``is True``), so NULL
+# lands ``retired`` like false, not as a refusal that would take the structure's assignments and payslips with it. The
+# other three tables keep refusing NULL (their v1 columns are NOT NULL).
+PAY_CATALOGUE_ACTIVE_MAPPED: Final[Mapping[Any, str]] = {True: "active", False: "retired", None: "retired"}
+
 # Maps whose NULL is not an error (see ASSET_EVENT_STATE_MAPPED).
-NULL_PASSES: Final = frozenset({"asset_event_state_by_legacy"})
+NULL_PASSES: Final = frozenset({"asset_event_state_by_legacy", "asset_condition_by_legacy"})
 
 # map name (as declared in a pairing's fk_rewrites) -> (refusal reason, mapped labels, ruled-out labels)
-STATUS_MAP_SPECS: Final[Mapping[str, tuple[str, Mapping[str, str], tuple[str, ...]]]] = {
+STATUS_MAP_SPECS: Final[Mapping[str, tuple[str, Mapping[Any, str], tuple[Any, ...]]]] = {
     "applicant_status_by_legacy": ("job_applicant_status_unmapped", APPLICANT_MAPPED, APPLICANT_REFUSED),
     "interview_status_by_legacy": ("interview_status_unmapped", INTERVIEW_MAPPED, INTERVIEW_REFUSED),
     "offer_status_by_legacy": ("job_offer_status_unmapped", OFFER_MAPPED, OFFER_REFUSED),
@@ -333,6 +371,12 @@ STATUS_MAP_SPECS: Final[Mapping[str, tuple[str, Mapping[str, str], tuple[str, ..
     "asset_state_by_legacy": ("asset_state_unmapped", ASSET_STATE_MAPPED, ()),
     "asset_event_state_by_legacy": ("asset_lifecycle_event_state_unmapped", ASSET_EVENT_STATE_MAPPED, ()),
     "asset_event_type_by_legacy": ("asset_lifecycle_event_type_unmapped", ASSET_EVENT_TYPE_MAPPED, ()),
+    "asset_assignment_status_by_legacy": (
+        "asset_assignment_status_unmapped",
+        ASSET_ASSIGNMENT_STATUS_MAPPED,
+        (),
+    ),
+    "asset_condition_by_legacy": ("asset_assignment_condition_unmapped", ASSET_CONDITION_MAPPED, ()),
     "project_status_by_legacy": ("project_status_unmapped", PROJECT_STATUS_MAPPED, ()),
     "project_priority_by_legacy": ("project_priority_unmapped", PROJECT_PRIORITY_MAPPED, ()),
     "task_status_by_legacy": ("project_task_status_unmapped", TASK_STATUS_MAPPED, ()),
@@ -353,6 +397,9 @@ STATUS_MAP_SPECS: Final[Mapping[str, tuple[str, Mapping[str, str], tuple[str, ..
     "serial_status_by_legacy": ("inventory_serial_status_unmapped", SERIAL_STATUS_MAPPED, ()),
     "form_field_type_by_legacy": ("form_field_type_unmapped", FORM_FIELD_TYPE_MAPPED, ()),
     "form_answer_field_type_by_legacy": ("form_answer_field_type_unmapped", FORM_FIELD_TYPE_MAPPED, ()),
+    "customer_status_by_active_flag": ("customer_active_flag_unmapped", CUSTOMER_ACTIVE_MAPPED, ()),
+    "active_retired_status_by_active_flag": ("active_flag_unmapped", ACTIVE_RETIRED_MAPPED, ()),
+    "pay_catalogue_status_by_active_flag": ("pay_catalogue_active_flag_unmapped", PAY_CATALOGUE_ACTIVE_MAPPED, ()),
     "form_submission_status_by_legacy": (
         "form_submission_status_unmapped",
         FORM_SUBMISSION_STATUS_MAPPED,

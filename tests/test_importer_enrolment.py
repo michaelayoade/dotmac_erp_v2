@@ -106,8 +106,6 @@ def test_destination_built_maps() -> None:
             "INSERT INTO mod_procurement.sourcing_event_lines VALUES ('sl2',NULL)",
             "CREATE TABLE mod_banking.bank_institutions (id TEXT, code TEXT, name TEXT)",
             "INSERT INTO mod_banking.bank_institutions VALUES ('b1','044','Access')",
-            "CREATE TABLE mod_accounting.fiscal_periods (id TEXT, end_date TEXT)",
-            "INSERT INTO mod_accounting.fiscal_periods VALUES ('fp1','2026-01-31')",
             "CREATE TABLE mod_inventory.items (id TEXT, base_uom TEXT)",
             "INSERT INTO mod_inventory.items VALUES ('it1','each')",
         )
@@ -117,7 +115,6 @@ def test_destination_built_maps() -> None:
     assert maps.get("tax_authority_by_level") == {"federal": "a1"}
     assert maps.get("sourcing_line_by_requisition_line") == {"rl1": "sl1"}
     assert maps.get("bank_institution_by_account") == {"ba1": "b1"}
-    assert maps.get("fiscal_period") == {"fp1": {"end_date": "2026-01-31"}}
     assert maps.get("inventory_item") == {"it1": {"base_uom": "each"}}
     assert maps.get("pay_component") == {
         "c1": {"code": "BASIC", "name": "Basic pay", "kind": "earning", "prorates": True}

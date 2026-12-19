@@ -601,6 +601,28 @@ def test_a_statutory_rule_gets_no_basis_rows_because_the_import_refuses_the_rule
     assert dst.execute(sa.text("SELECT rule_id FROM mod_payroll.pay_rule_bases")).scalars().all() == ["e1"]
 
 
+def test_a_statutory_component_without_an_abbreviation_gets_no_basis_rows_either() -> None:
+    # importer small fixes 7 (#119 review N-1): the statutory list used to be built only from components that have an
+    # abbreviation, so a statutory component without one slipped past the skip while its rule was refused by the map
+    src = _conn(
+        (
+            *_BASE,
+            "INSERT INTO public.salary_component VALUES ('c-nhf','t1',NULL,0,'NHF','DEDUCTION',1)",
+            "CREATE TABLE public.salary_structure (structure_id TEXT, organization_id TEXT)",
+            "INSERT INTO public.salary_structure VALUES ('st1','t1')",
+            # NHF (statutory, no abbreviation) at 2.5% of BSC, and an ordinary component at 10% of BSC
+            "INSERT INTO public.salary_structure_deduction VALUES ('d1','st1','c-nhf',NULL,1,'BSC * 0.025',NULL)",
+            "INSERT INTO public.salary_structure_earning VALUES ('e1','st1','c-odd',NULL,1,'BSC * 0.1',NULL)",
+        )
+    )
+    maps = EnrolmentMaps(src, _conn(()))
+    assert maps.get("payroll_rule_conversion")["d1"] == {"_refusal": payslip_lines.REASON_STATUTORY_RULE}
+    dst = _conn(("CREATE TABLE mod_payroll.pay_rule_bases (id TEXT, tenant_id TEXT, rule_id TEXT, component_id TEXT)",))
+    result = run_mint_step("pay_rule_bases", src, dst, CTX)
+    assert result.created == 1 and result.blockers == []
+    assert dst.execute(sa.text("SELECT rule_id FROM mod_payroll.pay_rule_bases")).scalars().all() == ["e1"]
+
+
 def test_the_payroll_columns_without_a_database_check_are_on_the_landed_value_list() -> None:
     # #118's landed-value check: a closed-vocabulary column with no database check lets an unreadable word land
     from dotmac_payroll.models import PayComponent, PayrollCalculationLine, PayStructureRule
