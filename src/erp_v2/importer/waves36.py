@@ -18,6 +18,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Final
 
+from erp_v2.importer import claims
 from erp_v2.importer.spec import (
     SourceRowRefusal,
     TransformSpec,
@@ -404,9 +405,24 @@ WAVE3_PAIRINGS: Final[tuple[Pairing, ...]] = (
         "public.expense_claim",
         renames={"reference": "claim_number", "claimant_party_id": "employee_id"},
         fk_rewrites={"claimant_party_id": "employee_party"},
-        note="claimant is a Party id: rewritten through the employee->party map from the people import",
+        lookups={
+            "status": (claims.STATUS_MAP, "id", "status"),
+            "decision_reason": (claims.STATUS_MAP, "id", "decision_reason"),
+            "decided_at": (claims.STATUS_MAP, "id", "decided_at"),
+            "cancelled_at": (claims.STATUS_MAP, "id", "cancelled_at"),
+        },
+        note="claimant is a Party id: rewritten through the employee->party map from the people import. Design "
+        "c0-status-words 3.3: every claim lands DRAFT (v2's triggers refuse new lines once a claim leaves draft) and "
+        "the status walk (transitions) takes it to its final word; the per-claim map (claims.claim_status_basis) reads "
+        "the amount to pay, the amount paid and the origin, refuses what the design refuses by name, and carries the "
+        "rejection/withdrawal reason, the decision date and the cancellation date. request_id is never filled",
     ),
-    Pairing("mod_expenses.expense_claim_lines", "public.expense_claim_item"),
+    Pairing(
+        "mod_expenses.expense_claim_lines",
+        "public.expense_claim_item",
+        fk_rewrites={"claim_id": claims.LANDED_MAP},
+        note="a line of a claim that does not land is a named refusal, claim_not_landed (design 3.7)",
+    ),
     Pairing(
         "mod_expenses.expense_policies",
         "public.expense_limit_rule",
@@ -424,10 +440,12 @@ WAVE3_PAIRINGS: Final[tuple[Pairing, ...]] = (
     Pairing(
         "mod_expenses.expense_lifecycle_events",
         "public.expense_claim_action",
-        renames={"to_status": "status", "occurred_at": "created_at"},
-        note="actor_reference stays MISSING: legacy actions record no actor "
-        "column; enrolment rules system-actor attribution or exceptions "
-        "per action_type at rehearsal - never invented here",
+        renames={"occurred_at": "created_at"},
+        constants={"actor_reference": claims.ACTOR_NOT_RECORDED},
+        lookups={"to_status": (claims.ACTION_MAP, "id", "to_status")},
+        note="design c0-status-words 7.1: the step comes from the v1 action TYPE and only finished actions are steps "
+        "(claims.claim_action_basis); posting, linking an advance and making a supplier invoice are not status "
+        "changes and are refused by name; v1 records no actor, so the actor is written as 'not recorded in v1'",
     ),
     Pairing(
         "mod_expenses.expense_requests",

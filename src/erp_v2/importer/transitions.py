@@ -48,6 +48,7 @@ from uuid import UUID
 
 import sqlalchemy as sa
 
+from erp_v2.importer import claims
 from erp_v2.importer.executor import RowException
 from erp_v2.importer.history_cutoff import REFUSAL_REQUIRED, HistoryCutoffRefused, bind, not_landed_predicate
 from erp_v2.importer.ledger_complete import NO_MODULE_STATUS_REASON
@@ -84,6 +85,14 @@ _LIFECYCLES: dict[str, dict[str, tuple[str, ...] | None]] = {
         "VOID": ("VOID",),
         "REJECTED": None,
     },
+}
+
+# Claims (design c0-status-words 3.3): the path is keyed by the v2 word the per-claim map chose, not by the v1 word
+# (the map also reads amounts and origin), and the walk starts from the lower-case initial word.
+_LIFECYCLES["mod_expenses.expense_claims"] = dict(claims.PATHS)
+_INITIAL_STATUS: dict[str, str] = {
+    "mod_accounting.fiscal_periods": "FUTURE",
+    "mod_expenses.expense_claims": claims.INITIAL,
 }
 
 # Extra SET clause applied on the journal DRAFT->POSTED step.
@@ -405,19 +414,25 @@ def _run_family(
         cutoff_where = " WHERE NOT " + not_landed_predicate(
             spec.history_cutoff, spec.source_table, id_source, spec.column_map.get("journal_id")
         )
-    select_sql = (
+    select_sql: sa.TextClause | None = (
         bind(f"SELECT {id_source}, status FROM {spec.source_table}{cutoff_where}", history_cutoff)  # noqa: S608
         if cutoff_where and history_cutoff is not None
         else sa.text(f"SELECT {id_source}, status FROM {spec.source_table}")  # noqa: S608
     )
     by_status: dict[str, list[Any]] = {}
+    if spec.destination_table == claims.CLAIM_TABLE:
+        # Claims are grouped by the word the per-claim map chose; refused claims never landed and are not walked.
+        for claim_id, final in claims.final_statuses(source).items():
+            by_status.setdefault(final, []).append(claim_id)
+        select_sql = None
     # A loser of a declared unique winner was refused at the executor ("duplicate_key_superseded:..."): it was never
     # imported, so it has no status to walk and must not get a second, false "row imported" exception.
     superseded = superseded_keys(source, spec, id_source) if spec.unique_winner is not None else frozenset()
-    for row in source.execute(select_sql).mappings():
-        if superseded and str(row[id_source]) in superseded:
-            continue
-        by_status.setdefault(str(row["status"]), []).append(row[id_source])
+    if select_sql is not None:
+        for row in source.execute(select_sql).mappings():
+            if superseded and str(row[id_source]) in superseded:
+                continue
+            by_status.setdefault(str(row["status"]), []).append(row[id_source])
 
     # Journal REVERSED rows: the module trigger only accepts the
     # POSTED -> REVERSED update when reversal_journal_id changes
@@ -565,7 +580,7 @@ def _run_family(
             from_status = (
                 path[path.index(target) - 1]
                 if path.index(target) > 0
-                else ("FUTURE" if spec.destination_table == "mod_accounting.fiscal_periods" else "DRAFT")
+                else _INITIAL_STATUS.get(spec.destination_table, "DRAFT")
             )
             moved = 0
             for start in range(0, len(moving), _BATCH):
@@ -662,6 +677,7 @@ def run_transitions(
         "mod_accounting.fiscal_periods",
         "mod_accounting.journal_entries",
         "mod_payables.supplier_invoices",
+        claims.CLAIM_TABLE,
     ):
         spec = by_dest.get(dest_table)
         if spec is None:

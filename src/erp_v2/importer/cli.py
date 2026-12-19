@@ -36,7 +36,7 @@ from types import SimpleNamespace
 import sqlalchemy as sa
 from sqlalchemy.pool import NullPool
 
-from erp_v2.importer import asset_register, legacy_quotes, stock_history
+from erp_v2.importer import asset_register, claims, legacy_quotes, stock_history
 from erp_v2.importer import census as table_census
 from erp_v2.importer import rejection_gate as gate
 from erp_v2.importer.destination_guard import (
@@ -1055,6 +1055,20 @@ def _stock_unsettled(plan: stock_history.StockPlan | None, purpose: str) -> int:
     return plan.unsettled_histories if plan is not None and purpose != "rehearsal" else 0
 
 
+def _paid_claims_payable(
+    source: sa.Connection, dest: sa.Connection, specs: Sequence[TransformSpec], tenant_hex: str | None
+) -> int | None:
+    """Design c0-status-words 3.5: v1 paid claims in a payable v2 state (must be 0). 0 when the run has no claim
+    pairing; None when the check could not be taken (the census then cannot prove)."""
+
+    if not any(s.destination_table == claims.CLAIM_TABLE and s.source_row_refusal is None for s in specs):
+        return 0
+    try:
+        return claims.paid_claims_in_payable_state(source, dest, tenant_hex)
+    except Exception:
+        return None
+
+
 def _stock_balances_not_rebuilt(plan: stock_history.StockPlan | None, purpose: str) -> int:
     """1 for every run that is not a rehearsal and carries stock movements: the importer writes movements only and
     the balances projection cannot be rebuilt yet (the rebuild command is a follow-up PR), so v2's stock page would be
@@ -1417,6 +1431,8 @@ def cmd_execute(args: argparse.Namespace) -> int:
             void_governance=_void_governance(manifest),
             history_cutoff=history_cutoff,
         )
+        # After the status walk, before the commit: the check reads what this run left in a payable state.
+        paid_claims_payable = _paid_claims_payable(source_conn, dest_conn, executable, census_tenant)
         if args.apply:
             dest_conn.commit()  # post-mints; specs committed per spec
         else:
@@ -1506,6 +1522,7 @@ def cmd_execute(args: argparse.Namespace) -> int:
             stock_history_blocks=(enrolment.stock_plan().blocking_histories if enrolment.stock_plan() else 0),
             stock_history_unsettled=_stock_unsettled(enrolment.stock_plan(), manifest.purpose),
             stock_balances_not_rebuilt=_stock_balances_not_rebuilt(enrolment.stock_plan(), manifest.purpose),
+            paid_claims_payable=paid_claims_payable,
         )
         gate_families = gate.collect_families(attributed, census_section)
         gate_section = gate.evaluate(

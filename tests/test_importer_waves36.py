@@ -945,7 +945,6 @@ def test_wave36_rulings_narrow_missing_to_named_decisions() -> None:
     assert all(s.executable for s in specs if s.destination_table == "mod_projects.project_tasks")
 
     expected_missing = {
-        "mod_expenses.expense_lifecycle_events": ("actor_reference",),
         "mod_procurement.bid_evaluations": ("content_sha256",),
         "mod_expenses.expense_requests": ("needed_by",),
         "mod_documents.documents": ("sensitivity", "handling_instructions"),

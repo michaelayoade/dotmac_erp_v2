@@ -40,7 +40,15 @@ from typing import Any, Final
 
 import sqlalchemy as sa
 
-from erp_v2.importer import asset_register, legacy_quotes, payslip_lines, project_tasks, status_maps, stock_history
+from erp_v2.importer import (
+    asset_register,
+    claims,
+    legacy_quotes,
+    payslip_lines,
+    project_tasks,
+    status_maps,
+    stock_history,
+)
 from erp_v2.importer.minting import (
     MAP_MINTS,
     VEHICLE_ASSET_SOURCE_PREFIX,
@@ -328,6 +336,18 @@ def ticket_comment_basis(source: sa.Connection) -> dict[Any, dict[str, Any]]:
 
 def _ticket_comment_basis(source: sa.Connection, dest: sa.Connection) -> dict[Any, dict[str, Any]]:
     return ticket_comment_basis(source)
+
+
+def _claim_status_basis(source: sa.Connection, dest: sa.Connection) -> dict[Any, dict[str, Any]]:
+    return claims.claim_status_basis(source)[0]
+
+
+def _claim_landed(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return claims.claim_landed(source)
+
+
+def _claim_action_basis(source: sa.Connection, dest: sa.Connection) -> dict[Any, dict[str, Any]]:
+    return claims.claim_action_basis(source)
 
 
 def _customer_status_by_active_flag(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
@@ -1499,6 +1519,9 @@ MAP_BUILDERS: Final[Mapping[str, Any]] = {
     "task_priority_by_legacy": _task_priority_by_legacy,
     "task_status_by_legacy": _task_status_by_legacy,
     "ticket_comment_basis": _ticket_comment_basis,
+    claims.STATUS_MAP: _claim_status_basis,
+    claims.LANDED_MAP: _claim_landed,
+    claims.ACTION_MAP: _claim_action_basis,
     "qualification_basis": _qualification_basis,
     "vehicle_incident_basis": _vehicle_incident_basis,
     "customer_status_by_active_flag": _customer_status_by_active_flag,
@@ -1560,6 +1583,7 @@ MAP_BUILDERS: Final[Mapping[str, Any]] = {
 # own branch in ``EnrolmentMaps.get``.
 COUNTED_MAP_BUILDERS: Final[Mapping[str, Any]] = {
     "asset_assignment_basis": lambda source, dest: asset_assignment_basis(source),
+    claims.STATUS_MAP: lambda source, dest: claims.claim_status_basis(source),
     "asset_register_basis": lambda source, dest: asset_register_basis(source),
     "pay_component_kind": lambda source, dest: pay_component_kind_basis(source),
     "payslip_line": lambda source, dest: payslip_line_basis(source),
