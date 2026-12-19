@@ -181,12 +181,11 @@ def test_assets_land_with_the_mapped_state_and_the_assumed_condition() -> None:
     assert reasons == dict.fromkeys(("BOGUS", "NULLED"), "transform_queue:asset_state_unmapped")
     assert all("BOGUS" not in e.reason for e in report.exceptions)  # the label never reaches the receipt
     # the condition assumption is counted over the source assets: 1 evidence, 1 damaged, 7 good
-    assert maps.assumptions() == {
-        "asset_condition": {
-            "asset_condition_from_evidence": 1,
-            "asset_condition_assumed_good": 7,
-            "asset_condition_assumed_damaged": 1,
-        }
+    # (importer fix 7: the register map is built for the same spec; its counts: test_importer_asset_register.py)
+    assert maps.assumptions()["asset_condition"] == {
+        "asset_condition_from_evidence": 1,
+        "asset_condition_assumed_good": 7,
+        "asset_condition_assumed_damaged": 1,
     }
 
 

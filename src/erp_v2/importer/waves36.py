@@ -614,25 +614,47 @@ WAVE3_PAIRINGS: Final[tuple[Pairing, ...]] = (
             "code": "asset_number",
             "state": "status",
             "acquired_on": "acquisition_date",
-            "tag": "barcode",
         },
         fk_rewrites={"state": "asset_state_by_legacy"},
         lookups={
             "kind": ("asset_kind", "id", "kind"),
             "condition": ("asset_condition", "id", "condition"),
+            "serial_number": ("asset_register_basis", "id", "serial_number"),
+            "tag": ("asset_register_basis", "id", "tag"),
         },
         note="kind from the legacy category_code; state through the closed asset_state_by_legacy map; condition "
         "from the latest assignment condition evidence (enum-exact values only). v1 records no condition: without "
         "evidence it is ASSUMED (ruling M2: 'good', and 'damaged' for FAULTY) and the receipt counts the assumption "
-        "(census assumptions, a gate family). Valuation columns are finance-owned (asset books), not "
-        "asset-registry data",
+        "(census assumptions, a gate family). Asset register WITHOUT values (importer fix 7): serial number and tag "
+        "(v1 barcode) come from the asset_register_basis map (a blank lands as absent; one that two landing assets "
+        "share is withheld from both and counted; a blank code or name is a named refusal). Cost, depreciation, "
+        "book value and every other valuation column are finance-owned (asset books, from Finance's signed list): "
+        "they are not landed, are counted per asset as waiting for that list, and no book, event or journal is "
+        "created. An asset without a book can never be depreciated (the run reads books only)",
     ),
     Pairing(
         "mod_assets.asset_assignments",
         "public.asset_assignment",
-        renames={"custodian_id": "employee_id", "starts_on": "issued_on"},
-        fk_rewrites={"custodian_id": "employee_party"},
-        note="custodian rewritten through the employee->party map",
+        renames={
+            "custodian_id": "employee_id",
+            "starts_on": "issued_on",
+            "expected_return_on": "expected_return_date",
+            "preceding_assignment_id": "transfer_from_assignment_id",
+        },
+        fk_rewrites={
+            "custodian_id": "employee_party",
+            "status": "asset_assignment_status_by_legacy",
+            "condition_on_issue": "asset_condition_by_legacy",
+            "condition_on_return": "asset_condition_by_legacy",
+        },
+        lookups={"ended_on": ("asset_assignment_basis", "id", "ended_on")},
+        deferred=("preceding_assignment_id",),
+        note="custodian rewritten through the employee->party map; importer fix 7: status (ISSUED active, RETURNED "
+        "returned, TRANSFERRED transferred, LOST lost) and both conditions are closed maps (unknown, lower-case and "
+        "NULL status words are named refusals; a NULL condition passes); ended_on is v1's returned_on through the "
+        "asset_assignment_basis map, which refuses by name an asset with two active assignments and an active "
+        "assignment that has an end date, and counts closed assignments with no end date (v1 sets none for a "
+        "transfer); the predecessor link (a transfer) is set after all assignments landed (deferred)",
     ),
     Pairing(
         "mod_assets.asset_disposals",

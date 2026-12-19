@@ -635,3 +635,40 @@ approved list and its gate were approved with "Go: build the three PRs" (registe
   the snapshot.
 - **Dates.** `starts_at`, `due_at` and `completed_at` are dates at 00:00 UTC (the UTC session pin of fix 5; `completed_at`
   is written as an explicit UTC midnight, so it does not depend on the session). Compare as dates.
+
+### Importer fix 7: the asset register without values
+
+- **What lands.** v1 `fa.asset` lands in `mod_assets.assets` (code, name, kind, state, condition, serial number, tag,
+  site id, acquisition date) and v1 `hr.asset_assignment` in `mod_assets.asset_assignments` (who holds it, with the end
+  date, the expected return date, both conditions and the transfer link). Ids are kept. **No value lands:** cost,
+  depreciation, impairment, revaluation, book value, life, method, start date and currency wait for Finance's signed
+  list and a Starter finance change (a held book). No book, depreciation line, accounting event, consequence or journal
+  row is created, so no asset can be depreciated or posted by this step.
+- **Values are accounted for, never dropped and never refused.** Every v1 asset that holds a figure (any money column
+  other than zero, or a depreciation start date) is counted in `asset_values_waiting_for_signed_list`; assets with no
+  cost figure at all in `asset_cost_missing_waiting_for_signed_list`. Both are counted over every source asset, a refused
+  one included, because the signed list covers all of them. They are counts of assets, never an amount.
+- **Refused by name** (`transform_queue:<code>`, one row each in the census and the gate): `asset_state_unmapped` (closed
+  map; unknown, lower-case and NULL words), `asset_code_unusable`, `asset_name_unusable` (blank or over-long),
+  `asset_assignment_status_unmapped`, `asset_assignment_condition_unmapped`,
+  `asset_assignment_two_active_for_one_asset` (both assignments), `asset_assignment_active_with_end_date`. An assignment
+  whose asset did not land is refused by the foreign key guard.
+- **Counted conditions** (gate families `assumption:<code>`, each needs a ruling): `asset_serial_withheld_duplicate` and
+  `asset_tag_withheld_duplicate` (shared by two landing assets, withheld from both, assets land),
+  `asset_location_reference_without_site` (the site id lands, the name waits for Starter people 0.1.0a3),
+  `asset_parent_link_not_carried`, `asset_holder_without_active_assignment`, `asset_holder_differs_from_active_assignment`
+  (source `public.asset`), and `asset_assignment_closed_without_end_date` (source `public.asset_assignment`).
+- **The vehicle entries** (`legacy-vehicle:` source references, made by the `vehicle_assets` mint after the specs) are
+  outside all of this: no cost, no book. The reconciliation counts them apart (v1 assets + minted entries = v2 assets).
+- **Landed-value check.** `mod_assets.assets.state` and `.condition` and `mod_assets.asset_assignments.status`,
+  `.condition_on_issue` and `.condition_on_return` are on the list read from the locked dotmac-assets enums.
+- **Reconciliation** (`asset_register.reconcile(source, destination, tenant_id=...)`, SELECT only; counts, state words and
+  table names): source assets = landed + named refusals; destination assets = landed + minted vehicle entries; source
+  assignments = landed + named refusals; the five finance tables (books, depreciation lines, events, consequences,
+  consequence lines) hold no row; landed assets agree on code, state, serial and tag; a landed holder is a landed party.
+  An asset that is absent for no reason is the finding `asset_missing_without_a_reason`; an unreadable finance table is a
+  finding, never zero. It is not wired into `execute`; the packet runs it over the landed destination and the snapshot.
+- **Not covered here.** Opening books and any value (Finance's list, Starter finance 0.3.0a1); the site name (people
+  0.1.0a3); asset classes; the 266 undumped v1 tables; the v1 depreciation runs (their own pairing, untouched); the custodian
+  guard that names a holder who never landed as a party (the small-fixes change owns `soft_parents` on the assignment
+  pairing).
