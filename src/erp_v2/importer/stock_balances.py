@@ -10,7 +10,11 @@ negative result. It also refuses an INACTIVE item or warehouse, and it does not 
 lists the pairs it cannot rebuild instead of failing: inactive with no stock needs nothing; inactive WITH stock must be
 named and settled in v1 (re-activated or counted to zero) before the packet goes on. Ids and counts only.
 
-The caller owns the transaction (this step flushes, never commits)."""
+The caller owns the transaction (this step flushes, never commits). The tables enforce tenant row security: a session
+without the tenant set sees no rows and would read as an empty, finished rebuild. The step therefore refuses a session
+whose tenant setting is not the tenant asked for, returns ``pairs`` (item and warehouse pairs with a movement) and is
+never ``complete`` when that is 0. Run it through ``erp_v2.importer.stock_balances_cli``, which binds the database
+runtime first and commits only when complete."""
 
 from __future__ import annotations
 
@@ -27,15 +31,34 @@ class RebuildResult:
     inactive_without_stock: int
     inactive_with_stock: tuple[tuple[str, str], ...]  # (item id, warehouse id): name and settle these in v1
     refused: tuple[tuple[str, str, str], ...]  # (item id, warehouse id, the module's error class)
+    pairs: int = 0  # item and warehouse pairs with a movement; the packet compares it with the histories that landed
 
     @property
     def complete(self) -> bool:
-        """Every pair with stock now has its balance."""
+        """Every pair with stock now has its balance, and there was at least one pair to rebuild."""
 
-        return not self.inactive_with_stock and not self.refused
+        return self.pairs > 0 and not self.inactive_with_stock and not self.refused
 
 
-def rebuild_balances(db: Session, *, tenant_id: UUID) -> RebuildResult:
+class TenantNotSet(Exception):
+    """The session's tenant setting is not the tenant asked for: row security would hide every row."""
+
+
+def _require_scope(db: Session, tenant_id: UUID | None) -> None:
+    from dotmac_kernel.session_runtime import CANONICAL_TENANT_SETTING
+    from sqlalchemy import text
+
+    if tenant_id is None:
+        raise TenantNotSet("tenant_required")
+    current = db.execute(
+        text("SELECT pg_catalog.current_setting(:name, true)"), {"name": CANONICAL_TENANT_SETTING}
+    ).scalar()
+    if not current or str(current) != str(tenant_id):
+        raise TenantNotSet("session_tenant_not_set")
+
+
+def rebuild_balances(db: Session, *, tenant_id: UUID | None) -> RebuildResult:
+    _require_scope(db, tenant_id)
     from dotmac_inventory.models import Item, StockMovement, Warehouse
     from dotmac_inventory.service import InventoryError, rebuild_balance
 
@@ -67,7 +90,7 @@ def rebuild_balances(db: Session, *, tenant_id: UUID) -> RebuildResult:
             continue
         rebuilt += 1
     db.flush()
-    return RebuildResult(rebuilt, inactive_without_stock, tuple(inactive_with_stock), tuple(refused))
+    return RebuildResult(rebuilt, inactive_without_stock, tuple(inactive_with_stock), tuple(refused), len(pairs))
 
 
-__all__ = ["RebuildResult", "rebuild_balances"]
+__all__ = ["RebuildResult", "TenantNotSet", "rebuild_balances"]

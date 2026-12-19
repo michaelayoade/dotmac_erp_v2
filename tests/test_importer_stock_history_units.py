@@ -969,9 +969,81 @@ def test_the_rebuild_step_is_a_separate_callable_that_never_commits() -> None:
 
     source = Path(stock_balances.__file__).read_text()
     assert "rebuild_balance(" in source and ".commit(" not in source and "stock_balances" in source
-    assert stock_balances.RebuildResult(1, 0, (), ()).complete
-    assert not stock_balances.RebuildResult(1, 0, (("a", "b"),), ()).complete
-    assert not stock_balances.RebuildResult(1, 0, (), (("a", "b", "InventoryError"),)).complete
+    assert stock_balances.RebuildResult(1, 0, (), (), 1).complete
+    assert not stock_balances.RebuildResult(1, 0, (("a", "b"),), (), 2).complete
+    assert not stock_balances.RebuildResult(1, 0, (), (("a", "b", "InventoryError"),), 2).complete
+    # C5: no pairs seen is never a finished rebuild (a session without its tenant sees nothing)
+    assert not stock_balances.RebuildResult(0, 0, (), (), 0).complete
+
+
+def test_c5_a_rebuild_without_a_tenant_is_refused_before_any_query() -> None:
+    from erp_v2.importer import stock_balances
+
+    with pytest.raises(stock_balances.TenantNotSet):
+        stock_balances.rebuild_balances(object(), tenant_id=None)  # type: ignore[arg-type]
+
+
+def _command(env: dict[str, str], *args: str):
+    import os
+    import subprocess
+    import sys
+
+    base = {k: v for k, v in os.environ.items() if k not in stock_balances_cli_forbidden()}
+    base.pop("ERP_STOCK_REBUILD_DATABASE_URL", None)
+    base.update(env)
+    code = (
+        "import sys; from erp_v2.importer import stock_balances_cli as c; rc = c.main(sys.argv[1:]); "
+        "print('KERNEL_DB_IMPORTED=' + str('dotmac_kernel.db' in sys.modules)); sys.exit(rc)"
+    )
+    return subprocess.run(  # noqa: S603
+        [sys.executable, "-c", code, *args], env=base, capture_output=True, text=True, timeout=120, check=False
+    )
+
+
+def stock_balances_cli_forbidden() -> tuple[str, ...]:
+    from erp_v2.importer import stock_balances_cli
+
+    return stock_balances_cli.FORBIDDEN_ENV
+
+
+def test_c7_the_command_refuses_in_its_own_process_before_the_kernel_database_module_is_imported(tmp_path) -> None:
+    receipt = str(tmp_path / "r.json")
+    tenant = "00000000-0000-4000-8000-000000000001"
+    missing = _command({}, "--tenant-id", tenant, "--receipt", receipt)
+    assert missing.returncode == 2 and '"database_materials_required"' in missing.stdout
+    other = _command(
+        {"DATABASE_URL": "postgresql://u@192.0.2.1/x", "ERP_STOCK_REBUILD_DATABASE_URL": "postgresql://u@192.0.2.1/x"},
+        "--tenant-id",
+        tenant,
+        "--receipt",
+        receipt,
+    )
+    assert other.returncode == 2 and '"forbidden_database_materials"' in other.stdout
+    sqlite = _command({"ERP_STOCK_REBUILD_DATABASE_URL": "sqlite://"}, "--tenant-id", tenant, "--receipt", receipt)
+    assert sqlite.returncode == 2 and '"postgresql_required"' in sqlite.stdout
+    for run in (missing, other, sqlite):
+        assert "KERNEL_DB_IMPORTED=False" in run.stdout and "192.0.2.1" not in run.stdout
+    assert not Path(receipt).exists()
+    (tmp_path / "there.json").write_text("{}")
+    exists = _command(
+        {"ERP_STOCK_REBUILD_DATABASE_URL": "postgresql://u@192.0.2.1/x"},
+        "--tenant-id",
+        tenant,
+        "--receipt",
+        str(tmp_path / "there.json"),
+    )
+    assert exists.returncode == 2 and '"receipt_exists"' in exists.stdout
+
+
+def test_c7_the_command_binds_the_runtime_strictly_before_it_imports_the_rebuild() -> None:
+    from erp_v2.importer import stock_balances_cli
+
+    source = Path(stock_balances_cli.__file__).read_text()
+    assert source.index("bind_database_runtime(runtime, required=True)") < source.index(
+        "from erp_v2.importer.stock_balances import"
+    )
+    assert "from erp_v2.importer.stock_balances import" not in source.split("def _run")[0]
+    assert "DATABASE_URL" in source and "hide_parameters=True" in source
 
 
 def test_the_receipt_section_holds_counts_only_the_side_file_is_private_and_a_write_failure_is_named(tmp_path) -> None:
@@ -999,3 +1071,126 @@ def test_the_receipt_section_holds_counts_only_the_side_file_is_private_and_a_wr
     failed = cli._stock_history_receipt(maps, src, tmp_path / "missing" / "receipt.json", lines_made=True)
     assert failed["side_file_error"] == "FileNotFoundError"  # named: the run cannot be accepted
     assert cli._stock_history_receipt(EnrolmentMaps(src, dst), src, receipt, lines_made=True) == {"ran": False}
+
+
+# --- review round 2 (Addendum 1) ---------------------------------------------------------------------------------
+
+
+def test_c1_a_count_after_the_extra_stock_absorbs_it_so_the_cancelling_line_is_not_made() -> None:
+    # ERPNext order: issue 4 (10 -> 6), receipt 10 (0 -> 10), then a count of 8. The importer opens with 4: 4 - 4 + 10
+    # = 10, the count takes it to 8. v1's ERPNext count moves the level, so the history needs a store count.
+    plan = plan_of(
+        mv(1, "ISSUE", 4, 10, 6, day=1, name="SLE-1"),
+        mv(2, "RECEIPT", 10, 0, 10, day=2, name="SLE-2"),
+        mv(3, "ADJUSTMENT", 0, 8, 8, day=3, name="SLE-3", unit=5, total=40),
+    )
+    history = _only(plan)
+    assert history.needs_store_count and history.opening is not None and history.opening.quantity_delta == D(4)
+    assert history.cutover is None and history.v2_end == D(8) == landed_total(plan)  # not 4
+
+
+def test_c1_the_cancelling_line_never_takes_the_level_below_zero() -> None:
+    # receipt 2 (0 -> 2), then a supplier return of 3 (5 -> 2) that v1 adds back (it shows 5). Opening 1: 1 + 2 - 3 = 0.
+    plan = plan_of(mv(1, "RECEIPT", 2, 0, 2, day=1), mv(2, "RETURN", 3, 5, 2, day=2))
+    history = _only(plan)
+    assert history.needs_store_count and history.opening is not None and history.opening.quantity_delta == D(1)
+    assert history.cutover is None and history.v2_end == D(0) == landed_total(plan)  # the old rule gave -1
+    assert stock_history.summary(plan)["cutover_lines_cancelling_an_opening"] == 0
+
+
+def test_c1_without_a_count_the_cancelling_line_takes_back_the_opening_and_is_counted() -> None:
+    # issue 4 (10 -> 6), receipt 10 (0 -> 10), supplier return 2 (6 -> 4): real stock 0 + 10 - 4 - 2 = 4, the movements
+    # say 8 with the importer's opening 4 in place. The cancelling line takes the 4 back, and the receipt counts it.
+    plan = plan_of(
+        mv(1, "ISSUE", 4, 10, 6, day=1, name="SLE-1"),
+        mv(2, "RECEIPT", 10, 0, 10, day=2, name="SLE-2"),
+        mv(3, "RETURN", 2, 6, 4, day=3, name="SLE-3"),
+    )
+    history = _only(plan)
+    assert history.needs_store_count and history.cutover is not None and history.cutover.quantity_delta == D(-4)
+    assert history.v2_end == D(4) == landed_total(plan) and history.cancels_opening
+    assert history.movements_say == D(4)  # C4: the movements alone, without the importer's own 4
+    assert stock_history.summary(plan)["cutover_lines_cancelling_an_opening"] == 1
+
+
+def test_c2_what_settled_each_history_is_recorded_and_counted() -> None:
+    by_movement = plan_of(
+        mv(1, "RECEIPT", 10, 0, 10, day=1),
+        mv(2, "RETURN", 3, 10, 7, day=2),
+        mv(3, "COUNT_ADJUSTMENT", -6, 13, 7, day=3, unit=None),
+    )
+    assert _only(by_movement).settled_by == "count_movement"
+    movements = [mv(1, "RECEIPT", 10, 0, 10, day=1), mv(2, "RETURN", 3, 10, 7, day=2)]
+    by_line = plan_movements(movements, name_source="none", store_counts={(ITEM, WH): _t(5)})
+    assert _only(by_line).settled_by == "posted_count_line"
+    unsettled = plan_movements(movements, name_source="none")
+    assert _only(unsettled).settled_by is None
+    summary = stock_history.summary(by_line)
+    assert (summary["settled_by_count_movement"], summary["settled_by_posted_count_line"]) == (0, 1)
+    assert stock_history.summary(by_movement)["settled_by_count_movement"] == 1
+    assert stock_history.histories_detail(by_line)["affected"][0]["settled_by"] == "posted_count_line"
+
+
+def test_c3_a_count_of_one_lot_does_not_settle_the_item() -> None:
+    receipt, ret = mv(1, "RECEIPT", 10, 0, 10, day=1), mv(2, "RETURN", 3, 10, 7, day=2)
+    whole = mv(3, "COUNT_ADJUSTMENT", -6, 13, 7, day=3, unit=None)
+    one_lot = replace(whole, lot=LOT)
+    assert not _only(plan_of(receipt, ret, whole)).needs_store_count
+    assert _only(plan_of(receipt, ret, one_lot)).needs_store_count
+
+
+def test_c3_a_posted_count_line_of_one_lot_is_not_a_count_of_the_item() -> None:
+    src = sa.create_engine("sqlite://").connect()
+    src.execute(sa.text("CREATE TABLE inventory_count (count_id TEXT, status TEXT, posted_at TEXT)"))
+    src.execute(
+        sa.text("CREATE TABLE inventory_count_line (count_id TEXT, item_id TEXT, warehouse_id TEXT, lot_id TEXT)")
+    )
+    src.execute(sa.text("INSERT INTO inventory_count VALUES ('c1', 'POSTED', '2026-01-09T00:00:00')"))
+    src.execute(sa.text("INSERT INTO inventory_count_line VALUES ('c1', :i, :w, :l)"), {"i": ITEM, "w": WH, "l": LOT})
+    assert stock_history.posted_counts(src) == {}
+    src.execute(sa.text("INSERT INTO inventory_count_line VALUES ('c1', :i, :w, NULL)"), {"i": ITEM, "w": WH})
+    assert list(stock_history.posted_counts(src)) == [(ITEM, WH)]
+    # an extract without the lot column has no lot lines at all: the plain line still counts
+    old = sa.create_engine("sqlite://").connect()
+    old.execute(sa.text("CREATE TABLE inventory_count (count_id TEXT, status TEXT, posted_at TEXT)"))
+    old.execute(sa.text("CREATE TABLE inventory_count_line (count_id TEXT, item_id TEXT, warehouse_id TEXT)"))
+    old.execute(sa.text("INSERT INTO inventory_count VALUES ('c1', 'POSTED', '2026-01-09T00:00:00')"))
+    old.execute(sa.text("INSERT INTO inventory_count_line VALUES ('c1', :i, :w)"), {"i": ITEM, "w": WH})
+    assert list(stock_history.posted_counts(old)) == [(ITEM, WH)]
+
+
+def test_c4_the_movements_say_figure_leaves_out_the_importers_own_opening_stock() -> None:
+    # receipt 10 (0 -> 10) after an issue of 4 from stock the history never recorded (10 -> 6), with a supplier return
+    # of 2: the movements alone say 10 - 4 - 2 = 4; with the importer's opening 4 in place the level reads 8.
+    plan = plan_of(
+        mv(1, "ISSUE", 4, 10, 6, day=1, name="SLE-1"),
+        mv(2, "RECEIPT", 10, 0, 10, day=2, name="SLE-2"),
+        mv(3, "RETURN", 2, 6, 4, day=3, name="SLE-3"),
+    )
+    assert _only(plan).movements_say == D(4)
+    # stock the history really started with (v1's before of the first movement) is not "extra": 5 + 3 = 8
+    started = plan_of(mv(1, "RECEIPT", 3, 5, 8, day=1, unit=2))
+    assert _only(started).movements_say == D(8)
+
+
+def test_c6_the_named_lines_count_as_made_only_when_the_step_was_not_refused_or_blocked() -> None:
+    from erp_v2.importer import cli
+    from erp_v2.importer.minting import MintResult
+
+    step = stock_history.STEP
+    assert cli._stock_lines_made((MintResult(step, created=2),))
+    assert not cli._stock_lines_made(())  # no --mint: the step never ran
+    assert not cli._stock_lines_made((MintResult(step, refused="mint_refused"),))
+    assert not cli._stock_lines_made((MintResult(step, blockers=["x"]),))
+    assert not cli._stock_lines_made((MintResult("another_step", created=2),))
+
+
+def test_a_production_or_any_other_non_rehearsal_run_is_held_by_unsettled_histories() -> None:
+    from erp_v2.importer import cli
+
+    plan = plan_of(mv(1, "RECEIPT", 10, 0, 10, day=1), mv(2, "RETURN", 3, 10, 7, day=2))
+    assert plan.unsettled_histories == 1
+    assert cli._stock_unsettled(plan, "rehearsal") == 0
+    assert cli._stock_unsettled(plan, "production") == 1
+    assert cli._stock_unsettled(plan, "anything-else") == 1  # not "== production": every non-rehearsal run is held
+    assert cli._stock_unsettled(None, "production") == 0

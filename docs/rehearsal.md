@@ -717,3 +717,37 @@ ledger line changes.** Every movement lands or is listed by id once; nothing is 
 - **Open points.** (a) Named lines carry no lot, so a lot whose v1 quantity differs from v2's is reported, not fixed.
   (b) Whether the store can count every listed item before the switch is Michael's decision; the code holds a production
   run until they are counted.
+
+#### Stock history: the packet (review round 2, C1-C7)
+
+- **The cancelling line.** For a history needing a store count, the cutover line only takes back the importer's own
+  extra opening stock, and only when no count follows (a count already absorbs it): it never takes the level below
+  zero and is counted as `cutover_lines_cancelling_an_opening` in the receipt. The side file gives `settled_by` per
+  history (`count_movement`, `posted_count_line` or none) and the receipt counts `settled_by_count_movement` and
+  `settled_by_posted_count_line`. `movements_say` is what the movements alone reach, without the importer's own
+  opening stock.
+- **What the store must do.** Count the **whole warehouse, with no location chosen.** A count of one lot, or one shelf
+  location, is not a count of the item: a lot row or lot line is ignored when settling, and a one-location count
+  cannot be told apart in the extract, so it would settle the whole item wrongly. Inactive items that hold stock are
+  settled in v1 first (re-activated, or counted to zero).
+- **Order of the packet.**
+  1. Run a **production** dry run first and read `failures.stock_history_needs_store_count` in the receipt census.
+     Go on only at 0. Every purpose other than `rehearsal` is held by it.
+  2. Run the import with `--mint`. `named_lines_not_made` is 0 only when the `stock_history_lines` step ran and was
+     neither refused nor blocked; a refused step leaves the count at the planned lines and the run is not accepted.
+  3. With writers off, rebuild the balances once:
+     `ERP_STOCK_REBUILD_DATABASE_URL=<login that cannot bypass row security> python -m erp_v2.importer.stock_balances_cli
+     --tenant-id <tenant> --receipt <new file>`. Exit 0 is complete and committed; exit 4 is incomplete and rolled back
+     (inactive items with stock, a refused pair, or no pairs at all); exit 2 is a refusal with nothing written.
+  4. Stop unless `complete` is true. Compare `pairs` in the receipt with the number of histories that landed.
+  5. Only then open v2 to writers.
+- **How the command differs from `bootstrap_cli` (rule H4, `docs/deployment.md`).** H4 forbids the bootstrap on a flip
+  or import destination because it creates a tenant, and the import has already minted the tenant. This command
+  creates no tenant and writes nothing but `stock_balances`; it needs the imported tenant and is meant to run on the
+  import destination, once, after the import. It keeps what applies of the bootstrap's guards: one named DSN variable
+  popped on read, a refusal when `DATABASE_URL`, `PLATFORM_DATABASE_URL`, `MIGRATION_DATABASE_URL` or
+  `LEGACY_DATABASE_URL` is set, PostgreSQL only, hidden parameters, a strict runtime binding
+  (`bind_database_runtime(runtime, required=True)`) before `dotmac_kernel.db` can be imported, the same role posture
+  check (no row security bypass, superuser, CREATEROLE or REPLICATION), and counts only on screen and in a mode-600
+  receipt. No `bootstrap_cli` guard is changed. It does not pin the login name (the bootstrap pins
+  `erp_v2_platform`): the login needs the inventory module's write grants, and that role is the deployment's choice.

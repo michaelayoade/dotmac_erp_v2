@@ -287,6 +287,10 @@ class HistoryPlan:
     v1_last_after: Decimal | None = None  # v1's last recorded quantity after (in v1's order)
     movements_say: Decimal = ZERO  # what the replay of the movements alone ends at (before any named line)
     has_lots: bool = False
+    # What settled the history: "count_movement" (a later whole-item COUNT_ADJUSTMENT) or "posted_count_line" (a count
+    # line posted after the last known error, with no movement). None: nothing to settle, or unsettled.
+    settled_by: str | None = None
+    cancels_opening: bool = False  # the cutover line only takes back the importer's own opening stock
 
     @property
     def last_after_differs(self) -> bool:
@@ -443,12 +447,14 @@ def posted_counts(source: sa.Connection) -> dict[tuple[str, str], datetime]:
     """(item, warehouse) -> when v1 last POSTED a stock count line for it. v1 writes no movement when a count
     agrees with its screen (count.py), so the count is only visible here. Empty without the count tables."""
 
-    rows = _probe(
-        source,
+    base = (
         "SELECT l.item_id, l.warehouse_id, MAX(c.posted_at) FROM inventory_count_line l "
-        "JOIN inventory_count c ON c.count_id = l.count_id WHERE c.status = 'POSTED' AND c.posted_at IS NOT NULL "
-        "GROUP BY l.item_id, l.warehouse_id",
+        "JOIN inventory_count c ON c.count_id = l.count_id WHERE c.status = 'POSTED' AND c.posted_at IS NOT NULL"
     )
+    # A line that counts one lot does not count the item (C3). An extract without the lot column has no such lines.
+    rows = _probe(source, base + " AND l.lot_id IS NULL GROUP BY l.item_id, l.warehouse_id")
+    if rows is None:
+        rows = _probe(source, base + " GROUP BY l.item_id, l.warehouse_id")
     out: dict[tuple[str, str], datetime] = {}
     for item, warehouse, at in rows or ():
         moment = _utc(at)
@@ -622,12 +628,17 @@ def _plan_history(
     if started and first is not None:
         problem_times.append(first.created_at or _EPOCH)
     needs_store_count = False
+    settled_by: str | None = None
     if problem_times:
         last_problem = max(problem_times)
-        counted_later = any(
-            _word(m) == "COUNT_ADJUSTMENT" and (m.created_at or _EPOCH) > last_problem for m in eligible
-        ) or (store_counted_at is not None and store_counted_at > last_problem)
-        needs_store_count = not counted_later
+        # A count of one lot does not settle the item: only a count row with no lot does (C3).
+        by_movement = any(
+            _word(m) == "COUNT_ADJUSTMENT" and m.lot is None and (m.created_at or _EPOCH) > last_problem
+            for m in eligible
+        )
+        by_line = store_counted_at is not None and store_counted_at > last_problem
+        settled_by = "count_movement" if by_movement else ("posted_count_line" if by_line else None)
+        needs_store_count = settled_by is None
     # --- value replay: opening line, the movements in order, the cutover line
     state = _State()
     rows: dict[str, RowPlan] = {}
@@ -706,7 +717,13 @@ def _plan_history(
     # Settled (or no known error): v2 must end where v1's on-hand says. Needing a store count: no line for the error
     # (v1's figure is the wrong one); only the part of the opening line above the stock the history started with is
     # taken back, because that part is the importer's own, not v1's.
-    gap = -(opening_quantity - start) if needs_store_count else on_hand - end
+    # A count that follows has already taken the extra stock out of the level, so nothing is cancelled then; without a
+    # count the cancelling line can never take the level below zero (C1).
+    has_count = any(is_count(m) for m in eligible)
+    excess = ZERO
+    if needs_store_count and not has_count:
+        excess = min(opening_quantity - start, end)
+    gap = -excess if needs_store_count else on_hand - end
     if gap != 0 and cutover_at is not None:
         average = state.average
         if gap > 0:
@@ -739,8 +756,10 @@ def _plan_history(
         last_value=state.value,
         needs_store_count=needs_store_count,
         v1_last_after=eligible[-1].after if eligible else None,
-        movements_say=q6(end),
+        movements_say=q6(end if has_count else end - (opening_quantity - start)),
         has_lots=any(m.lot is not None for m in ordered),
+        settled_by=settled_by,
+        cancels_opening=needs_store_count and cutover is not None,
     )
     return plan, rows
 
@@ -867,6 +886,7 @@ def histories_detail(plan: StockPlan, source: sa.Connection | None = None) -> di
                 "v1_last_recorded_after": None if h.v1_last_after is None else format(h.v1_last_after, "f"),
                 "last_recorded_after_differs_from_shown": h.last_after_differs,
                 "needs_store_count": h.needs_store_count,
+                "settled_by": h.settled_by,
                 "opening_line": None if h.opening is None else format(h.opening.quantity_delta, "f"),
                 "cutover_line": None if h.cutover is None else format(h.cutover.quantity_delta, "f"),
             }
@@ -897,6 +917,9 @@ def summary(plan: StockPlan) -> dict[str, Any]:
         "listed_by_reason": plan.by_reason(),
         "opening_lines": sum(h.opening is not None for h in plan.histories),
         "cutover_lines": sum(h.cutover is not None for h in plan.histories),
+        "cutover_lines_cancelling_an_opening": sum(h.cancels_opening for h in plan.histories),
+        "settled_by_count_movement": sum(h.settled_by == "count_movement" for h in plan.histories),
+        "settled_by_posted_count_line": sum(h.settled_by == "posted_count_line" for h in plan.histories),
         "negative_on_hand_histories": plan.blocking_histories,
         "histories_needing_store_count": plan.unsettled_histories,
         "movements_named_by_erpnext": sum(m.name is not None for m in plan.movements.values()),

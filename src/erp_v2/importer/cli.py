@@ -1049,6 +1049,19 @@ def _history_cutoff_side_file(reports, receipt_path: Path) -> str | None:
 STOCK_HISTORY_FILE_SUFFIX = ".stock-histories.json"
 
 
+def _stock_unsettled(plan: stock_history.StockPlan | None, purpose: str) -> int:
+    """Histories needing a store count hold every run that is not a rehearsal (review: a rehearsal may rule them)."""
+
+    return plan.unsettled_histories if plan is not None and purpose != "rehearsal" else 0
+
+
+def _stock_lines_made(post_mints: Sequence[MintResult]) -> bool:
+    """The named-lines step ran and was neither refused nor blocked (review C6). ``--mint`` alone proves nothing."""
+
+    step = next((m for m in post_mints if m.step == "stock_history_lines"), None)
+    return step is not None and step.refused is None and not step.blockers
+
+
 def _stock_history_receipt(
     enrolment: EnrolmentMaps, source_conn: sa.Connection, receipt_path: Path, *, lines_made: bool
 ) -> dict[str, object]:
@@ -1350,7 +1363,7 @@ def cmd_execute(args: argparse.Namespace) -> int:
             post_mints = tuple(enrolment.mint(step) for step in EXECUTE_POST_MINTS)
         # Importer fix 7: the affected stock histories (read from the source while it is still open).
         stock_section = _stock_history_receipt(
-            enrolment, source_conn, Path(args.receipt), lines_made=mint_context is not None
+            enrolment, source_conn, Path(args.receipt), lines_made=_stock_lines_made(post_mints)
         )
         # Census CHECK 2: the destination counted again after every spec and mint, before the lifecycle transitions
         # (which update statuses of rows already counted).
@@ -1456,11 +1469,7 @@ def cmd_execute(args: argparse.Namespace) -> int:
             superseded_orphans=superseded_orphans,
             landed_values=landed_values,
             stock_history_blocks=(enrolment.stock_plan().blocking_histories if enrolment.stock_plan() else 0),
-            stock_history_unsettled=(
-                enrolment.stock_plan().unsettled_histories
-                if enrolment.stock_plan() and manifest.purpose == "production"
-                else 0
-            ),
+            stock_history_unsettled=_stock_unsettled(enrolment.stock_plan(), manifest.purpose),
         )
         gate_families = gate.collect_families(attributed, census_section)
         gate_section = gate.evaluate(

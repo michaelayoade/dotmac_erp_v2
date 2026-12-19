@@ -16,6 +16,10 @@ foreign keys (item, warehouse, lot):
 Source setup follows test_importer_fix6_pg.py: a throwaway schema per run, the pairing's source rewritten to it, a
 unique tenant per run, a source connection whose search_path carries the schema. Every id and amount is invented."""
 
+import json
+import os
+import subprocess
+import sys
 from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -28,7 +32,7 @@ from dotmac_kernel.models import Tenant
 from sqlalchemy.orm import Session
 from test_posting_bridge_pg import engine as _bridge_engine  # noqa: F401  (hosted-Postgres fixture)
 
-from erp_v2.importer import census, cli, minting, stock_balances, stock_history
+from erp_v2.importer import census, cli, minting, stock_history
 from erp_v2.importer.enrolment import EnrolmentMaps
 from erp_v2.importer.executor import execute_transform
 from erp_v2.importer.landed_vocabulary import check_landed_values
@@ -76,6 +80,29 @@ SOURCE_DDL = {
 @pytest.fixture(scope="module")
 def engine(_bridge_engine):  # noqa: F811
     return _bridge_engine
+
+
+def _rebuild_command(url: str, tenant: UUID, receipt) -> subprocess.CompletedProcess:
+    """The rebuild command in a fresh interpreter (the runtime binding is process-wide), one DSN variable, no other."""
+
+    env = {k: v for k, v in os.environ.items() if k not in ("DATABASE_URL", "PLATFORM_DATABASE_URL")}
+    env["ERP_STOCK_REBUILD_DATABASE_URL"] = url
+    return subprocess.run(  # noqa: S603
+        [
+            sys.executable,
+            "-m",
+            "erp_v2.importer.stock_balances_cli",
+            "--tenant-id",
+            str(tenant),
+            "--receipt",
+            str(receipt),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
 
 
 def _specs(schema: str):
@@ -170,7 +197,7 @@ def _seed_parents(engine, tenant: UUID, items, warehouse: UUID, lot: UUID, lot_i
         db.commit()
 
 
-def test_mixed_histories_land_with_named_lines_and_reconcile_on_the_real_schema(engine) -> None:
+def test_mixed_histories_land_with_named_lines_and_reconcile_on_the_real_schema(engine, tmp_path) -> None:
     tenant, schema = uuid4(), f"stock7_{uuid4().hex[:12]}"
     warehouse, lot, journal1, journal2 = (uuid4() for _ in range(4))
     i1, i2, i3, i5, i6, i7, i8 = (uuid4() for _ in range(7))
@@ -358,24 +385,48 @@ def test_mixed_histories_land_with_named_lines_and_reconcile_on_the_real_schema(
             run()
             assert snapshot() == first and len(first) == 13
 
-            # --- the balances projection is rebuilt by its own step, before anyone can write (review R6)
+            # --- the balances projection is rebuilt by its own command, in its OWN process (review C7): the module
+            # imports dotmac_kernel.db, so the command seals the runtime first and the seal is process-wide.
             dest.execute(
                 sa.text("UPDATE mod_inventory.items SET is_active = false WHERE id = :i"), {"i": i8}
             )  # an inactive item with stock cannot be rebuilt by the module: it is named, not hidden
-            with Session(bind=dest) as session:
-                rebuilt = stock_balances.rebuild_balances(session, tenant_id=tenant)
-                balances = {
+            dest.commit()  # a separate process sees only committed rows
+            login = f"stockrb_{uuid4().hex[:12]}"
+            with engine.begin() as c:
+                c.exec_driver_sql(f'CREATE ROLE "{login}" LOGIN NOBYPASSRLS')
+                c.exec_driver_sql(f'GRANT app_user TO "{login}"')
+            url = engine.url.set(username=login, password=None).render_as_string(hide_password=False)
+
+            def balances_now() -> dict[str, object]:
+                return {
                     str(r[0]): r[1]
-                    for r in session.execute(
+                    for r in dest.execute(
                         sa.text(
                             "SELECT item_id, quantity_on_hand FROM mod_inventory.stock_balances WHERE tenant_id = :t"
                         ),
                         {"t": tenant},
                     )
                 }
-            assert rebuilt.rebuilt == 5 and rebuilt.refused == () and not rebuilt.complete
-            assert rebuilt.inactive_with_stock == ((str(i8), str(warehouse)),)
-            assert balances == {str(i1): 6, str(i3): 6, str(i5): 8, str(i6): 6, str(i7): 7}
+
+            first_run = _rebuild_command(url, tenant, tmp_path / "first.json")
+            assert first_run.returncode == 4, first_run.stdout  # incomplete: i8 is inactive with stock
+            incomplete = json.loads(first_run.stdout)
+            assert (incomplete["pairs"], incomplete["rebuilt"], incomplete["inactive_with_stock"]) == (6, 5, 1)
+            assert incomplete["complete"] is False and incomplete["committed"] is False
+            dest.rollback()
+            assert balances_now() == {}  # nothing is committed unless the rebuild is complete
+            dest.execute(sa.text("UPDATE mod_inventory.items SET is_active = true WHERE id = :i"), {"i": i8})
+            dest.commit()
+            done = _rebuild_command(url, tenant, tmp_path / "second.json")
+            assert done.returncode == 0, done.stdout
+            assert (
+                json.loads(done.stdout)["committed"] is True and (tmp_path / "second.json").stat().st_mode & 0o77 == 0
+            )
+            dest.rollback()
+            assert balances_now() == {str(i1): 6, str(i3): 6, str(i5): 8, str(i6): 6, str(i7): 7, str(i8): 5}
+            # a tenant with no movements has no pairs: never "complete", never an empty success (review C5)
+            nobody = _rebuild_command(url, uuid4(), tmp_path / "nobody.json")
+            assert nobody.returncode == 4 and json.loads(nobody.stdout)["pairs"] == 0
     finally:
         dest.rollback()
         dest.close()
