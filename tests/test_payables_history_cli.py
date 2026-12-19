@@ -10,6 +10,7 @@ from uuid import UUID, uuid4
 
 import pytest
 import sqlalchemy as sa
+from disposable_postgres import require_disposable_postgres
 from sqlalchemy.orm import Session
 
 from erp_v2.importer import payables_history_cli as cli
@@ -625,7 +626,7 @@ def hosted_postgres():
     if not raw_url:
         pytest.skip("ERP_TEST_POSTGRES_URL is required for hosted PostgreSQL qualification")
     admin_url = sa.make_url(raw_url)
-    assert os.environ.get("GITHUB_ACTIONS") == "true"
+    require_disposable_postgres(admin_url)
     assert admin_url.get_backend_name() == "postgresql"
     assert admin_url.host in {"localhost", "127.0.0.1", "::1"} and not admin_url.query
     assert admin_url.username == "postgres" and admin_url.database == "postgres"
