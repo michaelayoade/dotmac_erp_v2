@@ -181,6 +181,98 @@ ASSET_EVENT_TYPE_MAPPED: Final[Mapping[str, str]] = {
     "OWNERSHIP_CHANGED": "OWNERSHIP_CHANGED",
 }
 
+# --- projects, tickets, stock, forms (importer fix 5, plan section 2 F-1, review c0-pr-fix5-review H-2) ---------------
+#
+# These Starter columns have no database check, so an unreadable v1 word used to land and count as success; the
+# first status change or stock receipt then failed. Targets are the vocabularies of the LOCKED module versions (uv.lock:
+# dotmac-projects 0.1.0a1 `contracts.ProjectStatus`/`Priority`, dotmac-ticketing 0.1.0a4 `lifecycle.Status`/`Priority`,
+# dotmac-inventory 0.2.0a1 `contracts.CostingMethod`/`SerialStatus`, dotmac-forms 0.2.0a1
+# `contracts.FieldType`); tests/test_importer_fix5_units.py asserts every target against the
+# installed enums, so a pin move that drops a word fails CI.
+
+# v1 ProjectStatus (core_org.project_status) -> dotmac_projects ProjectStatus. v2 `open` has no v1 source.
+PROJECT_STATUS_MAPPED: Final[Mapping[str, str]] = {
+    "PLANNING": "planned",
+    "ACTIVE": "active",
+    "ON_HOLD": "on_hold",
+    "COMPLETED": "completed",
+    "CANCELLED": "canceled",
+}
+
+# v1 ProjectPriority -> dotmac_projects Priority (a superset: lower, low, medium, normal, high, urgent, critical).
+PROJECT_PRIORITY_MAPPED: Final[Mapping[str, str]] = {
+    "LOW": "low",
+    "MEDIUM": "medium",
+    "HIGH": "high",
+    "CRITICAL": "critical",
+}
+
+# v1 TicketStatus -> dotmac_ticketing Status. REPLIED -> open is Michael's ruling of 2026-12-19 (projects-c0, review
+# c0-pr-fix5-review.md M-1): v1 uses REPLIED for two things (staff "we replied" and Sub's "in progress"), the importer
+# cannot tell them apart, and `waiting_on_customer` would pause the service clock on tickets that are being worked.
+# `open` is true for both and never blames the customer.
+TICKET_STATUS_MAPPED: Final[Mapping[str, str]] = {
+    "OPEN": "open",
+    "REPLIED": "open",
+    "ON_HOLD": "on_hold",
+    "RESOLVED": "resolved",
+    "CLOSED": "closed",
+}
+
+# v1 TicketPriority -> dotmac_ticketing Priority (four rungs, the same four words).
+TICKET_PRIORITY_MAPPED: Final[Mapping[str, str]] = {
+    "LOW": "low",
+    "MEDIUM": "medium",
+    "HIGH": "high",
+    "URGENT": "urgent",
+}
+
+# v1 CostingMethod -> dotmac_inventory CostingMethod (the same four methods, lower case).
+ITEM_COSTING_METHOD_MAPPED: Final[Mapping[str, str]] = {
+    "FIFO": "fifo",
+    "WEIGHTED_AVERAGE": "weighted_average",
+    "SPECIFIC_IDENTIFICATION": "specific_identification",
+    "STANDARD_COST": "standard_cost",
+}
+
+# v1 inv.inventory_serial.status is free text; v1 code writes exactly AVAILABLE and ISSUED
+# (services/inventory/serial.py).
+# Starter's `SerialStatus` also has `quarantined`, which v1 never writes. Any other word is a named refusal.
+SERIAL_STATUS_MAPPED: Final[Mapping[str, str]] = {
+    "AVAILABLE": "available",
+    "ISSUED": "issued",
+}
+
+# v1 FormFieldType -> dotmac_forms 0.2.0a1 FieldType: the same 17 words, lower case. Used for form_field.field_type and
+# for the form answer's field_type_snapshot.
+FORM_FIELD_TYPE_MAPPED: Final[Mapping[str, str]] = {
+    label: label.lower()
+    for label in (
+        "TEXT",
+        "LONG_TEXT",
+        "NUMBER",
+        "DATE",
+        "EMAIL",
+        "PHONE",
+        "URL",
+        "SINGLE_CHOICE",
+        "MULTI_CHOICE",
+        "DROPDOWN",
+        "CHECKBOX",
+        "YES_NO",
+        "FILE",
+        "IMAGE",
+        "PDF",
+        "CONSENT",
+        "RATING",
+    )
+}
+
+# v1 FormSubmissionStatus -> mod_forms.form_submissions.status. v2 writes only `submitted`; v1 VOIDED has no v2
+# state, so it is a named refusal (never guessed as submitted).
+FORM_SUBMISSION_STATUS_MAPPED: Final[Mapping[str, str]] = {"SUBMITTED": "submitted"}
+FORM_SUBMISSION_STATUS_REFUSED: Final = ("VOIDED",)
+
 # Maps whose NULL is not an error (see ASSET_EVENT_STATE_MAPPED).
 NULL_PASSES: Final = frozenset({"asset_event_state_by_legacy"})
 
@@ -210,6 +302,24 @@ STATUS_MAP_SPECS: Final[Mapping[str, tuple[str, Mapping[str, str], tuple[str, ..
     "asset_state_by_legacy": ("asset_state_unmapped", ASSET_STATE_MAPPED, ()),
     "asset_event_state_by_legacy": ("asset_lifecycle_event_state_unmapped", ASSET_EVENT_STATE_MAPPED, ()),
     "asset_event_type_by_legacy": ("asset_lifecycle_event_type_unmapped", ASSET_EVENT_TYPE_MAPPED, ()),
+    "project_status_by_legacy": ("project_status_unmapped", PROJECT_STATUS_MAPPED, ()),
+    "project_priority_by_legacy": ("project_priority_unmapped", PROJECT_PRIORITY_MAPPED, ()),
+    "ticket_status_by_legacy": ("ticket_status_unmapped", TICKET_STATUS_MAPPED, ()),
+    "ticket_priority_by_legacy": ("ticket_priority_unmapped", TICKET_PRIORITY_MAPPED, ()),
+    "item_costing_method_by_legacy": ("inventory_item_costing_method_unmapped", ITEM_COSTING_METHOD_MAPPED, ()),
+    "valuation_costing_method_by_legacy": (
+        "inventory_valuation_costing_method_unmapped",
+        ITEM_COSTING_METHOD_MAPPED,
+        (),
+    ),
+    "serial_status_by_legacy": ("inventory_serial_status_unmapped", SERIAL_STATUS_MAPPED, ()),
+    "form_field_type_by_legacy": ("form_field_type_unmapped", FORM_FIELD_TYPE_MAPPED, ()),
+    "form_answer_field_type_by_legacy": ("form_answer_field_type_unmapped", FORM_FIELD_TYPE_MAPPED, ()),
+    "form_submission_status_by_legacy": (
+        "form_submission_status_unmapped",
+        FORM_SUBMISSION_STATUS_MAPPED,
+        FORM_SUBMISSION_STATUS_REFUSED,
+    ),
 }
 
 

@@ -855,7 +855,13 @@ WAVE4_PAIRINGS: Final[tuple[Pairing, ...]] = (
 
 WAVE56_PAIRINGS: Final[tuple[Pairing, ...]] = (
     # inventory (mod_inventory)
-    Pairing("mod_inventory.items", "public.item"),
+    Pairing(
+        "mod_inventory.items",
+        "public.item",
+        fk_rewrites={"costing_method": "item_costing_method_by_legacy"},
+        note="costing_method is a closed total map (importer/status_maps.py): the Starter service reads "
+        "CostingMethod(item.costing_method) on every receipt, issue and transfer",
+    ),
     Pairing("mod_inventory.warehouses", "public.warehouse"),
     Pairing(
         "mod_inventory.lots",
@@ -867,7 +873,13 @@ WAVE56_PAIRINGS: Final[tuple[Pairing, ...]] = (
         "else available) via the lot_status map",
     ),
     Pairing("mod_inventory.lot_balances", "public.inventory_lot_balance"),
-    Pairing("mod_inventory.serials", "public.inventory_serial"),
+    Pairing(
+        "mod_inventory.serials",
+        "public.inventory_serial",
+        fk_rewrites={"status": "serial_status_by_legacy"},
+        note="status is a closed total map (importer/status_maps.py): Starter compares it with `available` on every "
+        "issue and transfer",
+    ),
     Pairing(
         "mod_inventory.stock_movements",
         "public.inventory_transaction",
@@ -890,6 +902,8 @@ WAVE56_PAIRINGS: Final[tuple[Pairing, ...]] = (
         "mod_inventory.valuation_snapshots",
         "public.inventory_valuation",
         renames={"as_of_date": "valuation_date", "write_down": "write_down_amount"},
+        fk_rewrites={"costing_method": "valuation_costing_method_by_legacy"},
+        note="costing_method is a closed total map (importer/status_maps.py), the same words as the item's",
     ),
     *_generated(
         "mod_inventory",
@@ -897,7 +911,16 @@ WAVE56_PAIRINGS: Final[tuple[Pairing, ...]] = (
         "GENERATED: rebuildable projection from movements (parity-checked, never imported)",
     ),
     # projects (mod_projects)
-    Pairing("mod_projects.projects", "public.project"),
+    Pairing(
+        "mod_projects.projects",
+        "public.project",
+        renames={"starts_at": "start_date", "due_at": "end_date"},
+        fk_rewrites={"status": "project_status_by_legacy", "priority": "project_priority_by_legacy"},
+        note="status/priority are closed total maps (importer/status_maps.py); start_date/end_date land as starts_at/"
+        "due_at: date only, stored as 00:00 UTC (the execute step pins the destination session to UTC); compare as a "
+        "date, never as an instant. completed_at stays NULL: v1 holds no completion time, and end_date is the "
+        "planned end",
+    ),
     Pairing(
         "mod_projects.project_templates",
         "public.project_template",
@@ -936,7 +959,13 @@ WAVE56_PAIRINGS: Final[tuple[Pairing, ...]] = (
         "GENERATED/split from legacy task rows at rehearsal",
     ),
     # ticketing (mod_tkt, tenant plane)
-    Pairing("mod_tkt.tickets", "public.ticket"),
+    Pairing(
+        "mod_tkt.tickets",
+        "public.ticket",
+        fk_rewrites={"status": "ticket_status_by_legacy", "priority": "ticket_priority_by_legacy"},
+        note="status/priority are closed total maps (importer/status_maps.py); REPLIED -> waiting_on_customer is the "
+        "plan's inferred ruling",
+    ),
     Pairing(
         "mod_tkt.ticket_comments",
         "public.ticket_comment",
@@ -1020,6 +1049,9 @@ WAVE56_PAIRINGS: Final[tuple[Pairing, ...]] = (
             "validation": "validation_json",
             "position": "sort_order",
         },
+        fk_rewrites={"field_type": "form_field_type_by_legacy"},
+        note="field_type is a closed total map (importer/status_maps.py): the Starter service runs FieldType(...) on "
+        "the first answer to the form",
     ),
     Pairing(
         "mod_forms.form_field_options",
@@ -1032,13 +1064,17 @@ WAVE56_PAIRINGS: Final[tuple[Pairing, ...]] = (
         "public.form_submission",
         row_hash_columns=("request_fingerprint",),
         computed={"submission_key": "source_key"},
-        note="submission_key is the stable legacy source key; request_fingerprint computes over the imported row",
+        fk_rewrites={"status": "form_submission_status_by_legacy"},
+        note="submission_key is the stable legacy source key; request_fingerprint computes over the imported row; "
+        "status is a closed map, VOIDED is a named refusal",
     ),
     Pairing(
         "mod_forms.form_answers",
         "public.form_answer",
         json_columns=("value_json",),
-        note="legacy answers include bare text JSON scalars, re-encoded for the json column",
+        fk_rewrites={"field_type_snapshot": "form_answer_field_type_by_legacy"},
+        note="field_type_snapshot is a closed map (the field-type words); legacy answers include bare text JSON "
+        "scalars, re-encoded for the json column",
     ),
     *_generated(
         "mod_inbox",

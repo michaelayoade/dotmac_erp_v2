@@ -325,6 +325,7 @@ def test_the_census_balances_the_real_landings_against_independent_counts(landed
         destination_before=landed_world["before"],
         destination_after=landed_world["after"],
         named_tables={},
+        landed_values={"checked": [], "unreadable": [], "unavailable": []},
     )
     assert section["failures"]["check1_unbalanced"] == [] and section["proven"] is True
     by_destination = {e["destination_table"]: e for e in section["entries"]}
@@ -492,6 +493,7 @@ def test_the_lines_of_a_losing_invoice_are_refused_and_the_winners_lines_land(en
         destination_before={f"{schema}.dst_inv": 0, f"{schema}.dst_line": 0},
         destination_after={f"{schema}.dst_inv": counts_after["inv"], f"{schema}.dst_line": counts_after["line"]},
         named_tables={},
+        landed_values={"checked": [], "unreadable": [], "unavailable": []},
     )
     assert section["proven"] is True
     by_source = {e["source_table"]: e for e in section["entries"]}

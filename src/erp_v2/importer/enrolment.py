@@ -218,6 +218,46 @@ def _asset_event_type_by_legacy(source: sa.Connection, dest: sa.Connection) -> d
     return status_maps.status_map("asset_event_type_by_legacy")
 
 
+def _project_status_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map("project_status_by_legacy")
+
+
+def _project_priority_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map("project_priority_by_legacy")
+
+
+def _ticket_status_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map("ticket_status_by_legacy")
+
+
+def _ticket_priority_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map("ticket_priority_by_legacy")
+
+
+def _item_costing_method_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map("item_costing_method_by_legacy")
+
+
+def _valuation_costing_method_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map("valuation_costing_method_by_legacy")
+
+
+def _serial_status_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map("serial_status_by_legacy")
+
+
+def _form_field_type_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map("form_field_type_by_legacy")
+
+
+def _form_answer_field_type_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map("form_answer_field_type_by_legacy")
+
+
+def _form_submission_status_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map("form_submission_status_by_legacy")
+
+
 def _interview_round(source: sa.Connection, dest: sa.Connection) -> dict[Any, dict[str, Any]]:
     """v2 ``round`` is an integer; v1's is an enum label (kept as residue, not used: a stage's enum position would
     record a first interview as "round 5"). The round is the 1-based sequence of the applicant's interviews by
@@ -1290,6 +1330,16 @@ MAP_BUILDERS: Final[Mapping[str, Any]] = {
     "case_status_by_legacy": _case_status_by_legacy,
     "interview_round": _interview_round,
     "interview_status_by_legacy": _interview_status_by_legacy,
+    "item_costing_method_by_legacy": _item_costing_method_by_legacy,
+    "valuation_costing_method_by_legacy": _valuation_costing_method_by_legacy,
+    "serial_status_by_legacy": _serial_status_by_legacy,
+    "form_field_type_by_legacy": _form_field_type_by_legacy,
+    "form_answer_field_type_by_legacy": _form_answer_field_type_by_legacy,
+    "form_submission_status_by_legacy": _form_submission_status_by_legacy,
+    "project_priority_by_legacy": _project_priority_by_legacy,
+    "project_status_by_legacy": _project_status_by_legacy,
+    "ticket_priority_by_legacy": _ticket_priority_by_legacy,
+    "ticket_status_by_legacy": _ticket_status_by_legacy,
     "maintenance_status_by_legacy": _maintenance_status_by_legacy,
     "offer_status_by_legacy": _offer_status_by_legacy,
     "requisition_status_by_legacy": _requisition_status_by_legacy,
