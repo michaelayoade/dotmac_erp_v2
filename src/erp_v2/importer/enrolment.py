@@ -254,6 +254,32 @@ def _project_task_basis(source: sa.Connection, dest: sa.Connection) -> dict[Any,
     return project_task_basis(source)[0]
 
 
+REASON_COMMENT_DELETED: Final = "comment_deleted_in_v1"
+
+
+def ticket_comment_basis(source: sa.Connection) -> dict[Any, dict[str, Any]]:
+    """Per v1 ticket comment: whether it lands (and its visibility flag), or a named refusal (importer small fixes 7).
+
+    v1 deletes a ticket comment by setting ``is_active`` to false (the column is NOT NULL, default true; the row stays).
+    A comment deleted in v1 must not reappear in v2: it is refused by name, ``comment_deleted_in_v1``, and counted
+    through the census and the gate like every refusal. A NULL (impossible in v1) is read as not deleted. Only the two
+    flags are read: no comment text reaches this map, a reason or a count."""
+
+    mapping: dict[Any, dict[str, Any]] = {}
+    rows = source.execute(sa.text("SELECT comment_id, is_internal, is_active FROM ticket_comment")).mappings()
+    for row in rows:
+        if row["is_active"] is not None and not row["is_active"]:
+            entry: dict[str, Any] = {"_refusal": REASON_COMMENT_DELETED}
+        else:
+            entry = {"is_internal": bool(row["is_internal"])}
+        _put(mapping, "ticket_comment_basis", row["comment_id"], entry)
+    return mapping
+
+
+def _ticket_comment_basis(source: sa.Connection, dest: sa.Connection) -> dict[Any, dict[str, Any]]:
+    return ticket_comment_basis(source)
+
+
 def _ticket_status_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
     return status_maps.status_map("ticket_status_by_legacy")
 
@@ -1370,6 +1396,7 @@ MAP_BUILDERS: Final[Mapping[str, Any]] = {
     "project_task_basis": _project_task_basis,
     "task_priority_by_legacy": _task_priority_by_legacy,
     "task_status_by_legacy": _task_status_by_legacy,
+    "ticket_comment_basis": _ticket_comment_basis,
     "ticket_priority_by_legacy": _ticket_priority_by_legacy,
     "ticket_status_by_legacy": _ticket_status_by_legacy,
     "maintenance_status_by_legacy": _maintenance_status_by_legacy,

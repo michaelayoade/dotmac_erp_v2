@@ -115,8 +115,13 @@ legacy census and released module models. Same reading rules as mapping-wave2.md
 - residue (12): category_id, contact_address, contact_email, contact_phone, customer_id, opening_date, project_id, raised_by_email, raised_by_id, resolution, resolution_date, team_id
 
 ## public.ticket_comment -> mod_tkt.ticket_comments
-- executable: True; mapped: 7; missing: none
-- residue (5): action, comment_type, is_active, new_value, old_value
+- executable: True; mapped: 6 (+ is_internal from the `ticket_comment_basis` map); missing: none
+- importer small fixes 7: v1 deletes a comment by setting `is_active` false (the column is NOT NULL, default true; the
+  row stays). Such a comment is refused by name, `transform_queue:comment_deleted_in_v1`, one row each in the census and
+  the gate; it never lands. A NULL (impossible in v1) is read as not deleted. The map reads only the two flags: no
+  comment text reaches a reason or a count
+- residue (5): action, comment_type, is_active, new_value, old_value (`is_active` is now judged by the map, not copied;
+  `is_internal` is carried through the same map)
 
 ## public.hr_document -> mod_documents.documents
 - executable: False; mapped: 9; missing: ['metadata', 'sensitivity', 'handling_instructions']

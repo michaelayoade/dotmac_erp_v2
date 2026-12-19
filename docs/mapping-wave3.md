@@ -257,6 +257,10 @@ reference remains a named `unit` lookup exception, with no invented unit.
 
 ## public.asset_assignment -> mod_assets.asset_assignments
 - executable: True; mapped: 11; missing: none
+- importer small fixes 7: soft parent `custodian_id` -> `parties`: v2 has no foreign key on the custodian and the column
+  is NOT NULL, so an assignment whose custodian never landed as a party is refused by name
+  (`foreign key parent absent in destination parties (soft_parent:custodian_id)`). The v2 asset has no custodian column:
+  the asset itself is a separate row and still lands, without that holding
 - residue (3): expected_return_date, returned_on, transfer_from_assignment_id
 
 ## public.asset_disposal -> mod_assets.asset_disposals

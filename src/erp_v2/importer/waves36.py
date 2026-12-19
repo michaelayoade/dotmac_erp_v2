@@ -632,7 +632,11 @@ WAVE3_PAIRINGS: Final[tuple[Pairing, ...]] = (
         "public.asset_assignment",
         renames={"custodian_id": "employee_id", "starts_on": "issued_on"},
         fk_rewrites={"custodian_id": "employee_party"},
-        note="custodian rewritten through the employee->party map",
+        soft_parents={"custodian_id": "parties"},
+        note="custodian rewritten through the employee->party map; importer small fixes 7: a custodian who never "
+        "landed as a party is a named refusal of that assignment row (soft parent: custodian_id has no foreign key "
+        "in v2 and is NOT NULL, so the row cannot land without one); the asset itself is a separate row and still "
+        "lands, without that holding",
     ),
     Pairing(
         "mod_assets.asset_disposals",
@@ -1004,8 +1008,11 @@ WAVE56_PAIRINGS: Final[tuple[Pairing, ...]] = (
         "mod_tkt.ticket_comments",
         "public.ticket_comment",
         renames={"body": "content"},
+        lookups={"is_internal": ("ticket_comment_basis", "id", "is_internal")},
         note="tenant from the run extent (legacy comments carry no org column); "
-        "action/old/new deltas are audit residue",
+        "action/old/new deltas are audit residue; importer small fixes 7: a comment deleted in v1 (is_active false) "
+        "is a named refusal, comment_deleted_in_v1 (enrolment map ticket_comment_basis, which also carries the "
+        "visibility flag); no comment text is read by the map",
     ),
     # satellites with no row import
     *_generated(
