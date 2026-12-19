@@ -174,8 +174,8 @@ WAVE2_PAIRINGS: Final[tuple[Pairing, ...]] = (
         # The kind is decided by the COMPONENT (design c0-payslip-lines 3.1): v1 types the employer pension DEDUCTION,
         # v2 holds it as an employer cost. A type nobody ruled is a named refusal.
         lookups={"kind": ("pay_component_kind", "id", "kind")},
-        # importer small fixes 7 (review M-3): v1 is_active -> active / retired (closed map; NULL is refused by name)
-        fk_rewrites={"status": "active_retired_status_by_active_flag"},
+        # importer small fixes 7 (review M-3, N-1): v1 is_active -> active / retired; NULL is off in v1, so retired
+        fk_rewrites={"status": "pay_catalogue_status_by_active_flag"},
         note="account refs are opaque strings in the module; legacy UUIDs stringify at enrolment; "
         "kind comes from the pay_component_kind map, not from component_type (the employer pension is an "
         "employer cost)",
@@ -184,8 +184,8 @@ WAVE2_PAIRINGS: Final[tuple[Pairing, ...]] = (
         "mod_payroll.pay_structures",
         "public.salary_structure",
         renames={"code": "structure_code", "name": "structure_name", "status": "is_active"},
-        fk_rewrites={"status": "active_retired_status_by_active_flag"},
-        note="status from v1 is_active: active / retired, NULL refused by name (importer small fixes 7); "
+        fk_rewrites={"status": "pay_catalogue_status_by_active_flag"},
+        note="status from v1 is_active: active / retired, NULL retired like false (importer small fixes 7); "
         "minor_units derives from tenant currency config at enrolment (no legacy column)",
     ),
     Pairing(

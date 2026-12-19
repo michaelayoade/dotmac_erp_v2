@@ -328,16 +328,20 @@ def test_the_active_retired_words_are_locked_and_unknown_values_are_named_refusa
 
 
 def test_the_five_pairings_read_the_flag_and_no_longer_fix_the_status_to_active() -> None:
+    payroll = ("mod_payroll.pay_components", "mod_payroll.pay_structures")
     for destination in (
-        "mod_payroll.pay_components",
-        "mod_payroll.pay_structures",
+        *payroll,
         "mod_tax.tax_jurisdictions",
         "mod_tax.tax_codes",
         "mod_banking.bank_institutions",
     ):
         (pairing,) = [p for p in (*WAVE2_PAIRINGS, *ALL_WAVE_PAIRINGS) if p.destination == destination]
         assert pairing.renames["status"] == "is_active", destination
-        assert pairing.fk_rewrites["status"] == "active_retired_status_by_active_flag", destination
+        # NULL is off in v1 for the two nullable payroll columns (retired); the other three refuse it by name
+        expected = (
+            "pay_catalogue_status_by_active_flag" if destination in payroll else "active_retired_status_by_active_flag"
+        )
+        assert pairing.fk_rewrites["status"] == expected, destination
         assert "status" not in pairing.constants, destination  # a constant would win over the mapped column
 
 
@@ -560,3 +564,71 @@ def test_the_new_refusal_codes_are_stable_and_every_new_map_has_a_builder() -> N
         assert census.reason_code(f"transform_queue:{code}") == f"transform_queue:{code}"
     for name in ("qualification_basis", "vehicle_incident_basis"):
         assert name in MAP_BUILDERS
+
+
+def test_a_null_flag_lands_retired_for_the_payroll_catalogue_and_stays_a_refusal_elsewhere() -> None:
+    for table in (PayComponent.__table__, PayStructure.__table__):
+        assert set(sm.PAY_CATALOGUE_ACTIVE_MAPPED.values()) <= _check_values(table, "status"), table.name
+    assert sm.PAY_CATALOGUE_ACTIVE_MAPPED == {True: "active", False: "retired", None: "retired"}
+    catalogue = sm.status_map("pay_catalogue_status_by_active_flag")
+    assert (catalogue[True], catalogue[False], catalogue[None]) == ("active", "retired", "retired")
+    assert catalogue[sm.UNMAPPED_KEY] == {sm.REFUSAL_KEY: "pay_catalogue_active_flag_unmapped"}  # anything else
+    assert MAP_BUILDERS["pay_catalogue_status_by_active_flag"](None, None) == catalogue
+    # the shared map keeps refusing NULL: build_map keeps a mapped NULL and refuses it otherwise
+    assert sm.status_map("active_retired_status_by_active_flag")[None] == {sm.REFUSAL_KEY: "active_flag_unmapped"}
+    assert sm.build_map("x_unmapped", {"A": "a", None: "n"})[None] == "n"
+    assert sm.build_map("x_unmapped", {"A": "a"})[None] == {sm.REFUSAL_KEY: "x_unmapped"}
+
+
+def test_no_other_closed_map_maps_a_null_label() -> None:
+    # build_map keeps a mapped NULL; a map that already carried one would have changed behaviour with that rule
+    assert [name for name, (_r, mapped, refused) in sm.STATUS_MAP_SPECS.items() if None in {*mapped, *refused}] == [
+        "pay_catalogue_status_by_active_flag"
+    ]
+
+
+def test_a_null_pay_structure_lands_retired_and_a_null_bank_is_refused() -> None:
+    columns = (
+        "structure_id",
+        "organization_id",
+        "structure_code",
+        "structure_name",
+        "currency_code",
+        "is_active",
+        "created_at",
+        "updated_at",
+    )
+    rows = [
+        (
+            "salary_structure",
+            {
+                "structure_id": _id(n),
+                "organization_id": TENANT,
+                "structure_code": f"S{n}",
+                "structure_name": f"Structure {n}",
+                "currency_code": "NGN",
+                "is_active": flag,
+                "created_at": "2026-01-02",
+                "updated_at": "2026-01-02",
+            },
+        )
+        for n, flag in ((1, 1), (2, 0), (3, None))
+    ]
+    src, dst = _simple_world(
+        f"CREATE TABLE salary_structure ({', '.join(columns)})",
+        rows,
+        "mod_payroll",
+        "CREATE TABLE mod_payroll.pay_structures (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, code TEXT, name TEXT, "
+        "currency_code TEXT, minor_units INTEGER NOT NULL, status TEXT NOT NULL, created_at TEXT, updated_at TEXT)",
+    )
+    spec = _specs("public.salary_structure", "mod_payroll.pay_structures", PayStructure.__table__, columns)
+    maps = EnrolmentMaps(src, dst)
+    report = execute_transform(
+        src, dst, spec, id_maps=maps.for_spec(spec), run_constants={"tenant_id": TENANT, "minor_units": 2}
+    )
+    assert report.exceptions == []  # a NULL flag is not refused here
+    assert dict(dst.execute(sa.text("SELECT id, status FROM mod_payroll.pay_structures")).all()) == {
+        _id(1): "active",
+        _id(2): "retired",
+        _id(3): "retired",
+    }

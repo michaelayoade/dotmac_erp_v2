@@ -248,12 +248,20 @@ def _land(engine) -> dict:
         for code, (ctype, _kind) in COMPONENTS.items():
             c.execute(
                 sa.text(
-                    "INSERT INTO salary_component VALUES (:i, :t, :c, :n, :c, :y, NULL, NULL, NULL, :s, false, true)"
+                    "INSERT INTO salary_component VALUES (:i, :t, :c, :n, :c, :y, NULL, NULL, NULL, :s, false, :a)"
                 ),
-                {"i": comp[code], "t": tenant, "c": code, "n": code.title(), "y": ctype, "s": ctype == "DEDUCTION"},
+                {
+                    "i": comp[code],
+                    "t": tenant,
+                    "c": code,
+                    "n": code.title(),
+                    "y": ctype,
+                    "s": ctype == "DEDUCTION",
+                    "a": None if code == "OTHER" else True,  # a NULL flag lands retired (importer small fixes 7, N-1)
+                },
             )
         c.execute(
-            sa.text("INSERT INTO salary_structure VALUES (:i, :t, 'STD', 'Standard', 'NGN', :n, true)"),
+            sa.text("INSERT INTO salary_structure VALUES (:i, :t, 'STD', 'Standard', 'NGN', :n, NULL)"),
             {"i": structure, "t": tenant, "n": NOW},
         )
         # E1 full assignment, E2 a mid-month starter (assigned from 15 January), E3 none (ruling P2), E4/E5/E6 full
@@ -409,6 +417,12 @@ def _land(engine) -> dict:
             out["components"] = dict(
                 rows("SELECT component_code, kind FROM mod_payroll.pay_components WHERE tenant_id = :t")
             )
+            out["component_status"] = dict(
+                rows("SELECT component_code, status FROM mod_payroll.pay_components WHERE tenant_id = :t")
+            )
+            out["structure_status"] = [
+                r[0] for r in rows("SELECT status FROM mod_payroll.pay_structures WHERE tenant_id = :t")
+            ]
             out["runs"] = dict(rows("SELECT run_ref, status FROM mod_payroll.payroll_runs WHERE tenant_id = :t"))
             out["calculations"] = {
                 r[0]: r[1:]
@@ -463,6 +477,10 @@ def _reasons(report) -> dict[str, str]:
 def test_every_spec_ran_and_the_components_hold_the_employer_pension_as_an_employer_cost(world) -> None:
     assert world["components"] == {code: kind for code, (_t, kind) in COMPONENTS.items()}
     assert world["components"]["PENSION_EMPLOYER"] == "employer_liability"
+    # a NULL active flag is off in v1: the component and the structure land retired, and OTHER's payslip line (below)
+    # still lands, because nothing is refused
+    assert world["component_status"] == {code: "retired" if code == "OTHER" else "active" for code in COMPONENTS}
+    assert world["structure_status"] == ["retired"]
     assert _report(world, "mod_payroll.pay_components").exceptions == []
     assert world["assumptions"]["pay_component_kind"] == {"pay_component_employer_cost_from_deduction": 1}
 

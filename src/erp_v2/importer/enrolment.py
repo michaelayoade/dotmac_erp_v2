@@ -288,6 +288,10 @@ def _active_retired_status_by_active_flag(source: sa.Connection, dest: sa.Connec
     return status_maps.status_map("active_retired_status_by_active_flag")
 
 
+def _pay_catalogue_status_by_active_flag(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map("pay_catalogue_status_by_active_flag")
+
+
 REASON_QUALIFICATION_DELETED: Final = "qualification_deleted_in_v1"
 REASON_INCIDENT_DELETED: Final = "incident_deleted_in_v1"
 
@@ -1456,6 +1460,7 @@ MAP_BUILDERS: Final[Mapping[str, Any]] = {
     "vehicle_incident_basis": _vehicle_incident_basis,
     "customer_status_by_active_flag": _customer_status_by_active_flag,
     "active_retired_status_by_active_flag": _active_retired_status_by_active_flag,
+    "pay_catalogue_status_by_active_flag": _pay_catalogue_status_by_active_flag,
     "ticket_priority_by_legacy": _ticket_priority_by_legacy,
     "ticket_status_by_legacy": _ticket_status_by_legacy,
     "maintenance_status_by_legacy": _maintenance_status_by_legacy,

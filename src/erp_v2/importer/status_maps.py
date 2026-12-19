@@ -30,8 +30,9 @@ def build_map(
 ) -> dict[Any, Any]:
     """Closed total map: ``mapped`` labels translate, ``refused`` labels and everything else are named refusals.
 
-    NULL is refused too, unless ``null_ok``: the map then carries no NULL entry, so a NULL value passes through to the
-    column (for an optional column such as a lifecycle event's previous state)."""
+    NULL is refused too, unless ``null_ok`` or the map itself maps NULL (``None`` among ``mapped``: the ruled answer is
+    kept, never overwritten by a refusal). With ``null_ok`` the map carries no NULL entry, so a NULL value passes
+    through to the column (for an optional column such as a lifecycle event's previous state)."""
 
     refusal = {REFUSAL_KEY: reason}
     result: dict[Any, Any] = {label: dict(refusal) for label in refused}
@@ -39,7 +40,7 @@ def build_map(
     if overlap:
         raise ValueError(f"labels both mapped and refused: {sorted(overlap)}")
     result.update(mapped)
-    if not null_ok:
+    if not null_ok and None not in mapped:
         result[None] = dict(refusal)
     result[UNMAPPED_KEY] = dict(refusal)
     return result
@@ -315,6 +316,12 @@ CUSTOMER_ACTIVE_MAPPED: Final[Mapping[Any, str]] = {True: "ACTIVE", False: "SUSP
 # the flag false; it is retired, not refused, because history (assignments, payslips, invoices) still points at it.
 ACTIVE_RETIRED_MAPPED: Final[Mapping[Any, str]] = {True: "active", False: "retired"}
 
+# The same flag for the two payroll catalogue tables only (pay components, pay structures; review N-1). Their v1 column
+# is nullable with no database default, and v1 reads NULL as off everywhere (every picker tests ``is True``), so NULL
+# lands ``retired`` like false, not as a refusal that would take the structure's assignments and payslips with it. The
+# other three tables keep refusing NULL (their v1 columns are NOT NULL).
+PAY_CATALOGUE_ACTIVE_MAPPED: Final[Mapping[Any, str]] = {True: "active", False: "retired", None: "retired"}
+
 # Maps whose NULL is not an error (see ASSET_EVENT_STATE_MAPPED).
 NULL_PASSES: Final = frozenset({"asset_event_state_by_legacy"})
 
@@ -366,6 +373,7 @@ STATUS_MAP_SPECS: Final[Mapping[str, tuple[str, Mapping[Any, str], tuple[Any, ..
     "form_answer_field_type_by_legacy": ("form_answer_field_type_unmapped", FORM_FIELD_TYPE_MAPPED, ()),
     "customer_status_by_active_flag": ("customer_active_flag_unmapped", CUSTOMER_ACTIVE_MAPPED, ()),
     "active_retired_status_by_active_flag": ("active_flag_unmapped", ACTIVE_RETIRED_MAPPED, ()),
+    "pay_catalogue_status_by_active_flag": ("pay_catalogue_active_flag_unmapped", PAY_CATALOGUE_ACTIVE_MAPPED, ()),
     "form_submission_status_by_legacy": (
         "form_submission_status_unmapped",
         FORM_SUBMISSION_STATUS_MAPPED,
