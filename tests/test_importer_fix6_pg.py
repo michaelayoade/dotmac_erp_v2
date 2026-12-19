@@ -278,7 +278,7 @@ def test_tasks_land_with_hierarchy_assignees_and_named_refusals_on_the_real_sche
                 "foreign key parent absent in destination mod_projects.projects (fk_project_tasks_project)"
             )
             task_report = reports[("task", TASKS)]
-            assert (task_report.source_total, task_report.written, task_report.refused) == (8, 4, 4)
+            assert (task_report.source_total, task_report.written, task_report.refused) == (9, 5, 4)
             # --- tasks, hours, completion time, parent links (set after all tasks landed)
             landed = {
                 r["id"]: r
