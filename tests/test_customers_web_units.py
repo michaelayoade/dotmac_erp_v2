@@ -519,6 +519,6 @@ def test_migration_revision_chain_and_head():
 
     assert migration.revision == "e2_0035_customer_finance"
     assert migration.down_revision == "e2_0033_billing_gl_vat"  # e2_0034 stays reserved for the WHT follow-up
-    assert "e2_0041_ar_hold_admissions" in EXPECTED_HEADS  # current assembly head
+    assert "e2_0042_case_severity_moderate" in EXPECTED_HEADS  # current assembly head
     assert "e2_0035_customer_finance" not in EXPECTED_HEADS
     assert "e2_0033_billing_gl_vat" not in EXPECTED_HEADS and "e2_0032_ar_producer" not in EXPECTED_HEADS

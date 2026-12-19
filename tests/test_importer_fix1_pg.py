@@ -124,7 +124,8 @@ CASES = [
     ("APPEAL_FILED", "MAJOR", "appealed", "major"),
     ("CLOSED", "MINOR", "closed", "minor"),
     ("WITHDRAWN", "MINOR", "withdrawn", "minor"),
-    ("QUERY_ISSUED", "MODERATE", None, None),  # no v2 severity until PR 3 / decision M1
+    ("QUERY_ISSUED", "MODERATE", "queried", "moderate"),  # e2_0042 widens ck_hr_cases_severity (ruling M1)
+    ("QUERY_ISSUED", "BOGUS", None, None),
 ]
 
 
@@ -216,7 +217,7 @@ def _create_source(c, schema: str, tenant: UUID, employee: UUID) -> None:
             ),
             dict(i=case_id(i), t=tenant, n=f"CASE-{i}", e=employee, v=severity, s=status),
         )
-    for n, case in ((0, 2), (1, 8)):  # a response of a landed case, and one of the refused MODERATE case
+    for n, case in ((0, 2), (1, 9)):  # a response of a landed case, and one of the refused unknown-severity case
         c.execute(
             sa.text("INSERT INTO case_response VALUES (:i, :t, :c, 'my answer', '2026-02-02T10:00:00+00')"),
             dict(i=UUID(int=4000 + n), t=tenant, c=case_id(case)),
@@ -324,11 +325,11 @@ def test_offers_land_with_mapped_statuses_and_approval_states_are_refused(landed
     }
 
 
-def test_cases_land_with_mapped_status_and_severity_and_moderate_is_refused(landed_world) -> None:
+def test_cases_land_with_mapped_status_and_severity_moderate_lands_and_unknown_is_refused(landed_world) -> None:
     expected = {case_id(i): (s, v) for i, (_a, _b, s, v) in enumerate(CASES) if s is not None}
     assert landed_world["landed"]["cases"] == expected
     assert _reasons(landed_world["reports"]["hr_disciplinary_cases"]) == {
-        str(case_id(8)): "transform_queue:disciplinary_case_severity_unmapped"
+        str(case_id(9)): "transform_queue:disciplinary_case_severity_unmapped"
     }
 
 

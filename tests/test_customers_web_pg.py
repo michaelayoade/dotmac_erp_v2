@@ -263,7 +263,7 @@ def test_downgrade_refuses_while_rows_exist(engine):
     with pytest.raises(RuntimeError, match="refusing to drop"):
         command.downgrade(cfg, "e2_0033_billing_gl_vat")
     with engine.connect() as c:
-        assert "e2_0041_ar_hold_admissions" in {
+        assert "e2_0042_case_severity_moderate" in {
             r[0] for r in c.execute(sa.text("SELECT version_num FROM alembic_version"))
         }
 

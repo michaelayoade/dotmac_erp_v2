@@ -384,6 +384,61 @@ def test_unread_tables_missing_sources_and_mint_steps_each_need_a_ruling() -> No
     assert [v["kind"] for v in changed["violations"]] == ["count_mismatch"]
 
 
+def test_an_assumption_is_a_count_only_family_that_needs_a_ruling() -> None:
+    _run_families, census = _run()
+    census["assumptions"] = [
+        {
+            "code": "asset_condition_assumed_good",
+            "source_table": "public.asset",
+            "destination_table": "mod_assets.assets",
+            "count": 1107,
+        },
+        {
+            "code": "never_happened",
+            "source_table": "public.asset",
+            "destination_table": "mod_assets.assets",
+            "count": 0,
+        },
+    ]
+    families = gate.collect_families([], census)
+    key = ("public.asset", "mod_assets.assets", "*", "assumption:asset_condition_assumed_good")
+    assert {k: f.count for k, f in families.items() if f.count_only is not None} == {key: 1107}  # a zero is no family
+    entry = {
+        "source_table": key[0],
+        "destination_table": key[1],
+        "column": "*",
+        "code": key[3],
+        "rule": "all_source_rows",
+        "count": 1107,
+        "ruling": "register v3250 M2",
+    }
+    ruled = gate.evaluate(
+        _parse(_document(entry)), families, census, mode="apply", snapshot_sha256=SNAP, candidate_revision=REV
+    )
+    assert ruled["passed"] is True
+    # unruled, it stops; a different count stops (the assumption changed: the list is rebuilt, never edited)
+    unruled = gate.evaluate(
+        _parse(_document()), families, census, mode="apply", snapshot_sha256=SNAP, candidate_revision=REV
+    )
+    assert [(v["kind"], v["code"]) for v in unruled["violations"]] == [
+        ("unlisted_family", "assumption:asset_condition_assumed_good")
+    ]
+    changed = gate.evaluate(
+        _parse(_document({**entry, "count": 1106})),
+        families,
+        census,
+        mode="apply",
+        snapshot_sha256=SNAP,
+        candidate_revision=REV,
+    )
+    assert [v["kind"] for v in changed["violations"]] == ["count_mismatch"]
+    # the candidate list for review names it too, with no ruling
+    candidate = gate.candidate_list(families, mode="apply", snapshot_sha256=SNAP, candidate_revision=REV)
+    assert [(f["code"], f["rule"], f["ruling"]) for f in candidate["families"]] == [
+        ("assumption:asset_condition_assumed_good", "all_source_rows", "")
+    ]
+
+
 def test_the_excluded_counts_and_the_history_cutoff_are_part_of_the_binding() -> None:
     run, census = _run()
     census["entries"][0]["excluded"] = {"sub_origin": 0, "history_cutoff": 7, "straddle": 1, "unbalanced_unit": 0}
@@ -722,3 +777,110 @@ def test_a_census_failure_after_the_commit_still_writes_the_receipt(clean_run, m
     assert receipt["table_census"]["proven"] is False and receipt["table_census"]["error"] == "RuntimeError"
     assert receipt["rejection_gate"]["violations"] == [{"kind": "census_or_gate_error", "error": "RuntimeError"}]
     assert receipt["written"] == 2 and receipt["complete"] is True  # the apply itself is still fully reported
+
+
+def test_a_minted_vehicle_register_entry_needs_a_ruling_before_the_run_is_accepted(clean_run) -> None:
+    # Ruling M3: the vehicle_assets mint is a counted assumption, so the gate lists it; it is never silent.
+    clean_run.knobs["mints"] = (
+        clean_run.mint_result(
+            "vehicle_assets",
+            created=23,
+            details={
+                "vehicle_asset_minted": 23,
+                "vehicle_asset_condition_assumed_good": 23,
+                "vehicle_asset_serial_withheld_duplicate_vin": 0,
+            },
+        ),
+    )
+    code, receipt = clean_run()
+    assert receipt["table_census"]["assumptions"] == [
+        {
+            "code": "vehicle_asset_condition_assumed_good",
+            "source_table": "public.vehicle",
+            "destination_table": "mod_assets.assets",
+            "count": 23,
+        },
+        {
+            "code": "vehicle_asset_minted",
+            "source_table": "public.vehicle",
+            "destination_table": "mod_assets.assets",
+            "count": 23,
+        },
+    ]
+    assert {v["code"] for v in receipt["rejection_gate"]["violations"]} == {
+        "assumption:vehicle_asset_condition_assumed_good",
+        "assumption:vehicle_asset_minted",
+    }
+    assert receipt["accepted"] is False and code == 4
+
+    def ruled(code_name: str, count: int) -> dict[str, Any]:
+        return {
+            "source_table": "public.vehicle",
+            "destination_table": "mod_assets.assets",
+            "column": "*",
+            "code": f"assumption:{code_name}",
+            "rule": "all_source_rows",
+            "count": count,
+            "ruling": "register v3250 M3",
+        }
+
+    code, receipt = clean_run(ruled("vehicle_asset_condition_assumed_good", 23), ruled("vehicle_asset_minted", 23))
+    assert receipt["rejection_gate"]["violations"] == [] and receipt["accepted"] is True and code == 0
+
+
+def test_a_map_assumption_reaches_the_receipt_and_the_gate(clean_run, monkeypatch) -> None:
+    from erp_v2.importer import cli
+
+    monkeypatch.setattr(
+        cli.EnrolmentMaps,
+        "assumptions",
+        lambda self: {"asset_condition": {"asset_condition_from_evidence": 3, "asset_condition_assumed_good": 7}},
+    )
+    code, receipt = clean_run()
+    assert receipt["table_census"]["assumptions"] == [
+        {
+            "code": "asset_condition_assumed_good",
+            "source_table": "public.asset",
+            "destination_table": "mod_assets.assets",
+            "count": 7,
+        }
+    ]  # the evidence count is context, not an assumption
+    assert [v["code"] for v in receipt["rejection_gate"]["violations"]] == ["assumption:asset_condition_assumed_good"]
+    assert receipt["accepted"] is False and code == 4
+
+
+# --- review N-1: a --history-cutoff with stray spaces must not lose the receipt after the commit --------------------
+
+
+def test_a_cutoff_with_stray_spaces_is_normalised_before_any_write_and_the_receipt_survives(populated_payment_run):
+    code, receipt, path = populated_payment_run("--history-cutoff", "  2025-12-31 ")
+    assert receipt is not None, "the receipt must exist: the apply has committed"
+    assert code == 3 and receipt["history_cutoff"] == "2025-12-31"
+    candidate = json.loads(path.with_name(path.name + ".allowed-rejections.candidate.json").read_text())
+    assert candidate["history_cutoff"] == "2025-12-31"  # the form the list binds
+
+
+def test_a_cutoff_that_is_not_a_date_is_refused_before_any_write(populated_payment_run):
+    for index, bad in enumerate(("not-a-date", "   ", "2025-13-45")):
+        code, receipt, _ = populated_payment_run("--history-cutoff", bad, name=f"bad{index}.json")
+        assert code == 2 and receipt is None
+
+
+def test_a_list_bound_to_the_normalised_cutoff_matches_a_spaced_flag(populated_payment_run, tmp_path):
+    _code, _receipt, path = populated_payment_run("--history-cutoff", "2025-12-31")
+    candidate = json.loads(path.with_name(path.name + ".allowed-rejections.candidate.json").read_text())
+    for family in candidate["families"]:
+        family["ruling"] = "register v3250 policy refusal"
+    listed = tmp_path / "allowed.json"
+    listed.write_text(json.dumps(candidate))
+    digest = hashlib.sha256(listed.read_bytes()).hexdigest()
+    code, receipt, _ = populated_payment_run(
+        "--history-cutoff",
+        " 2025-12-31\t",
+        "--allowed-rejections",
+        str(listed),
+        "--allowed-rejections-sha256",
+        digest,
+        name="spaced.json",
+    )
+    assert receipt is not None and receipt["rejection_gate"]["passed"] is True and code == 5

@@ -1076,7 +1076,9 @@ def _cutoff_text(args: argparse.Namespace) -> str | None:
     if raw is None:
         return None
     try:
-        return _date.fromisoformat(raw).isoformat()
+        # Stripped like `parse_cutoff` does: a value that one parser accepts must not be refused by the other after
+        # the apply has committed (N-1: stray spaces lost the receipt).
+        return _date.fromisoformat(str(raw).strip()).isoformat()
     except ValueError:
         raise CliRefusal("--history-cutoff must be an ISO date; nothing written") from None
 
@@ -1165,6 +1167,9 @@ def cmd_execute(args: argparse.Namespace) -> int:
         raise CliRefusal("execute requires source and destination DSN env vars")
     if args.apply and os.environ.get("ERP_IMPORT_APPLY_OK") != "1":
         raise CliRefusal("--apply additionally requires ERP_IMPORT_APPLY_OK=1")
+    # Validated and normalised ONCE, before any write (review N-1): the later census and gate reuse this value, so no
+    # refusal can follow the commit and lose the receipt.
+    run_cutoff = _cutoff_text(args)
     allow_list = _load_allowed_rejections(args, manifest)
     # hide_parameters: an uncaught database error must never print row values into the run's output file.
     source_engine = sa.create_engine(source_dsn, hide_parameters=True)
@@ -1370,7 +1375,6 @@ def cmd_execute(args: argparse.Namespace) -> int:
     # The apply is already committed here, so nothing in this block may lose the receipt: any failure is named in the
     # receipt (`census_error`), the census is unproven and `accepted` is false.
     run_mode = "apply" if args.apply else "dry_run"
-    run_cutoff = _cutoff_text(args)
     attributed: tuple[table_census.AttributedException, ...] | None = None
     census_error: str | None = None
     try:
@@ -1389,6 +1393,7 @@ def cmd_execute(args: argparse.Namespace) -> int:
             unresolved_mint_tables=[*unresolved_static_mints, *unresolved_dynamic_mints],
             missing_sources=resolution.get("missing", ()),
             mint_steps=table_census.mint_step_summary((*result.mints, *post_mints)),
+            assumptions=table_census.collect_assumptions(enrolment.assumptions(), (*result.mints, *post_mints)),
         )
         gate_families = gate.collect_families(attributed, census_section)
         gate_section = gate.evaluate(

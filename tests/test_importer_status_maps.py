@@ -71,6 +71,23 @@ V1_LABELS = {
     "requisition_urgency_by_legacy": {"NORMAL", "URGENT", "EMERGENCY"},
     "maintenance_status_by_legacy": {"SCHEDULED", "IN_PROGRESS", "COMPLETED", "CANCELLED"},
     "attendance_request_status_by_legacy": {"DRAFT", "PENDING", "APPROVED", "REJECTED"},
+    "asset_state_by_legacy": {
+        "NOT_IN_USE",
+        "IN_USE",
+        "IN_STORE",
+        "FAULTY",
+        "UNDER_REPAIR",
+        "FULLY_DEPRECIATED",
+        "RETIRED",
+    },
+    "asset_event_type_by_legacy": {
+        "STATE_CHANGED",
+        "LOCATION_CHANGED",
+        "ASSIGNED",
+        "RETURNED",
+        "OWNERSHIP_TRANSFERRED",
+        "OWNERSHIP_CHANGED",
+    },
 }
 
 
@@ -118,9 +135,9 @@ def test_ruled_out_labels() -> None:
     assert _labels("interview_status_by_legacy")[1] == {"IN_PROGRESS"}
     assert _labels("offer_status_by_legacy")[1] == {"PENDING_APPROVAL", "APPROVED"}
     assert _labels("requisition_status_by_legacy")[1] == {"CONVERTED"}
-    # Until PR 3 widens ck_hr_cases_severity (decision M1), MODERATE stays a named refusal
-    assert _labels("case_severity_by_legacy")[1] == {"MODERATE"}
-    assert "MODERATE" not in sm.CASE_SEVERITY_MAPPED
+    # e2_0042 widens ck_hr_cases_severity (ruling M1): MODERATE is mapped, never rewritten to minor or major
+    assert _labels("case_severity_by_legacy")[1] == set()
+    assert sm.CASE_SEVERITY_MAPPED["MODERATE"] == "moderate"
     assert sm.CASE_SEVERITY_MAPPED["CRITICAL"] == "gross"
 
 
@@ -143,6 +160,8 @@ def test_build_map_refuses_an_overlap() -> None:
 
 
 def test_mapped_values_pass_the_real_check_constraints() -> None:
+    from dotmac_assets.models import Asset
+
     from erp_v2.fleet import MaintenanceRecord
     from erp_v2.hr.attendance import AttendanceRequest
     from erp_v2.hr.discipline import DisciplinaryCase
@@ -156,6 +175,8 @@ def test_mapped_values_pass_the_real_check_constraints() -> None:
         ("case_severity_by_legacy", DisciplinaryCase.__table__, "severity"),
         ("maintenance_status_by_legacy", MaintenanceRecord.__table__, "status"),
         ("attendance_request_status_by_legacy", AttendanceRequest.__table__, "status"),
+        ("asset_state_by_legacy", Asset.__table__, "state"),
+        ("asset_event_state_by_legacy", Asset.__table__, "state"),
     )
     for name, table, column in cases:
         allowed = _check_values(table, column)

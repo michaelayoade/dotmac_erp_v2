@@ -94,6 +94,7 @@ _TALLY_KEY: Final = "erp_v2_mint_inserted"
 MINT_TARGET_TABLES: Final[tuple[str, ...]] = (
     "domain_setting_history",
     "domain_settings",
+    "mod_assets.assets",
     "mod_banking.bank_institutions",
     "mod_documents.document_libraries",
     "mod_documents.document_type_versions",
@@ -1114,6 +1115,133 @@ def mint_functional_currency_settings(source: sa.Connection, dest: sa.Connection
     return result
 
 
+# --- fleet: one register entry per vehicle that no asset matches (ruling M3) ---------------------------------------
+
+VEHICLE_ASSET_STEP: Final = "vehicle_assets"
+VEHICLE_ASSET_SOURCE_PREFIX: Final = "legacy-vehicle:"
+VEHICLE_ASSET_KIND: Final = "VEHICLE"
+# v1 VehicleStatus -> mod_assets.assets.state. A disposal is a recorded finance event this mint does not create, so a
+# DISPOSED vehicle is `retired`; any other status is a blocker (the vehicle is then not minted, and named).
+_VEHICLE_STATE: Final[Mapping[str, str]] = {
+    "ACTIVE": "in_service",
+    "RESERVED": "in_service",
+    "MAINTENANCE": "out_of_service",
+    "OUT_OF_SERVICE": "out_of_service",
+    "DISPOSED": "retired",
+}
+
+
+def asset_serials(dest: sa.Connection) -> tuple[dict[str, str], set[str]]:
+    """Destination assets by trimmed, upper-cased serial number, and the keys that more than one asset carries.
+
+    The one rule the VIN link and the mint share (an exact VIN = serial match wins; an ambiguous one never links)."""
+
+    by_serial: dict[str, str] = {}
+    ambiguous: set[str] = set()
+    for asset_id, serial in dest.execute(
+        sa.text("SELECT id, serial_number FROM mod_assets.assets WHERE serial_number IS NOT NULL")
+    ):
+        key = str(serial).strip().upper()
+        if key in by_serial and by_serial[key] != _norm(asset_id):
+            ambiguous.add(key)
+        by_serial[key] = _norm(asset_id)
+    return by_serial, ambiguous
+
+
+def mint_vehicle_assets(source: sa.Connection, dest: sa.Connection, ctx: MintContext) -> MintResult:
+    """One register entry (`mod_assets.assets`) per v1 vehicle that no existing asset matches by exact VIN.
+
+    v2 requires every vehicle to have an asset and v1 never linked them (0 of 23 match). The entry is a register row
+    only: no cost, no ledger entry. Fixed id derived from the vehicle id (re-runs and receipts are byte-identical),
+    code = vehicle code, kind VEHICLE, serial = VIN (withheld when two minted vehicles share it, so the unique serial
+    rule cannot fail the whole step), condition `good` (assumed, like every asset: ruling M2). The counts are in
+    ``details`` and reach the receipt's assumptions, so the gate must list them. A vehicle that cannot be minted
+    safely is a named blocker (never a guess): an ambiguous VIN, a code that another asset already holds, an unmapped
+    status."""
+
+    if ctx.tenant_id is None:
+        raise MintRefusal("vehicle_assets minting requires MintContext.tenant_id (v1 vehicles are minted per tenant)")
+    result = MintResult(VEHICLE_ASSET_STEP)
+    tenant = _norm(ctx.tenant_id)
+    by_serial, ambiguous = asset_serials(dest)
+    taken_codes = {str(r[0]) for r in dest.execute(sa.text("SELECT code FROM mod_assets.assets"))}
+    existing_refs = {
+        str(r[0])
+        for r in dest.execute(
+            sa.text("SELECT source_ref FROM mod_assets.assets WHERE source_ref LIKE :p"),
+            {"p": f"{VEHICLE_ASSET_SOURCE_PREFIX}%"},
+        )
+    }
+    vehicles = list(
+        source.execute(
+            sa.text(
+                "SELECT vehicle_id, vehicle_code, registration_number, vin, make, model, status FROM vehicle "
+                "ORDER BY vehicle_id"
+            )
+        ).mappings()
+    )
+    pending: list[Mapping[str, Any]] = []
+    for vehicle in vehicles:
+        vid = _norm(vehicle["vehicle_id"])
+        if f"{VEHICLE_ASSET_SOURCE_PREFIX}{vid}" in existing_refs:
+            result.existing += 1
+            continue
+        vin = str(vehicle["vin"]).strip().upper() if vehicle["vin"] is not None else ""
+        if vin and vin in ambiguous:
+            result.blockers.append("a vehicle VIN matches more than one asset serial number")
+            continue
+        if vin and vin in by_serial:
+            continue  # an exact VIN match wins: the link is read by the vehicle_asset map, nothing is minted
+        pending.append(vehicle)
+    vin_counts = _counts(
+        str(v["vin"]).strip().upper() for v in pending if v["vin"] is not None and str(v["vin"]).strip()
+    )
+    rows: list[dict[str, Any]] = []
+    withheld = 0
+    for vehicle in pending:
+        vid = _norm(vehicle["vehicle_id"])
+        code = str(vehicle["vehicle_code"] or "").strip()
+        state = _VEHICLE_STATE.get(str(vehicle["status"]).strip().upper())
+        if not code or len(code) > 40:
+            result.blockers.append("a vehicle has no usable code for its asset register entry")
+            continue
+        if code in taken_codes:
+            result.blockers.append("a vehicle code is already held by another asset")
+            continue
+        if state is None:
+            result.blockers.append("a vehicle status has no asset state")
+            continue
+        taken_codes.add(code)
+        vin = str(vehicle["vin"]).strip() if vehicle["vin"] is not None else ""
+        serial = vin or None
+        if serial is not None and (vin_counts.get(vin.upper(), 0) > 1 or len(serial) > 120):
+            serial, withheld = None, withheld + 1
+        name = " ".join(str(vehicle[c]).strip() for c in ("make", "model", "registration_number") if vehicle[c])
+        rows.append(
+            {
+                "id": _mint_id(VEHICLE_ASSET_STEP, tenant, str(vid)),
+                "tenant_id": tenant,
+                "code": code,
+                "name": (name or code)[:200],
+                "kind": VEHICLE_ASSET_KIND,
+                "serial_number": serial,
+                "state": state,
+                "condition": "good",
+                "source_ref": f"{VEHICLE_ASSET_SOURCE_PREFIX}{vid}",
+                "created_at": _now(ctx),
+                "updated_at": _now(ctx),
+            }
+        )
+    _insert(dest, "mod_assets.assets", rows)
+    result.created = len(rows)
+    result.details = {
+        "vehicle_asset_minted": len(rows),
+        "vehicle_asset_condition_assumed_good": len(rows),
+        "vehicle_asset_serial_withheld_duplicate_vin": withheld,
+    }
+    return result
+
+
 MINT_STEPS: Final[tuple[tuple[str, Any], ...]] = (
     ("kernel_tenants", mint_kernel_tenants),
     ("functional_currency_settings", mint_functional_currency_settings),
@@ -1126,6 +1254,7 @@ MINT_STEPS: Final[tuple[tuple[str, Any], ...]] = (
     ("document_libraries_types", mint_document_libraries_types),
     ("bank_institutions_from_accounts", mint_bank_institutions_from_accounts),
     ("payee_bank_instructions", mint_payee_bank_instructions),
+    (VEHICLE_ASSET_STEP, mint_vehicle_assets),
 )
 
 # Enrolment map name -> mint step that must run before the map builds.
@@ -1140,6 +1269,8 @@ MAP_MINTS: Final[Mapping[str, str]] = {
     "quote_lead": "sales_leads",
     "document_library": "document_libraries_types",
     "bank_institution_by_account": "bank_institutions_from_accounts",
+    # Ruling M3: every vehicle needs an asset, so the register entries are minted before the vehicle map is read.
+    "vehicle_asset": VEHICLE_ASSET_STEP,
 }
 
 
@@ -1179,9 +1310,11 @@ __all__ = [
     "MAP_MINTS",
     "MINT_STEPS",
     "MINT_TARGET_TABLES",
+    "VEHICLE_ASSET_SOURCE_PREFIX",
     "MintContext",
     "MintRefusal",
     "MintResult",
+    "asset_serials",
     "mint_all",
     "run_mint_step",
 ]

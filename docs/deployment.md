@@ -366,6 +366,9 @@ this does not authorize adjusting balances or switching traffic.
   `_ABSORBED_HEADS`, like `pe_0001` and `bk_0001`). A database stamped at a111 is regenerated from genesis on the a112
   image (Michael's ruling, 2026-12-16). Never delete `alembic_version` rows to work around an "overlaps" refusal: that
   would skip the 0037 fix. No ERP migration, grant or setting changes.
+- Importer fix 3 (disciplinary severity) adds the head `e2_0042_case_severity_moderate` (after `e2_0041`): it widens
+  `ck_hr_cases_severity` to include `moderate` so v1 MODERATE cases import exactly. Additive; no grant, trigger or setting;
+  the downgrade refuses while any case holds `moderate`.
 - Held-balance evidence (`docs/mapping-billing.md`, items C1-C6) adds the head `e2_0041_ar_hold_admissions` (after
   `e2_0039_ar_opening_writer_a17`; `e2_0040` stays reserved for the separate writer grant): one additive table
   `erp_ar_opening_hold_admissions` (FORCE RLS; `REVOKE ALL FROM PUBLIC, app_user, platform_api`; `GRANT SELECT TO app_user`;

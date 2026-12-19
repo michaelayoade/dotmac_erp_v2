@@ -264,8 +264,8 @@ reference remains a named `unit` lookup exception, with no invented unit.
 - residue (13): accumulated_depreciation_at_disposal, buyer_name, cost_at_disposal, costs_of_disposal, disposal_proceeds, fiscal_period_id, gain_loss_on_disposal, insurance_claim_reference, insurance_proceeds, invoice_number, net_book_value_at_disposal, net_proceeds, trade_in_asset_id
 
 ## public.asset_lifecycle_event -> mod_assets.asset_lifecycle_events
-- executable: True; mapped: 9; missing: none
-- residue (10): actor_user_id, event_category, event_payload, new_owner_employee_id, new_status, previous_owner_employee_id, previous_status, source_record_id, source_type, updated_at
+- executable: True; mapped: 11; missing: none (importer fix 3: previous/new status now land as previous/new state through the asset state map)
+- residue (8): actor_user_id, event_category, event_payload, new_owner_employee_id, previous_owner_employee_id, source_record_id, source_type, updated_at
 
 ## public.depreciation_run -> mod_finance.depreciation_runs
 - executable: True; mapped: 9; missing: none

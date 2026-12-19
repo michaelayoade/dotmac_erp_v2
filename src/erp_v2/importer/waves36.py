@@ -616,14 +616,16 @@ WAVE3_PAIRINGS: Final[tuple[Pairing, ...]] = (
             "acquired_on": "acquisition_date",
             "tag": "barcode",
         },
+        fk_rewrites={"state": "asset_state_by_legacy"},
         lookups={
             "kind": ("asset_kind", "id", "kind"),
             "condition": ("asset_condition", "id", "condition"),
         },
-        note="kind from the legacy category_code; condition from the "
-        "latest assignment condition evidence (enum-exact values only, "
-        "assets without evidence exception). Valuation columns are "
-        "finance-owned (asset books), not asset-registry data",
+        note="kind from the legacy category_code; state through the closed asset_state_by_legacy map; condition "
+        "from the latest assignment condition evidence (enum-exact values only). v1 records no condition: without "
+        "evidence it is ASSUMED (ruling M2: 'good', and 'damaged' for FAULTY) and the receipt counts the assumption "
+        "(census assumptions, a gate family). Valuation columns are finance-owned (asset books), not "
+        "asset-registry data",
     ),
     Pairing(
         "mod_assets.asset_assignments",
@@ -654,7 +656,18 @@ WAVE3_PAIRINGS: Final[tuple[Pairing, ...]] = (
     Pairing(
         "mod_assets.asset_lifecycle_events",
         "public.asset_lifecycle_event",
-        renames={"occurred_at": "event_at"},
+        renames={
+            "occurred_at": "event_at",
+            "previous_state": "previous_status",
+            "new_state": "new_status",
+        },
+        fk_rewrites={
+            "event_type": "asset_event_type_by_legacy",
+            "previous_state": "asset_event_state_by_legacy",
+            "new_state": "asset_event_state_by_legacy",
+        },
+        note="previous/new state go through the asset state map (NULL stays NULL); event types are renamed to the "
+        "dotmac-assets names, OWNERSHIP_CHANGED keeps its label, any other label is a named refusal",
     ),
     Pairing(
         "mod_assets.asset_maintenance",

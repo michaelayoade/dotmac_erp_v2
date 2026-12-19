@@ -118,6 +118,10 @@ def test_batch2_computations() -> None:
             "INSERT INTO quote_line VALUES ('q2','tc2')",
             "CREATE TABLE organization (organization_id TEXT, functional_currency_code TEXT)",
             "INSERT INTO organization VALUES ('t1','NGN')",
+            "CREATE TABLE asset (asset_id TEXT, status TEXT)",
+            "INSERT INTO asset VALUES ('a1','IN_USE')",
+            "INSERT INTO asset VALUES ('a2','FAULTY')",
+            "INSERT INTO asset VALUES ('a3','IN_STORE')",
             "CREATE TABLE asset_assignment (asset_id TEXT, issued_on TEXT, returned_on TEXT, "
             "condition_on_issue TEXT, condition_on_return TEXT)",
             "INSERT INTO asset_assignment VALUES ('a1','2025-01-01','2025-06-01','Good','FAIR')",
@@ -154,7 +158,19 @@ def test_batch2_computations() -> None:
         }
         assert maps.get("quote_tax_rate") == {"q1": {"tax_rate": Decimal("7.5")}}
         assert maps.get("tenant_currency") == {"t1": {"currency_code": "NGN"}}
-        assert maps.get("asset_condition") == {"a1": {"condition": "fair"}}
+        # evidence first (a1: the latest enum-exact condition); without it FAULTY is damaged and the rest good (M2)
+        assert maps.get("asset_condition") == {
+            "a1": {"condition": "fair"},
+            "a2": {"condition": "damaged"},
+            "a3": {"condition": "good"},
+        }
+        assert maps.assumptions() == {
+            "asset_condition": {
+                "asset_condition_from_evidence": 1,
+                "asset_condition_assumed_good": 1,
+                "asset_condition_assumed_damaged": 1,
+            }
+        }
         with pytest.raises(KeyError, match="no enrolment builder"):
             maps.get("settlement_obligation")
         terms = maps.get("payment_intent_terms")
@@ -199,6 +215,7 @@ def test_file_and_vehicle_asset_links() -> None:
             "CREATE TABLE vehicle (vehicle_id TEXT, vin TEXT)",
             "INSERT INTO vehicle VALUES ('v1','vin-123')",
             "INSERT INTO vehicle VALUES ('v2','vin-999')",
+            "INSERT INTO vehicle VALUES ('v3',NULL)",
         )
     )
     dst_engine = _engine(())
@@ -208,10 +225,12 @@ def test_file_and_vehicle_asset_links() -> None:
         dst.execute(sa.text("CREATE TABLE mod_files.stored_files (id TEXT, storage_key TEXT)"))
         dst.execute(sa.text("INSERT INTO mod_files.stored_files VALUES ('f1','cases/a.pdf')"))
         dst.execute(sa.text("INSERT INTO mod_files.stored_files VALUES ('f2','fleet/b.pdf')"))
-        dst.execute(sa.text("CREATE TABLE mod_assets.assets (id TEXT, serial_number TEXT)"))
-        dst.execute(sa.text("INSERT INTO mod_assets.assets VALUES ('as1','VIN-123')"))
+        dst.execute(sa.text("CREATE TABLE mod_assets.assets (id TEXT, serial_number TEXT, source_ref TEXT)"))
+        dst.execute(sa.text("INSERT INTO mod_assets.assets VALUES ('as1','VIN-123',NULL)"))
+        # a register entry the vehicle_assets mint made for v3 (no VIN): linked through its source_ref (ruling M3)
+        dst.execute(sa.text("INSERT INTO mod_assets.assets VALUES ('as3',NULL,'legacy-vehicle:v3')"))
         with _conn(src_engine) as src:
             maps = EnrolmentMaps(src, dst)
             assert maps.get("case_document_file") == {"cd1": {"file_id": "f1"}}
             assert maps.get("vehicle_document_file") == {"vd1": {"file_id": "f2"}}
-            assert maps.get("vehicle_asset") == {"v1": {"asset_id": "as1"}}
+            assert maps.get("vehicle_asset") == {"v1": {"asset_id": "as1"}, "v3": {"asset_id": "as3"}}

@@ -105,8 +105,8 @@ E2_PAIRINGS: Final[tuple[Pairing, ...]] = (
         "public.disciplinary_case",
         renames={"number": "case_number"},
         fk_rewrites={"status": "case_status_by_legacy", "severity": "case_severity_by_legacy"},
-        note="closed total maps (importer/status_maps.py): CRITICAL lands as gross; MODERATE has no v2 value until "
-        "the severity check is widened (decision M1, PR 3) and stays a named refusal",
+        note="closed total maps (importer/status_maps.py): CRITICAL lands as gross; MODERATE lands as moderate "
+        "(e2_0042 widens ck_hr_cases_severity, ruling M1)",
     ),
     Pairing("hr_case_responses", "public.case_response"),
     Pairing("hr_case_witnesses", "public.case_witness"),
@@ -243,9 +243,9 @@ FLEET_PAIRINGS: Final[tuple[Pairing, ...]] = (
         "public.vehicle",
         renames={"code": "vehicle_code", "gps_device_ref": "gps_device_id"},
         lookups={"asset_id": ("vehicle_asset", "id", "asset_id")},
-        note="asset_id resolves only on an exact VIN <-> asset serial_number "
-        "match at enrolment; unmatched vehicles exception for manual "
-        "asset linkage (never fuzzy-matched)",
+        note="asset_id resolves on an exact VIN <-> asset serial_number match, else to the register entry the "
+        "vehicle_assets mint (--mint) made for that vehicle (ruling M3; counted as an assumption in the receipt). "
+        "Without --mint an unmatched vehicle is a named lookup refusal (never fuzzy-matched)",
     ),
     Pairing("fleet_fuel_logs", "public.fuel_log_entry", renames={"profile_id": "vehicle_id"}),
     Pairing("fleet_reservations", "public.vehicle_reservation", renames={"profile_id": "vehicle_id"}),

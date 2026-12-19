@@ -443,3 +443,74 @@ def test_receipt_gets_landed_on_every_exception() -> None:
 
     source = Path(cli.__file__).read_text()
     assert '"landed": e.landed' in source and '"destination_table": e.destination_table' in source
+
+
+# --- importer fix 3: superseded projection tables and counted assumptions -------------------------------------------
+
+
+def test_the_kernel_party_projection_tables_are_listed_as_superseded_not_unread() -> None:
+    # Design M4: public.parties / public.party_persons are rebuilt from public.people. They stay in the snapshot, so
+    # the census lists them with an explicit disposition (and no gate family), by exact name only.
+    snapshot = {SRC: 5, "public.parties": 578, "public.party_persons": 578, "other.parties": 4}
+    section = _census([_report(exceptions=[_exc("k1"), _exc("k2")])], snapshot=snapshot, named_tables={})
+    by_table = {u["source_table"]: u for u in section["unpaired_tables"]}
+    assert by_table["public.parties"]["disposition"] == census.SUPERSEDED_DISPOSITION
+    assert by_table["public.party_persons"]["disposition"] == census.SUPERSEDED_DISPOSITION
+    assert "public.people" in by_table["public.parties"]["module"]
+    # another schema's table of the same name is not covered by the explicit disposition
+    assert by_table["other.parties"]["disposition"] == "table_not_imported:unnamed"
+    assert section["unpaired_rows_unnamed_not_imported"] == 4 and section["unpaired_rows_named_not_imported"] == 0
+
+
+def test_collect_assumptions_lists_every_counted_assumption_and_never_the_evidence_count() -> None:
+    mints = [
+        SimpleNamespace(
+            step="vehicle_assets",
+            details={"vehicle_asset_minted": 23, "vehicle_asset_serial_withheld_duplicate_vin": 0},
+        ),
+        SimpleNamespace(step="tax_rules", details={"anything": 9}),  # a step with no registered assumptions
+    ]
+    found = census.collect_assumptions(
+        {
+            "asset_condition": {
+                "asset_condition_from_evidence": 5,
+                "asset_condition_assumed_good": 1107,
+                "asset_condition_assumed_damaged": 16,
+            },
+            "unregistered_map": {"made_up_choice": 2},
+        },
+        mints,
+    )
+    assert found == [
+        {
+            "code": "asset_condition_assumed_damaged",
+            "source_table": "public.asset",
+            "destination_table": "mod_assets.assets",
+            "count": 16,
+        },
+        {
+            "code": "asset_condition_assumed_good",
+            "source_table": "public.asset",
+            "destination_table": "mod_assets.assets",
+            "count": 1107,
+        },
+        # an assumption nobody wired still reaches the gate, against a placeholder table
+        {"code": "made_up_choice", "source_table": "map:unregistered_map", "destination_table": "-", "count": 2},
+        {
+            "code": "vehicle_asset_minted",
+            "source_table": "public.vehicle",
+            "destination_table": "mod_assets.assets",
+            "count": 23,
+        },
+    ]
+    assert census.collect_assumptions({}, []) == []
+
+
+def test_the_census_carries_the_assumptions() -> None:
+    assumed = [
+        {"code": "b", "source_table": "public.asset", "destination_table": "x", "count": 1},
+        {"code": "a", "source_table": "public.asset", "destination_table": "x", "count": 2},
+    ]
+    section = _census([_report(exceptions=[_exc("k1"), _exc("k2")])], assumptions=assumed)
+    assert [a["code"] for a in section["assumptions"]] == ["a", "b"]
+    assert _census([_report(exceptions=[_exc("k1"), _exc("k2")])])["assumptions"] == []

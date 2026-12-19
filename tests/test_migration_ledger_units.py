@@ -482,7 +482,7 @@ def test_migration_revision_and_chain():
 
     assert migration.revision == "e2_0028_migration_ledger"
     assert migration.down_revision == "e2_0027_held_draft_decisions"  # #69 merged before this build started
-    assert "e2_0041_ar_hold_admissions" in EXPECTED_HEADS  # current assembly head
+    assert "e2_0042_case_severity_moderate" in EXPECTED_HEADS  # current assembly head
     assert "e2_0028_migration_ledger" not in EXPECTED_HEADS
     assert "e2_0027_held_draft_decisions" not in EXPECTED_HEADS  # linear chain: one e2 head
 

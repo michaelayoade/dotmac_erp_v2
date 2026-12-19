@@ -68,7 +68,7 @@ class DisciplinaryCase(Base, TimestampMixin):
             "status IN ('reported','queried','hearing','decided','appealed','closed','withdrawn')",
             name="ck_hr_cases_status",
         ),
-        CheckConstraint("severity IN ('minor','major','gross')", name="ck_hr_cases_severity"),
+        CheckConstraint("severity IN ('minor','moderate','major','gross')", name="ck_hr_cases_severity"),
         Index("ix_hr_cases_tenant_employee", "tenant_id", "employee_id"),
     )
 

@@ -52,6 +52,28 @@ TECHNICAL_TABLES: Final[Mapping[str, str]] = {
     "alembic_version": "migration bookkeeping of the legacy application (no business data)",
 }
 NOT_IMPORTED_CODE_PREFIX: Final = "table_not_imported:"
+# Source tables a pairing now replaces with the authoritative table: still in the snapshot, deliberately not read, and
+# said so in the census (design M4: the kernel party projection is rebuilt from `public.people`, which v1 owns). The
+# name is the exact snapshot name, never a bare table name, so another schema's table of the same name is not covered.
+SUPERSEDED_TABLES: Final[Mapping[str, str]] = {
+    "public.parties": "projection of public.people, rebuilt from public.people (design M4)",
+    "public.party_persons": "projection of public.people, rebuilt from public.people (design M4)",
+}
+SUPERSEDED_DISPOSITION: Final = "superseded"
+
+# A run's counted ASSUMPTIONS (a value the importer chose where v1 holds none). Each is a census entry and a count-only
+# gate family `assumption:<code>`, so a new assumption cannot pass silently: it needs a ruling in the approved list.
+# Map assumptions come from `EnrolmentMaps.assumptions()` (map name -> counts); mint assumptions from a mint step's
+# `details`. Value: (source table, destination table) the counts are about.
+MAP_ASSUMPTION_TABLES: Final[Mapping[str, tuple[str, str]]] = {
+    "asset_condition": ("public.asset", "mod_assets.assets"),
+}
+MINT_ASSUMPTION_TABLES: Final[Mapping[str, tuple[str, str]]] = {
+    "vehicle_assets": ("public.vehicle", "mod_assets.assets"),
+}
+ASSUMPTION_CODE_PREFIX: Final = "assumption:"
+# Counts that are evidence, not assumption: reported for context, never a gate family.
+_EVIDENCE_COUNTS: Final = frozenset({"asset_condition_from_evidence"})
 
 _SYSTEM_SCHEMAS: Final = ("information_schema", "pg_catalog", "pg_toast")
 _IDENTIFIER: Final = re.compile(r"^[a-z_][a-z0-9_$]{0,62}$")
@@ -355,6 +377,7 @@ def build_table_census(
     named_tables: Mapping[str, str] | None = None,
     missing_sources: Iterable[str] = (),
     mint_steps: Sequence[Mapping[str, Any]] = (),
+    assumptions: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
     """The receipt's ``table_census`` section.
 
@@ -381,7 +404,9 @@ def build_table_census(
         if table in specced:
             continue
         bare = table.rpartition(".")[2]
-        if bare in TECHNICAL_TABLES:
+        if table in SUPERSEDED_TABLES:
+            disposition = SUPERSEDED_DISPOSITION
+        elif bare in TECHNICAL_TABLES:
             disposition = "technical"
         elif bare in ambiguous:
             disposition = "source_ambiguous"
@@ -393,7 +418,14 @@ def build_table_census(
             disposition = f"{NOT_IMPORTED_CODE_PREFIX}named"
         else:
             disposition = f"{NOT_IMPORTED_CODE_PREFIX}unnamed"
-        unpaired.append({"source_table": table, "rows": rows, "disposition": disposition, "module": named.get(bare)})
+        unpaired.append(
+            {
+                "source_table": table,
+                "rows": rows,
+                "disposition": disposition,
+                "module": SUPERSEDED_TABLES[table] if table in SUPERSEDED_TABLES else named.get(bare),
+            }
+        )
     for entry in entries:
         if entry["source_rows"] is None and entry["source_table"] not in unreadable:
             unreadable.append(entry["source_table"])
@@ -456,6 +488,8 @@ def build_table_census(
         # steps' refusals, blockers and deliberate Sub-origin exclusions (each needs a ruling too).
         "missing_sources": sorted(set(missing_sources)),
         "mint_steps": [dict(m) for m in mint_steps],
+        # Values the importer chose where v1 holds none (counts only). Each is a gate family that needs a ruling.
+        "assumptions": [dict(a) for a in sorted(assumptions, key=lambda a: (a["source_table"], a["code"]))],
         "destination_tables": destination_rows,
         "failures": {
             "check1_unbalanced": check1_failures,
@@ -504,6 +538,34 @@ def mint_step_summary(results: Sequence[Any]) -> list[dict[str, Any]]:
         }
         for r in results
     ]
+
+
+def collect_assumptions(
+    map_assumptions: Mapping[str, Mapping[str, int]], mint_results: Sequence[Any]
+) -> list[dict[str, Any]]:
+    """Every counted assumption of the run as ``{code, source_table, destination_table, count}`` (non-zero only).
+
+    A map or mint step that reports counts without a registered table is NOT dropped: it is listed against
+    ``-``, so an assumption nobody wired still reaches the gate."""
+
+    out: list[dict[str, Any]] = []
+    for name, counts in map_assumptions.items():
+        source, destination = MAP_ASSUMPTION_TABLES.get(name, (f"map:{name}", "-"))
+        out += [
+            {"code": code, "source_table": source, "destination_table": destination, "count": int(n)}
+            for code, n in sorted(counts.items())
+            if n and code not in _EVIDENCE_COUNTS
+        ]
+    for result in mint_results:
+        if result.step not in MINT_ASSUMPTION_TABLES:
+            continue
+        source, destination = MINT_ASSUMPTION_TABLES[result.step]
+        out += [
+            {"code": code, "source_table": source, "destination_table": destination, "count": int(n)}
+            for code, n in sorted(result.details.items())
+            if n
+        ]
+    return out
 
 
 def mint_tables(results: Sequence[Any], known: Iterable[str]) -> tuple[dict[str, int], list[str]]:

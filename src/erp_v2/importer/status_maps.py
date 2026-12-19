@@ -25,8 +25,13 @@ REFUSAL_KEY: Final = "_refusal"  # == executor.TRANSFORM_REFUSAL_KEY
 UNMAPPED_KEY: Final = "_unmapped"  # == executor.TRANSFORM_UNMAPPED_KEY
 
 
-def build_map(reason: str, mapped: Mapping[str, str], refused: Iterable[str] = ()) -> dict[Any, Any]:
-    """Closed total map: ``mapped`` labels translate, ``refused`` labels and everything else are named refusals."""
+def build_map(
+    reason: str, mapped: Mapping[str, str], refused: Iterable[str] = (), *, null_ok: bool = False
+) -> dict[Any, Any]:
+    """Closed total map: ``mapped`` labels translate, ``refused`` labels and everything else are named refusals.
+
+    NULL is refused too, unless ``null_ok``: the map then carries no NULL entry, so a NULL value passes through to the
+    column (for an optional column such as a lifecycle event's previous state)."""
 
     refusal = {REFUSAL_KEY: reason}
     result: dict[Any, Any] = {label: dict(refusal) for label in refused}
@@ -34,7 +39,8 @@ def build_map(reason: str, mapped: Mapping[str, str], refused: Iterable[str] = (
     if overlap:
         raise ValueError(f"labels both mapped and refused: {sorted(overlap)}")
     result.update(mapped)
-    result[None] = dict(refusal)
+    if not null_ok:
+        result[None] = dict(refusal)
     result[UNMAPPED_KEY] = dict(refusal)
     return result
 
@@ -97,14 +103,15 @@ CASE_STATUS_MAPPED: Final[Mapping[str, str]] = {
     "WITHDRAWN": "withdrawn",
 }
 
-# CRITICAL is "Critical/gross misconduct" in v1's own comment. MODERATE has no v2 value until PR 3 widens
-# ck_hr_cases_severity (decision M1); until then it is a named refusal, never mapped to minor or major.
+# CRITICAL is "Critical/gross misconduct" in v1's own comment. MODERATE lands as `moderate`: migration
+# e2_0042_case_severity_moderate widens ck_hr_cases_severity (ruling M1), so no case is rewritten to minor or major.
 CASE_SEVERITY_MAPPED: Final[Mapping[str, str]] = {
     "MINOR": "minor",
+    "MODERATE": "moderate",
     "MAJOR": "major",
     "CRITICAL": "gross",
 }
-CASE_SEVERITY_REFUSED: Final = ("MODERATE",)
+CASE_SEVERITY_REFUSED: Final[tuple[str, ...]] = ()
 
 # --- procurement, fleet, attendance (section 1.3) -----------------------------------------------------------------
 
@@ -142,6 +149,39 @@ ATTENDANCE_REQUEST_MAPPED: Final[Mapping[str, str]] = {
     "REJECTED": "rejected",
 }
 
+# --- fixed assets (design 2.2; importer fix 3) -----------------------------------------------------------------------
+
+# v1 AssetStatus -> mod_assets.assets.state (ck_assets_state). v1 PRE_USE_ASSET_STATUSES is exactly NOT_IN_USE and
+# IN_STORE. FAULTY and UNDER_REPAIR are out of service; the v1 register never disposed an asset by status.
+ASSET_STATE_MAPPED: Final[Mapping[str, str]] = {
+    "IN_USE": "in_service",
+    "FULLY_DEPRECIATED": "in_service",
+    "NOT_IN_USE": "registered",
+    "IN_STORE": "registered",
+    "FAULTY": "out_of_service",
+    "UNDER_REPAIR": "out_of_service",
+    "RETIRED": "retired",
+}
+
+# The same translation for a lifecycle event's previous/new state. Both columns are optional, so NULL passes through;
+# any other label (for example a maintenance status carried by a maintenance event) is a named refusal.
+ASSET_EVENT_STATE_MAPPED: Final[Mapping[str, str]] = ASSET_STATE_MAPPED
+
+# v1 AssetLifecycleEvent.event_type -> the Starter dotmac-assets event names (service.py). OWNERSHIP_CHANGED has no
+# exact v2 name and keeps its v1 label; the free-form maintenance label (<entity>_<from>_TO_<to>) is not listed, so it
+# is refused by name.
+ASSET_EVENT_TYPE_MAPPED: Final[Mapping[str, str]] = {
+    "STATE_CHANGED": "asset_state_changed",
+    "LOCATION_CHANGED": "asset_location_changed",
+    "ASSIGNED": "assignment_started",
+    "RETURNED": "assignment_returned",
+    "OWNERSHIP_TRANSFERRED": "assignment_transferred",
+    "OWNERSHIP_CHANGED": "OWNERSHIP_CHANGED",
+}
+
+# Maps whose NULL is not an error (see ASSET_EVENT_STATE_MAPPED).
+NULL_PASSES: Final = frozenset({"asset_event_state_by_legacy"})
+
 # map name (as declared in a pairing's fk_rewrites) -> (refusal reason, mapped labels, ruled-out labels)
 STATUS_MAP_SPECS: Final[Mapping[str, tuple[str, Mapping[str, str], tuple[str, ...]]]] = {
     "applicant_status_by_legacy": ("job_applicant_status_unmapped", APPLICANT_MAPPED, APPLICANT_REFUSED),
@@ -165,6 +205,9 @@ STATUS_MAP_SPECS: Final[Mapping[str, tuple[str, Mapping[str, str], tuple[str, ..
         ATTENDANCE_REQUEST_MAPPED,
         (),
     ),
+    "asset_state_by_legacy": ("asset_state_unmapped", ASSET_STATE_MAPPED, ()),
+    "asset_event_state_by_legacy": ("asset_lifecycle_event_state_unmapped", ASSET_EVENT_STATE_MAPPED, ()),
+    "asset_event_type_by_legacy": ("asset_lifecycle_event_type_unmapped", ASSET_EVENT_TYPE_MAPPED, ()),
 }
 
 
@@ -172,7 +215,7 @@ def status_map(name: str) -> dict[Any, Any]:
     """The closed total map registered under ``name`` (a fresh dict per call)."""
 
     reason, mapped, refused = STATUS_MAP_SPECS[name]
-    return build_map(reason, mapped, refused)
+    return build_map(reason, mapped, refused, null_ok=name in NULL_PASSES)
 
 
 __all__ = [
