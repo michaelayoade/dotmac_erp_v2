@@ -662,13 +662,30 @@ approved list and its gate were approved with "Go: build the three PRs" (registe
   outside all of this: no cost, no book. The reconciliation counts them apart (v1 assets + minted entries = v2 assets).
 - **Landed-value check.** `mod_assets.assets.state` and `.condition` and `mod_assets.asset_assignments.status`,
   `.condition_on_issue` and `.condition_on_return` are on the list read from the locked dotmac-assets enums.
-- **Reconciliation** (`asset_register.reconcile(source, destination, tenant_id=...)`, SELECT only; counts, state words and
-  table names): source assets = landed + named refusals; destination assets = landed + minted vehicle entries; source
-  assignments = landed + named refusals; the five finance tables (books, depreciation lines, events, consequences,
-  consequence lines) hold no row; landed assets agree on code, state, serial and tag; a landed holder is a landed party.
-  An asset that is absent for no reason is the finding `asset_missing_without_a_reason`; an unreadable finance table is a
-  finding, never zero. It is not wired into `execute`; the packet runs it over the landed destination and the snapshot.
+- **Reconciliation** (`asset_register.reconcile(source, destination, tenant_id=..., receipt=...)`, SELECT only; counts, state
+  words and table names): source assets = landed + named refusals; destination assets = landed + minted vehicle entries;
+  source assignments = landed + named refusals; the six finance tables (depreciation runs, books, depreciation lines,
+  events, consequences, consequence lines) hold no row. Every landed asset is compared with v1 on code, name, kind,
+  condition, site, acquired date, state, serial and tag; every landed assignment on asset, holder (the employee's
+  person, not just some landed party), start, end and expected-return dates, both conditions and the transfer link
+  (a link to an assignment that did not land is lost and named). An asset or assignment that v1 never held, or that the
+  judgement refuses but the destination holds, is a finding. An asset absent for no reason is
+  `asset_missing_without_a_reason`; an unreadable finance table is a finding, never zero.
+- **It runs at the end of `execute`** (review R-4), over what this run landed and before the dry-run rollback, only when the
+  run landed both register tables. The result is the receipt section `asset_register_reconciliation` (`ran`, `balanced`,
+  `assets`, `assignments`, `value_rows`, `findings`, with kind and scope only). Its totals (source, landed, refused, for
+  assets and for assignments) are compared with the receipt's own transform totals; a difference is the finding
+  `receipt_total_differs`. A reconciliation that does not balance, or cannot run, makes the run `complete: false` and
+  `accepted: false`. Totals are compared, not reasons: after the custodian guard an assignment can carry a different
+  name here and in the receipt. **The packet must:** read `asset_register_reconciliation` and stop on
+  `balanced: false`, and record its totals next to the census (no repo change is needed for that).
+- **Depreciation runs.** Every v1 depreciation run is refused by name (`depreciation_run_not_migrated`, source
+  `public.depreciation_run`, destination `mod_finance.depreciation_runs`): they are evidence in the snapshot only.
+- **Merged states.** FULLY_DEPRECIATED lands `in_service`, IN_STORE and NOT_IN_USE land `registered`, UNDER_REPAIR lands
+  `out_of_service`; the three counts `asset_fully_depreciated_lands_in_service`, `asset_in_store_lands_registered`,
+  `asset_under_repair_lands_out_of_service` keep the lost distinction visible. The book step must use v1's status
+  word and the signed list, never the v2 state.
 - **Not covered here.** Opening books and any value (Finance's list, Starter finance 0.3.0a1); the site name (people
-  0.1.0a3); asset classes; the 266 undumped v1 tables; the v1 depreciation runs (their own pairing, untouched); the custodian
+  0.1.0a3); asset classes; the 266 undumped v1 tables; the other pairings that copy upper-case v1 words into lower-case columns (asset disposals, purchase orders, RFQs, supplier quotations, bid evaluations, expense claims: the #122 review, section 5); the custodian
   guard that names a holder who never landed as a party (the small-fixes change owns `soft_parents` on the assignment
   pairing).

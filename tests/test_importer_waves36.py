@@ -960,6 +960,13 @@ def test_wave36_rulings_narrow_missing_to_named_decisions() -> None:
         "historical_customer_payment_not_confirmation_evidence"
     )
     assert by_dest["mod_payments.payment_confirmations"].sub_origin.value == "exclude"
+    # review R-1 (asset register): every v1 depreciation run is a named refusal, and no map can resurrect one
+    runs = by_dest["mod_finance.depreciation_runs"]
+    assert (runs.source_row_refusal.reason, runs.source_row_refusal.source_key) == (
+        "depreciation_run_not_migrated",
+        "run_id",
+    )
+    assert not runs.executable and not runs.column_map and not runs.fk_rewrites and not runs.lookups
     assert by_dest["mod_approvals.approval_requests"].lookups["policy_code"] == (
         "approval_request_policy",
         "id",

@@ -36,6 +36,7 @@ ASSETS_DEST = "mod_assets.assets"
 ASSIGNMENTS_DEST = "mod_assets.asset_assignments"
 TENANT = "t0000000000000000000000000000001"
 FINANCE_TABLES = (
+    "mod_finance.depreciation_runs",
     "mod_finance.asset_books",
     "mod_finance.depreciation_lines",
     "mod_finance.accounting_events",
@@ -357,6 +358,9 @@ def test_every_register_condition_is_counted_and_reaches_the_census_and_the_gate
         ar.COUNT_PARENT_LINK: 1,
         ar.COUNT_HOLDER_NO_ASSIGNMENT: 1,  # asset 7: a custodian and no active assignment
         ar.COUNT_HOLDER_DIFFERS: 1,  # asset 1: the active assignment is e2's
+        ar.COUNT_FULLY_DEPRECIATED: 1,  # asset 8
+        ar.COUNT_IN_STORE: 1,  # asset 3
+        ar.COUNT_UNDER_REPAIR: 0,
     }
     snapshot = {"asset": 9, "asset_assignment": 1}
     after = {
@@ -596,7 +600,8 @@ def test_assignments_land_through_closed_maps_and_the_holder_rules_refuse_by_nam
 
 def test_an_unlisted_condition_or_status_is_never_passed_through() -> None:
     src, dst = _world(
-        [_asset(1)], [_assignment(1, 1, condition_on_issue="Good"), _assignment(2, 1, "LOST", condition_on_issue="NEW")]
+        [_asset(1)],
+        [_assignment(1, 1, condition_on_issue="Good"), _assignment(2, 1, status="LOST", condition_on_issue="NEW")],
     )
     reports, _maps = _run(src, dst)
     assert _reasons(reports[ASSIGNMENTS_DEST]) == {_id(0x1001): "transform_queue:asset_assignment_condition_unmapped"}
@@ -769,3 +774,250 @@ def test_the_vehicle_register_entries_are_counted_apart_and_never_a_finding() ->
     # an entry that is neither a v1 asset nor a vehicle entry is a finding
     dst.execute(sa.text("UPDATE mod_assets.assets SET source_ref = 'other' WHERE id = 'v1'"))
     assert any(f.kind == "asset_in_destination_that_v1_never_held" for f in _reconcile(src, dst).findings)
+
+
+def test_the_value_tables_include_the_v1_depreciation_runs() -> None:
+    assert "mod_finance.depreciation_runs" in ar.VALUE_TABLES
+    src, dst = _world([_asset(1)])
+    _run(src, dst)
+    dst.execute(sa.text("INSERT INTO mod_finance.depreciation_runs VALUES ('r1', :t)"), {"t": TENANT})
+    rec = ar.reconcile(src, dst, tenant_id=TENANT, value_tables=FINANCE_TABLES)
+    assert dict(rec.value_rows)["mod_finance.depreciation_runs"] == 1 and not rec.balanced
+
+
+# --- review R-1: v1 depreciation runs are refused by name, whatever their status ------------------------------------
+
+
+def test_every_v1_depreciation_run_is_refused_by_name_and_none_can_land() -> None:
+    pairing = next(p for p in ALL_WAVE_PAIRINGS if p.destination == "mod_finance.depreciation_runs")
+    assert pairing.source == "public.depreciation_run"
+    assert pairing.source_row_refusal is not None
+    assert (pairing.source_row_refusal.source_key, pairing.source_row_refusal.reason) == (
+        "run_id",
+        "depreciation_run_not_migrated",
+    )
+    assert not pairing.renames and not pairing.lookups and not pairing.fk_rewrites  # no map can resurrect a row
+    assert "never posted" not in (pairing.note or "")
+    src = sa.create_engine("sqlite://").connect()
+    src.execute(sa.text("CREATE TABLE depreciation_run (run_id TEXT, status TEXT, total_depreciation NUMERIC)"))
+    for key, status in (("r1", "CALCULATED"), ("r2", "POSTED"), ("r3", None)):
+        src.execute(sa.text("INSERT INTO depreciation_run VALUES (:k, :s, 5)"), {"k": key, "s": status})
+    table = sa.Table("depreciation_runs", sa.MetaData(), sa.Column("id", sa.String))
+    specs, _generated = build_specs(
+        (replace(pairing, source="depreciation_run"),),
+        {"depreciation_run": ("run_id", "status", "total_depreciation")},
+        {pairing.destination: table},
+    )
+    dst = sa.create_engine("sqlite://").connect()
+    dst.execute(sa.text("CREATE TABLE depreciation_runs (id TEXT)"))
+    report = execute_transform(src, dst, specs[0])
+    assert (report.source_total, report.written, report.refused) == (3, 0, 3)
+    assert {e.reason for e in report.exceptions} == {"depreciation_run_not_migrated"}
+    assert dst.execute(sa.text("SELECT count(*) FROM depreciation_runs")).scalar_one() == 0
+
+
+# --- review R-3: merged states are counted --------------------------------------------------------------------------
+
+
+def test_the_three_merged_states_are_each_counted_and_reach_the_census() -> None:
+    assets = [
+        _asset(1, status="FULLY_DEPRECIATED"),
+        _asset(2, status="IN_STORE"),
+        _asset(3, status="IN_STORE", asset_number=" "),  # refused: not counted as landing
+        _asset(4, status="UNDER_REPAIR"),
+        _asset(5, status="NOT_IN_USE"),  # lands registered too, but is not the store distinction
+        _asset(6, status="IN_USE"),
+    ]
+    src, dst = _world(assets)
+    _reports, maps = _run(src, dst)
+    counts = maps.assumptions()["asset_register_basis"]
+    assert counts[ar.COUNT_FULLY_DEPRECIATED] == 1
+    assert counts[ar.COUNT_IN_STORE] == 1
+    assert counts[ar.COUNT_UNDER_REPAIR] == 1
+    found = census.collect_assumptions(maps.assumptions(), (), {"asset": 6, "asset_assignment": 0})
+    by_code = {(a["code"], a["source_table"], a["destination_table"]) for a in found}
+    for code in (ar.COUNT_FULLY_DEPRECIATED, ar.COUNT_IN_STORE, ar.COUNT_UNDER_REPAIR):
+        assert (code, "asset", ASSETS_DEST) in by_code
+    assert set(ar.MERGED_STATE_COUNTS) == {"FULLY_DEPRECIATED", "IN_STORE", "UNDER_REPAIR"}
+
+
+# --- review R-2: the RIGHT holder, dates, conditions and link -------------------------------------------------------
+
+
+def _two_holders():
+    assets = [_asset(1), _asset(2)]
+    assignments = [
+        _assignment(1, 1, "e1", issued_on="2024-01-05", expected_return_date="2024-06-01", condition_on_issue="GOOD"),
+        _assignment(2, 2, "e2", "TRANSFERRED"),
+        _assignment(3, 2, "e1", issued_on="2024-03-01", transfer_from_assignment_id=_id(0x1002)),
+    ]
+    src, dst = _world(assets, assignments)
+    _run(src, dst)
+    return src, dst
+
+
+def test_a_balanced_register_with_the_right_holders_has_no_finding() -> None:
+    src, dst = _two_holders()
+    rec = _reconcile(src, dst)
+    assert rec.findings == () and rec.balanced
+
+
+def test_swapped_holders_are_a_finding_though_both_are_landed_parties() -> None:
+    src, dst = _two_holders()
+    update = "UPDATE mod_assets.asset_assignments SET custodian_id = 'p2' WHERE id = :i"
+    dst.execute(sa.text(update), {"i": _id(0x1001)})
+    rec = _reconcile(src, dst)
+    # p2 is a landed party, so the old check passed
+    assert {f.kind for f in rec.findings} == {"assignment_holder_differs"}
+    assert not rec.balanced
+
+
+def test_an_extra_assignment_that_v1_never_held_is_a_finding() -> None:
+    src, dst = _two_holders()
+    dst.execute(
+        sa.text(
+            "INSERT INTO mod_assets.asset_assignments (id, tenant_id, asset_id, custodian_id, starts_on, status, "
+            "created_at, updated_at) VALUES ('x1', :t, :a, 'p1', '2024-01-01', 'returned', 'x', 'x')"
+        ),
+        {"t": TENANT, "a": _id(1)},
+    )
+    rec = _reconcile(src, dst)
+    assert "assignment_in_destination_that_v1_never_held" in {f.kind for f in rec.findings} and not rec.balanced
+
+
+@pytest.mark.parametrize(
+    ("column", "value", "kind"),
+    [
+        ("starts_on", "2020-01-01", "assignment_dates_differ"),
+        ("ended_on", "2024-02-02", "assignment_dates_differ"),
+        ("expected_return_on", "2030-01-01", "assignment_dates_differ"),
+        ("condition_on_issue", "poor", "assignment_conditions_differ"),
+        ("condition_on_return", "new", "assignment_conditions_differ"),
+        ("asset_id", _id(9), "assignment_asset_differs"),
+        ("preceding_assignment_id", None, "assignment_transfer_link_differs"),
+    ],
+)
+def test_each_changed_assignment_field_is_a_finding(column: str, value, kind: str) -> None:
+    src, dst = _two_holders()
+    target = _id(0x1003) if column == "preceding_assignment_id" else _id(0x1001)
+    update = f"UPDATE mod_assets.asset_assignments SET {column} = :v WHERE id = :i"  # noqa: S608
+    dst.execute(sa.text(update), {"v": value, "i": target})
+    assert kind in {f.kind for f in _reconcile(src, dst).findings}
+
+
+def test_a_transfer_whose_earlier_assignment_was_refused_lands_without_the_link_and_is_not_a_finding() -> None:
+    assets = [_asset(1)]
+    assignments = [
+        _assignment(1, 1, "e1", "TRANSFERRED", condition_on_issue="mint"),  # refused: condition not a v1 word
+        _assignment(2, 1, "e2", transfer_from_assignment_id=_id(0x1001)),
+    ]
+    src, dst = _world(assets, assignments)
+    reports, _maps = _run(src, dst)
+    assert reports[ASSIGNMENTS_DEST].written == 1 and reports[ASSIGNMENTS_DEST].refused == 1
+    rec = _reconcile(src, dst)
+    assert rec.findings == () and rec.balanced
+
+
+@pytest.mark.parametrize(
+    ("column", "value", "kind"),
+    [
+        ("name", "Other", "name_changed"),
+        ("kind", "VAN", "kind_changed"),
+        ("condition", "poor", "condition_changed"),
+        ("location_id", "elsewhere", "site_changed"),
+        ("acquired_on", "1999-09-09", "acquired_date_changed"),
+        ("code", "CHANGED", "code_changed"),
+        ("serial_number", "SN-X", "serial_or_tag_differs"),
+        ("tag", "TAG-X", "serial_or_tag_differs"),
+    ],
+)
+def test_each_changed_register_field_is_a_finding(column: str, value: str, kind: str) -> None:
+    src, dst = _world([_asset(1, location_id=_id(0xB1))])
+    _run(src, dst)
+    update = f"UPDATE mod_assets.assets SET {column} = :v"  # noqa: S608
+    dst.execute(sa.text(update), {"v": value})
+    assert kind in {f.kind for f in _reconcile(src, dst).findings}
+
+
+def test_an_asset_or_assignment_that_the_judgement_refuses_but_the_destination_holds_is_a_finding() -> None:
+    src, dst = _world([_asset(1), _asset(2, asset_number=" ")], [_assignment(1, 1), _assignment(2, 1, "e2")])
+    _run(src, dst)
+    dst.execute(
+        sa.text(
+            "INSERT INTO mod_assets.assets (id, tenant_id, code, name, kind, state, condition, source_ref, "
+            "created_at, updated_at) VALUES (:i, :t, 'c', 'n', 'LAPTOP', 'registered', 'good', 'legacy:x', 'x', 'x')"
+        ),
+        {"i": _id(2), "t": TENANT},
+    )
+    dst.execute(
+        sa.text(
+            "INSERT INTO mod_assets.asset_assignments (id, tenant_id, asset_id, custodian_id, starts_on, status, "
+            "created_at, updated_at) VALUES (:i, :t, :a, 'p1', '2024-01-05', 'returned', 'x', 'x')"
+        ),
+        {"i": _id(0x1001), "t": TENANT, "a": _id(1)},
+    )
+    kinds = {f.kind for f in _reconcile(src, dst).findings}
+    assert {"landed_but_judged_refused", "assignment_landed_but_judged_refused"} <= kinds
+
+
+# --- review R-4: the totals must equal the receipt's ----------------------------------------------------------------
+
+
+def test_the_reconciliation_totals_are_compared_with_the_receipt() -> None:
+    src, dst = _register_world()
+    reports, _maps = _run(src, dst)
+    totals = ar.receipt_totals(list(reports.values()))
+    assert totals is not None and (totals.assets_landed, totals.assets_refused) == (6, 3)
+    assert _reconcile(src, dst, receipt=totals).balanced
+    wrong = replace(totals, assets_landed=totals.assets_landed + 1, assignments_refused=5)
+    rec = _reconcile(src, dst, receipt=wrong)
+    assert {(f.kind, f.scope) for f in rec.findings} == {
+        ("receipt_total_differs", "assets_landed"),
+        ("receipt_total_differs", "assignments_refused"),
+    }
+    assert not rec.balanced
+    assert ar.receipt_totals([reports[ASSETS_DEST]]) is None  # a run that did not land both tables has no section
+
+
+def test_the_receipt_section_is_balanced_or_fails_closed() -> None:
+    src, dst = _register_world()
+    reports, _maps = _run(src, dst)
+    section = ar.receipt_section(src, dst, list(reports.values()), None)
+    assert section is not None and section["ran"] and section["balanced"] and section["findings"] == []
+    assert section["assets"]["source"] == 9 and section["assets"]["landed"] == 6
+    assert ar.receipt_section(src, dst, [reports[ASSETS_DEST]], None) is None
+    broken = sa.create_engine("sqlite://").connect()  # no tables at all: cannot run, so never balanced
+    failed = ar.receipt_section(broken, broken, list(reports.values()), None)
+    assert failed is not None and failed["ran"] is False and failed["balanced"] is False and failed["error"]
+
+
+def test_execute_runs_the_reconciliation_and_it_blocks_complete_and_accepted() -> None:
+    import inspect
+
+    from erp_v2.importer import cli
+
+    text = inspect.getsource(cli.cmd_execute)
+    assert "asset_register.receipt_section(" in text
+    assert text.count("not asset_reconciliation_failed") == 2  # complete and accepted
+    assert '"asset_register_reconciliation": asset_reconciliation' in text
+
+
+# --- review M-5 and M-6 ---------------------------------------------------------------------------------------------
+
+
+def test_placeholder_serials_are_blank_and_never_withhold_a_real_pair() -> None:
+    assets = [_asset(1, serial_number="N/A"), _asset(2, serial_number=" none "), _asset(3, serial_number="NULL")]
+    src, dst = _world(assets)
+    _run(src, dst)
+    assert {v[1] for v in _landed_assets(dst).values()} == {None}
+    _mapping, counts = ar.asset_basis(src)
+    assert counts[ar.COUNT_SERIAL_WITHHELD] == 0  # three placeholders are not a shared identity
+
+
+def test_a_holder_whose_only_assignments_are_refused_counts_as_without_a_holder() -> None:
+    assets = [_asset(1, custodian_employee_id="e1"), _asset(2, custodian_employee_id="e1")]
+    assignments = [_assignment(1, 1, "e1", condition_on_issue="mint"), _assignment(2, 2, "e1")]  # 1: refused
+    src, _dst = _world(assets, assignments)
+    _mapping, counts = ar.asset_basis(src)
+    assert counts[ar.COUNT_HOLDER_NO_ASSIGNMENT] == 1  # asset 1: v2 will show no holder
+    assert counts[ar.COUNT_HOLDER_DIFFERS] == 0

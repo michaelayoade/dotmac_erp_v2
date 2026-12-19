@@ -276,8 +276,12 @@ reference remains a named `unit` lookup exception, with no invented unit.
   `mod_assets.assets`): `asset_values_waiting_for_signed_list`, `asset_cost_missing_waiting_for_signed_list`,
   `asset_serial_withheld_duplicate`, `asset_tag_withheld_duplicate`, `asset_location_reference_without_site`,
   `asset_parent_link_not_carried` (v2 has no component hierarchy), `asset_holder_without_active_assignment`,
-  `asset_holder_differs_from_active_assignment` (v2 holds the holder only as an assignment; none is invented).
-  The condition counts of ruling M2 are unchanged
+  `asset_holder_differs_from_active_assignment` (v2 holds the holder only as an assignment; none is invented; an
+  active assignment that is itself refused leaves no holder, so its asset counts as without one), and the merged
+  states `asset_fully_depreciated_lands_in_service`, `asset_in_store_lands_registered`,
+  `asset_under_repair_lands_out_of_service`. **The later book step must read v1's status word and the signed list,
+  never the v2 state**: a fully depreciated asset lands `in_service`. Placeholder serials (`nil`, `n/a`, `na`, `none`,
+  `null`, as v1 treats them) land as absent. The condition counts of ruling M2 are unchanged
 - residue (hand-listed, expect the census to confirm): accumulated_depreciation, acquisition_cost, barcode, cash_generating_unit_id, category_id,
   cost_center_id, created_by_user_id, currency_code, current_depreciation_schedule_id, custodian_employee_id,
   depreciation_method, depreciation_start_date, disposal_date, disposal_gain_loss, disposal_proceeds,
@@ -304,8 +308,8 @@ reference remains a named `unit` lookup exception, with no invented unit.
   destination `mod_assets.asset_assignments`); the successor's issue date is not copied into it
 - expected_return_date lands as expected_return_on; transfer_from_assignment_id as preceding_assignment_id
 - custodian_id is the employee's person id through `employee_party`. The destination has no foreign key on it: the guard
-  that names a holder who never landed as a party belongs to the small-fixes change (importer fix 7 leaves
-  `soft_parents` of this pairing to it)
+  that names a holder who never landed as a party belongs to the small-fixes change (this change leaves
+  `soft_parents` of this pairing to it; the merged pairing is section 4 of the #122 review)
 - residue (1): returned_on (read by the basis map)
 
 ## public.asset_disposal -> mod_assets.asset_disposals
@@ -316,9 +320,12 @@ reference remains a named `unit` lookup exception, with no invented unit.
 - executable: True; mapped: 11; missing: none (importer fix 3: previous/new status now land as previous/new state through the asset state map)
 - residue (8): actor_user_id, event_category, event_payload, new_owner_employee_id, previous_owner_employee_id, source_record_id, source_type, updated_at
 
-## public.depreciation_run -> mod_finance.depreciation_runs
-- executable: True; mapped: 9; missing: none
-- residue (7): calculation_started_at, created_at, created_by_user_id, journal_entry_id, posted_by_user_id, posting_batch_id, run_description
+## public.depreciation_run -> mod_finance.depreciation_runs (asset register review R-1: refused by name)
+- not executable by design: `source_row_refusal` on `run_id`, reason `depreciation_run_not_migrated`. Every v1 run is a named
+  refusal in the census and the gate, whatever its status. v2 computes runs from enrolled asset books, the lines of a v1
+  run do not land, and the agreed figures replace them. No status map belongs on this pairing: a landed run would show an
+  asset count and a total with no lines behind it
+- `mod_finance.depreciation_runs` is in the reconciliation's value tables and must stay empty
 
 ## GENERATED / command-import destinations
 - mod_accounting.journal_line_dimensions: GENERATED: dimension rows split from legacy line columns; period events from fiscal period state

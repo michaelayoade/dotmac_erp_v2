@@ -702,16 +702,14 @@ WAVE3_PAIRINGS: Final[tuple[Pairing, ...]] = (
     Pairing(
         "mod_finance.depreciation_runs",
         "public.depreciation_run",
-        renames={
-            "run_ref": "run_number",
-            "period_ref": "fiscal_period_id",
-            "calculated_at": "calculation_completed_at",
-        },
-        lookups={
-            "through_date": ("fiscal_period", "period_ref", "end_date"),
-            "currency_code": ("tenant_currency", "tenant_id", "currency_code"),
-        },
-        note="currency from the legacy organisation functional currency via the tenant_currency enrolment map",
+        source_row_refusal=SourceRowRefusal(
+            source_key="run_id",
+            reason="depreciation_run_not_migrated",
+        ),
+        note="v1 depreciation runs are evidence in the source snapshot, never destination rows: v2 computes runs "
+        "from enrolled asset books, the lines of a v1 run do not land, and the agreed figures replace them "
+        "(c0-asset-stock-design 3.5). Every source row is a named refusal, whatever its status. No status map "
+        "belongs here: a landed run would show an asset count and a total with no lines behind it.",
     ),
     Pairing(
         "mod_finance.depreciation_lines",

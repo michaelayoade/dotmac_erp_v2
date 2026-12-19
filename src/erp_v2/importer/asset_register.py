@@ -59,6 +59,15 @@ COUNT_LOCATION_NO_SITE: Final = "asset_location_reference_without_site"  # lands
 COUNT_PARENT_LINK: Final = "asset_parent_link_not_carried"  # v2 has no component hierarchy
 COUNT_HOLDER_NO_ASSIGNMENT: Final = "asset_holder_without_active_assignment"
 COUNT_HOLDER_DIFFERS: Final = "asset_holder_differs_from_active_assignment"
+# Merged states (the v2 word hides a v1 distinction): counted so the later book step reads v1's word, never v2's state.
+COUNT_FULLY_DEPRECIATED: Final = "asset_fully_depreciated_lands_in_service"  # nothing left to depreciate
+COUNT_IN_STORE: Final = "asset_in_store_lands_registered"  # v2 has no "in the store" distinction
+COUNT_UNDER_REPAIR: Final = "asset_under_repair_lands_out_of_service"  # repair, not fault
+MERGED_STATE_COUNTS: Final = {
+    "FULLY_DEPRECIATED": COUNT_FULLY_DEPRECIATED,
+    "IN_STORE": COUNT_IN_STORE,
+    "UNDER_REPAIR": COUNT_UNDER_REPAIR,
+}
 ASSET_COUNTS: Final = (
     COUNT_VALUES_WAITING,
     COUNT_COST_MISSING,
@@ -68,6 +77,7 @@ ASSET_COUNTS: Final = (
     COUNT_PARENT_LINK,
     COUNT_HOLDER_NO_ASSIGNMENT,
     COUNT_HOLDER_DIFFERS,
+    *MERGED_STATE_COUNTS.values(),
 )
 COUNT_CLOSED_WITHOUT_END: Final = "asset_assignment_closed_without_end_date"
 ASSIGNMENT_COUNTS: Final = (COUNT_CLOSED_WITHOUT_END,)
@@ -93,8 +103,9 @@ ACTIVE_WORD: Final = "ISSUED"  # the one v1 assignment status that is a current 
 CLOSED_WORDS: Final = ("RETURNED", "TRANSFERRED", "LOST")
 
 # The mod_finance tables a book, a depreciation charge or a consequence would land in (reconciliation: all stay empty).
-# ``depreciation_runs`` is not listed: v1's own runs have their own pairing and are not part of this register.
+# v1's own depreciation runs are refused by name (``depreciation_run_not_migrated``) and must stay empty too.
 VALUE_TABLES: Final = (
+    "mod_finance.depreciation_runs",
     "mod_finance.asset_books",
     "mod_finance.depreciation_lines",
     "mod_finance.accounting_events",
@@ -121,6 +132,24 @@ def _text(value: object) -> str | None:
         return None
     text = str(value).strip()
     return text or None
+
+
+# v1 ignores these five as serial numbers (placeholders, not identity): here they are blank too.
+PLACEHOLDER_SERIALS: Final = frozenset({"nil", "n/a", "na", "none", "null"})
+
+
+def _serial(value: object) -> str | None:
+    text = _text(value)
+    return None if text is not None and text.lower() in PLACEHOLDER_SERIALS else text
+
+
+def _day(value: object) -> str | None:
+    """A date as ISO text, whatever the driver returned (date, datetime or text)."""
+
+    if value is None:
+        return None
+    iso = getattr(value, "isoformat", None)
+    return str(iso())[:10] if callable(iso) else str(value)[:10]
 
 
 def _nonzero(value: object) -> bool:
@@ -151,6 +180,7 @@ class SourceAsset:
     values_waiting: bool
     cost_missing: bool
     category: Any = None
+    acquired: object = None
 
 
 @dataclass(frozen=True)
@@ -162,6 +192,9 @@ class SourceAssignment:
     returned_on: object
     condition_on_issue: object = None
     condition_on_return: object = None
+    issued_on: object = None
+    expected_return: object = None
+    transfer_from: Any = None
 
 
 def read_assets(source: sa.Connection) -> list[SourceAsset]:
@@ -177,7 +210,7 @@ def read_assets(source: sa.Connection) -> list[SourceAsset]:
                 code=data.get("asset_number"),
                 name=data.get("asset_name"),
                 status=data.get("status"),
-                serial=_text(data.get("serial_number")),
+                serial=_serial(data.get("serial_number")),
                 tag=_text(data.get("barcode")),
                 location=data.get("location_id"),
                 parent=data.get("parent_asset_id"),
@@ -186,6 +219,7 @@ def read_assets(source: sa.Connection) -> list[SourceAsset]:
                 or any(data.get(c) is not None for c in DATE_COLUMNS),
                 cost_missing=not any(_nonzero(data.get(c)) for c in COST_COLUMNS),
                 category=key_of(data.get("category_id")),
+                acquired=data.get("acquisition_date"),
             )
         )
     return sorted(out, key=lambda a: str(a.key))
@@ -204,6 +238,9 @@ def read_assignments(source: sa.Connection) -> list[SourceAssignment]:
                 returned_on=data.get("returned_on"),
                 condition_on_issue=data.get("condition_on_issue"),
                 condition_on_return=data.get("condition_on_return"),
+                issued_on=data.get("issued_on"),
+                expected_return=data.get("expected_return_date"),
+                transfer_from=key_of(data.get("transfer_from_assignment_id")),
             )
         )
     return sorted(out, key=lambda a: str(a.key))
@@ -226,6 +263,7 @@ class AssetVerdict:
     parent_link: bool = False
     holder_without_assignment: bool = False
     holder_differs: bool = False
+    merged_state: str | None = None  # the count code of a v1 state that lands merged with another
 
 
 def _state_word(status: object) -> str | None:
@@ -259,9 +297,11 @@ def judge_assets(
             silent.add(asset.key)
     landing = [a for a in assets if a.key not in refusal and a.key not in silent]
     serial_shared, tag_shared = _shared(landing, "serial"), _shared(landing, "tag")
+    # The holder is the active assignment that WILL land: one a rule or a closed map refuses leaves no holder in v2.
+    assignment_verdicts = judge_assignments(assignments)
     active: dict[Any, list[SourceAssignment]] = defaultdict(list)
     for assignment in assignments:
-        if assignment.status == ACTIVE_WORD:
+        if assignment.status == ACTIVE_WORD and not assignment_verdicts[assignment.key].blocked:
             active[assignment.asset].append(assignment)
     out: dict[Any, AssetVerdict] = {}
     for asset in assets:
@@ -288,6 +328,7 @@ def judge_assets(
             parent_link=asset.parent is not None,
             holder_without_assignment=custodian is not None and not holders,
             holder_differs=custodian is not None and bool(holders) and all(h.employee != custodian for h in holders),
+            merged_state=MERGED_STATE_COUNTS.get(asset.status) if isinstance(asset.status, str) else None,
             **base,
         )
     return out
@@ -307,6 +348,7 @@ def asset_counts(verdicts: Mapping[Any, AssetVerdict]) -> dict[str, int]:
         COUNT_PARENT_LINK: sum(v.parent_link for v in landing),
         COUNT_HOLDER_NO_ASSIGNMENT: sum(v.holder_without_assignment for v in landing),
         COUNT_HOLDER_DIFFERS: sum(v.holder_differs for v in landing),
+        **{code: sum(v.merged_state == code for v in landing) for code in MERGED_STATE_COUNTS.values()},
     }
 
 
@@ -434,6 +476,39 @@ class Reconciliation:
         )
 
 
+@dataclass(frozen=True)
+class ReceiptTotals:
+    """What the run's own receipt says about the two register tables: reconcile must agree, or it is a finding."""
+
+    assets_source: int | None
+    assets_landed: int
+    assets_refused: int
+    assignments_source: int | None
+    assignments_landed: int
+    assignments_refused: int
+
+
+def receipt_totals(
+    reports: Sequence[Any],
+    asset_table: str = "mod_assets.assets",
+    assignment_table: str = "mod_assets.asset_assignments",
+) -> ReceiptTotals | None:
+    """The receipt totals of the two register tables from the run's transform reports (None: either did not run)."""
+
+    by_table = {r.destination_table: r for r in reports}
+    assets, assignments = by_table.get(asset_table), by_table.get(assignment_table)
+    if assets is None or assignments is None:
+        return None
+    return ReceiptTotals(
+        assets_source=assets.source_total,
+        assets_landed=assets.written,
+        assets_refused=assets.refused,
+        assignments_source=assignments.source_total,
+        assignments_landed=assignments.written,
+        assignments_refused=assignments.refused,
+    )
+
+
 def reconcile(
     source: sa.Connection,
     destination: sa.Connection,
@@ -444,14 +519,18 @@ def reconcile(
     value_tables: Sequence[str] = VALUE_TABLES,
     vehicle_prefix: str = "legacy-vehicle:",
     tenant_id: Any = None,
+    receipt: ReceiptTotals | None = None,
 ) -> Reconciliation:
     """SELECT-only comparison of the v1 register with what landed. Counts, state words and table names only.
 
     A source asset is landed or has a named reason: the judgement (``judge_assets``), the closed state map, or a
-    category with no code. Any other absent asset is a finding, so ``balanced`` can fail. Landed assets are compared on
-    state, code, serial and tag. An assignment is landed, or its asset did not land, or its closed words are refused,
-    or the judgement refused it, or its custodian never became a party. No value table may hold a row. With
-    ``tenant_id`` every destination read is scoped to that tenant (a shared destination holds other tenants too)."""
+    category with no code. Any other absent asset is a finding, so ``balanced`` can fail. Landed assets are compared
+    with v1 on state, code, name, kind, condition, site, acquired date, serial and tag. An assignment is landed, or its
+    asset did not land, or its closed words are refused, or the judgement refused it, or its custodian never became a
+    party. A landed assignment must hold v1's person, asset, dates, conditions and transfer link; an asset or an
+    assignment that v1 never held is a finding. No value table may hold a row. With ``receipt`` the totals must equal
+    the run's own receipt. With ``tenant_id`` every destination read is scoped to that tenant (a shared destination
+    holds other tenants too)."""
 
     where = " WHERE tenant_id = :tenant" if tenant_id is not None else ""
     params = {"tenant": tenant_id} if tenant_id is not None else {}
@@ -460,6 +539,9 @@ def reconcile(
     assignments = read_assignments(source)
     verdicts = judge_assets(assets, assignments)
     assignment_verdicts = judge_assignments(assignments)
+    from erp_v2.importer.enrolment import asset_condition_basis  # local: enrolment imports this module
+
+    conditions = {key_of(k): v["condition"] for k, v in asset_condition_basis(source)[0].items()}
     categories = {
         key_of(r[0]): r[1] for r in source.execute(sa.text("SELECT category_id, category_code FROM asset_category"))
     }
@@ -471,14 +553,20 @@ def reconcile(
     landed_rows = {
         key_of(r[0]): r
         for r in destination.execute(
-            sa.text(f"SELECT id, code, state, serial_number, tag, source_ref FROM {asset_table}{where}"),  # noqa: S608
+            sa.text(
+                "SELECT id, code, state, serial_number, tag, source_ref, name, kind, condition, location_id, "  # noqa: S608
+                f"acquired_on FROM {asset_table}{where}"
+            ),
             params,
         )
     }
     landed_assignments = {
         key_of(r[0]): r
         for r in destination.execute(
-            sa.text(f"SELECT id, asset_id, status, custodian_id FROM {assignment_table}{where}"),  # noqa: S608
+            sa.text(
+                "SELECT id, asset_id, status, custodian_id, starts_on, ended_on, expected_return_on, "  # noqa: S608
+                f"condition_on_issue, condition_on_return, preceding_assignment_id FROM {assignment_table}{where}"
+            ),
             params,
         )
     }
@@ -517,6 +605,16 @@ def reconcile(
             findings.append(Finding("serial_or_tag_differs"))
         if not str(row[5] or "").startswith("legacy:"):
             findings.append(Finding("source_ref_not_a_v1_reference"))
+        if row[6] != asset.name:
+            findings.append(Finding("name_changed"))
+        if row[7] != categories.get(asset.category):
+            findings.append(Finding("kind_changed"))
+        if row[8] != conditions.get(asset.key):
+            findings.append(Finding("condition_changed"))
+        if key_of(row[9]) != key_of(asset.location):
+            findings.append(Finding("site_changed"))
+        if _day(row[10]) != _day(asset.acquired):
+            findings.append(Finding("acquired_date_changed"))
     minted = sum(1 for row in landed_rows.values() if str(row[5] or "").startswith(vehicle_prefix))
     in_source_not_minted = sum(1 for key in landed_rows if key not in source_keys)
     if in_source_not_minted != minted:
@@ -551,8 +649,40 @@ def reconcile(
             active_landed[key_of(row[1])] += 1
         if key_of(row[3]) not in parties:
             findings.append(Finding("custodian_is_not_a_landed_party"))
+        # the RIGHT holder, asset, dates, conditions and transfer link: v1's person, not just some landed person
+        if key_of(row[1]) != assignment.asset:
+            findings.append(Finding("assignment_asset_differs"))
+        if key_of(row[3]) != people.get(assignment.employee):
+            findings.append(Finding("assignment_holder_differs"))
+        if (_day(row[4]), _day(row[5]), _day(row[6])) != (
+            _day(assignment.issued_on),
+            _day(verdict.ended_on),
+            _day(assignment.expected_return),
+        ):
+            findings.append(Finding("assignment_dates_differ"))
+        mapped = status_maps.ASSET_CONDITION_MAPPED
+        if (row[7], row[8]) != (mapped.get(assignment.condition_on_issue), mapped.get(assignment.condition_on_return)):
+            findings.append(Finding("assignment_conditions_differ"))
+        # a link to an assignment that did not land is lost and named by the foreign key guard; one that did must hold
+        link = key_of(row[9])
+        if link != (assignment.transfer_from if assignment.transfer_from in landed_assignments else None):
+            findings.append(Finding("assignment_transfer_link_differs"))
+    source_assignment_keys = {a.key for a in assignments}
+    if any(key not in source_assignment_keys for key in landed_assignments):
+        findings.append(Finding("assignment_in_destination_that_v1_never_held"))
     if any(n > 1 for n in active_landed.values()):
         findings.append(Finding("asset_with_more_than_one_active_assignment"))
+    if receipt is not None:
+        for scope, ours, theirs in (
+            ("assets_source", len(assets), receipt.assets_source),
+            ("assets_landed", landed, receipt.assets_landed),
+            ("assets_refused", refused, receipt.assets_refused),
+            ("assignments_source", len(assignments), receipt.assignments_source),
+            ("assignments_landed", landed_count, receipt.assignments_landed),
+            ("assignments_refused", refused_count, receipt.assignments_refused),
+        ):
+            if ours != theirs:
+                findings.append(Finding("receipt_total_differs", scope))
     value_rows: list[tuple[str, int]] = []
     for table in value_tables:
         try:
@@ -578,6 +708,50 @@ def reconcile(
     )
 
 
+def receipt_section(
+    source: sa.Connection, destination: sa.Connection, reports: Sequence[Any], tenant: str | None
+) -> dict[str, Any] | None:
+    """The reconciliation as a receipt section, run at the end of ``execute`` over what this run landed (None when the
+    run did not land both register tables). Fail closed: a reconciliation that cannot run is ``balanced: false``.
+    Counts, reasons and table names only."""
+
+    totals = receipt_totals(reports)
+    if totals is None:
+        return None
+    try:
+        tenant_id: Any = tenant
+        if tenant:
+            try:
+                tenant_id = uuid.UUID(tenant)  # a UUID column is compared with a UUID, not with text
+            except ValueError:
+                tenant_id = tenant
+        with destination.begin_nested():
+            rec = reconcile(source, destination, tenant_id=tenant_id, receipt=totals)
+    except Exception as exc:  # named in the receipt; the run is then incomplete
+        return {"ran": False, "balanced": False, "error": type(exc).__name__}
+    return {
+        "ran": True,
+        "balanced": rec.balanced,
+        "error": None,
+        "assets": {
+            "source": rec.source_assets,
+            "landed": rec.landed,
+            "refused": rec.refused,
+            "by_reason": dict(rec.by_reason),
+            "minted_vehicle_entries": rec.minted_vehicle_entries,
+            "destination": rec.destination_assets,
+        },
+        "assignments": {
+            "source": rec.source_assignments,
+            "landed": rec.landed_assignments,
+            "refused": rec.refused_assignments,
+            "by_reason": dict(rec.assignments_by_reason),
+        },
+        "value_rows": dict(rec.value_rows),
+        "findings": [{"kind": f.kind, "scope": f.scope} for f in rec.findings],
+    }
+
+
 __all__ = [
     "ASSET_COUNTS",
     "ASSET_MAP_NAME",
@@ -585,12 +759,15 @@ __all__ = [
     "ASSIGNMENT_MAP_NAME",
     "COUNT_CLOSED_WITHOUT_END",
     "COUNT_COST_MISSING",
+    "COUNT_FULLY_DEPRECIATED",
     "COUNT_HOLDER_DIFFERS",
     "COUNT_HOLDER_NO_ASSIGNMENT",
+    "COUNT_IN_STORE",
     "COUNT_LOCATION_NO_SITE",
     "COUNT_PARENT_LINK",
     "COUNT_SERIAL_WITHHELD",
     "COUNT_TAG_WITHHELD",
+    "COUNT_UNDER_REPAIR",
     "COUNT_VALUES_WAITING",
     "REASON_ACTIVE_WITH_END",
     "REASON_CODE",
@@ -601,6 +778,7 @@ __all__ = [
     "AssetVerdict",
     "AssignmentVerdict",
     "Finding",
+    "ReceiptTotals",
     "Reconciliation",
     "SourceAsset",
     "SourceAssignment",
@@ -613,5 +791,7 @@ __all__ = [
     "key_of",
     "read_assets",
     "read_assignments",
+    "receipt_section",
+    "receipt_totals",
     "reconcile",
 ]

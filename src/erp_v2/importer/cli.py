@@ -36,8 +36,8 @@ from types import SimpleNamespace
 import sqlalchemy as sa
 from sqlalchemy.pool import NullPool
 
+from erp_v2.importer import asset_register, legacy_quotes
 from erp_v2.importer import census as table_census
-from erp_v2.importer import legacy_quotes
 from erp_v2.importer import rejection_gate as gate
 from erp_v2.importer.destination_guard import (
     INCOMPLETE_CODE,
@@ -1333,6 +1333,9 @@ def cmd_execute(args: argparse.Namespace) -> int:
             landed_values: dict[str, object] | None = check_landed_values(dest_conn, dest_tables, census_tenant)
         except Exception:
             landed_values = None  # not taken: the census then cannot prove
+        # Asset register reconciliation (review R-4): over what THIS run landed, before the dry-run rollback, with its
+        # totals checked against the receipt's own. Only when the run landed both register tables.
+        asset_reconciliation = asset_register.receipt_section(source_conn, dest_conn, result.reports, census_tenant)
         # Lifecycle staging: fiscal periods / journals / payables
         # documents were inserted at their module-mandated initial
         # status; walk them to legacy final states now that every
@@ -1352,6 +1355,9 @@ def cmd_execute(args: argparse.Namespace) -> int:
             dest_conn.rollback()
     transition_exceptions = [e for outcome in transitions for e in outcome.exceptions]
     transforms_section, transforms_incomplete = _transforms_receipt(enrolment, Path(args.receipt))
+    # A register that does not reconcile (a wrong holder, an extra row, a value row, totals that differ from the
+    # receipt) keeps the run incomplete and unaccepted.
+    asset_reconciliation_failed = asset_reconciliation is not None and not asset_reconciliation["balanced"]
     # Written after the apply commit: a failure here must not lose the receipt; it marks the run incomplete instead.
     cutoff_side_error: str | None = None
     try:
@@ -1369,6 +1375,7 @@ def cmd_execute(args: argparse.Namespace) -> int:
         and not transition_exceptions
         and not sub_origin["incomplete"]
         and not transforms_incomplete
+        and not asset_reconciliation_failed
         and cutoff_side_error is None
         and not resolution.get("refusal_sources_incomplete")
         and not destination_guard.not_empty
@@ -1487,6 +1494,7 @@ def cmd_execute(args: argparse.Namespace) -> int:
         and ledger_ok
         and not source_unreadable
         and not sub_origin["incomplete"]
+        and not asset_reconciliation_failed
     )
     exceptions_sha = exceptions_sha256(
         (*result.exceptions, *transition_exceptions),
@@ -1515,6 +1523,7 @@ def cmd_execute(args: argparse.Namespace) -> int:
         "exceptions_sha256": exceptions_sha,
         "exceptions": _exception_rows(attributed, (*result.exceptions, *transition_exceptions)),
         "sub_origin": sub_origin,
+        "asset_register_reconciliation": asset_reconciliation,
         "legacy_quotes": legacy_quotes.receipt_section(result.reports, dry_run=not args.apply),
         "destination_guard": destination_guard.as_dict(),
         # Top level, an ISO date or null: B-9r requires it and refuses a mismatch with the opening as-of date.

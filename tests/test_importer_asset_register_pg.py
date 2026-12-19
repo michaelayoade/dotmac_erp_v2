@@ -78,6 +78,15 @@ SOURCES = {
         "created_at",
         "updated_at",
     ),
+    "public.depreciation_run": (
+        "run_id",
+        "organization_id",
+        "fiscal_period_id",
+        "run_number",
+        "status",
+        "assets_processed",
+        "total_depreciation",
+    ),
 }
 SOURCE_DDL = {
     "asset": (
@@ -91,6 +100,10 @@ SOURCE_DDL = {
         "assignment_id uuid, organization_id uuid, asset_id uuid, employee_id uuid, issued_on date, "
         "expected_return_date date, returned_on date, status text, condition_on_issue text, condition_on_return text, "
         "notes text, transfer_from_assignment_id uuid, created_at timestamptz, updated_at timestamptz"
+    ),
+    "depreciation_run": (
+        "run_id uuid, organization_id uuid, fiscal_period_id uuid, run_number text, status text, "
+        "assets_processed int, total_depreciation numeric(20,6)"
     ),
     "asset_category": "category_id uuid, category_code text",
     "employee": "employee_id uuid, person_id uuid",
@@ -111,17 +124,23 @@ def _seed_tenant(engine, tenant: UUID) -> None:
 def _specs(schema: str):
     """The real pairings of assets and assignments, in landing order, over the throwaway schema."""
 
-    order = (("mod_assets.assets", "public.asset"), (ASSIGNMENTS, "public.asset_assignment"))
+    order = (
+        ("mod_assets.assets", "public.asset"),
+        (ASSIGNMENTS, "public.asset_assignment"),
+        ("mod_finance.depreciation_runs", "public.depreciation_run"),
+    )
     pairings = [
         replace(p, source=f"{schema}.{p.source.partition('.')[2]}")
         for destination, source in order
         for p in ALL_WAVE_PAIRINGS
         if (p.destination, p.source) == (destination, source)
     ]
-    assert len(pairings) == 2
+    assert len(pairings) == 3
     columns = {f"{schema}.{name.partition('.')[2]}": cols for name, cols in SOURCES.items()}
     specs, _generated = build_specs(pairings, columns, cli._destination_tables())
-    assert all(s.executable for s in specs), {s.destination_table: s.missing_required for s in specs}
+    assert all(s.executable or s.source_row_refusal is not None for s in specs), {
+        s.destination_table: s.missing_required for s in specs
+    }
     return specs
 
 
@@ -174,6 +193,11 @@ def test_the_register_lands_without_a_value_and_nothing_can_depreciate_or_post(e
         for name, ddl in SOURCE_DDL.items():
             c.exec_driver_sql(f"CREATE TABLE {name} ({ddl})")
         c.execute(sa.text("INSERT INTO asset_category VALUES (:c, 'LAPTOP')"), {"c": cat})
+        for status in ("CALCULATED", "POSTED"):  # v1 depreciation runs: refused by name whatever their status
+            c.execute(
+                sa.text("INSERT INTO depreciation_run VALUES (:i, :o, :p, :n, :s, 3, 100)"),
+                {"i": uuid4(), "o": tenant, "p": uuid4(), "n": f"R-{status}", "s": status},
+            )
         for employee, person in ((e1, p1), (e2, p2)):
             c.execute(sa.text("INSERT INTO employee VALUES (:e, :p)"), {"e": employee, "p": person})
         # key, status, serial, tag, cost, start date, custodian, location
@@ -316,6 +340,10 @@ def test_the_register_lands_without_a_value_and_nothing_can_depreciate_or_post(e
                     ),
                     {"i": uuid4(), "t": tenant, "a": a["use"], "c": p2},
                 )
+            # --- v1 depreciation runs: every one refused by name, none lands (review R-1)
+            runs = reports["mod_finance.depreciation_runs"]
+            assert (runs.source_total, runs.written, runs.refused) == (2, 0, 2)
+            assert {e.reason for e in runs.exceptions} == {"depreciation_run_not_migrated"}
             # --- NO book, depreciation line, accounting event, consequence or journal row exists for this tenant
             tables = dest.execute(
                 sa.text(
@@ -324,7 +352,8 @@ def test_the_register_lands_without_a_value_and_nothing_can_depreciate_or_post(e
                 )
             ).all()
             names = {name for _schema, name in tables}
-            assert {"asset_books", "depreciation_lines", "accounting_events", "accounting_consequences"} <= names
+            assert {"asset_books", "depreciation_runs", "depreciation_lines", "accounting_events"} <= names
+            assert "accounting_consequences" in names
             assert {"journal_entries", "journal_lines", "posted_ledger_lines"} <= names  # the ledger side too
             for table_schema, table_name in tables:
                 counted = dest.execute(
@@ -341,17 +370,20 @@ def test_the_register_lands_without_a_value_and_nothing_can_depreciate_or_post(e
                 ar.COUNT_TAG_WITHHELD: 0,
                 ar.COUNT_LOCATION_NO_SITE: 1,
                 ar.COUNT_PARENT_LINK: 0,
-                ar.COUNT_HOLDER_NO_ASSIGNMENT: 0,
+                ar.COUNT_HOLDER_NO_ASSIGNMENT: 1,  # dup1: both its assignments are refused, so v2 shows no holder
                 ar.COUNT_HOLDER_DIFFERS: 0,
+                ar.COUNT_FULLY_DEPRECIATED: 0,
+                ar.COUNT_IN_STORE: 1,  # store
+                ar.COUNT_UNDER_REPAIR: 0,
             }
             assert maps.assumptions()["asset_assignment_basis"] == {ar.COUNT_CLOSED_WITHOUT_END: 1}  # the transfer
             # --- the reconciliation balances over the landed data; every landed word is readable by the module
-            rec = ar.reconcile(src, dest, tenant_id=tenant)
+            rec = ar.reconcile(src, dest, tenant_id=tenant, receipt=ar.receipt_totals(list(reports.values())))
             assert (rec.source_assets, rec.landed, rec.refused) == (5, 4, 1)
             assert rec.by_reason == (("asset_state_unmapped", 1),)
             assert (rec.source_assignments, rec.landed_assignments, rec.refused_assignments) == (6, 4, 2)
             assert rec.assignments_by_reason == (("asset_assignment_two_active_for_one_asset", 2),)
-            assert all(count == 0 for _table, count in rec.value_rows) and len(rec.value_rows) == 5
+            assert all(count == 0 for _table, count in rec.value_rows) and len(rec.value_rows) == 6
             assert rec.findings == () and rec.balanced, rec.findings
             checked = check_landed_values(dest, cli._destination_tables(), tenant.hex)
             assert checked["unavailable"] == [] and checked["unreadable"] == [], checked
