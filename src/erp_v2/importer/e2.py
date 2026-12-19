@@ -98,7 +98,11 @@ E2_PAIRINGS: Final[tuple[Pairing, ...]] = (
         "public.appraisal_appeal",
         note="mediation/committee detail collapses into status+notes at rehearsal",
     ),
-    Pairing("hr_appraisal_outcome_actions", "public.appraisal_outcome_action"),
+    Pairing(
+        "hr_appraisal_outcome_actions",
+        "public.appraisal_outcome_action",
+        fk_rewrites={"status": "outcome_action_status_by_legacy"},
+    ),
     # discipline slice
     Pairing(
         "hr_disciplinary_cases",
@@ -122,6 +126,7 @@ E2_PAIRINGS: Final[tuple[Pairing, ...]] = (
         "hr_grievances",
         "public.grievance",
         renames={"number": "grievance_number"},
+        fk_rewrites={"severity": "grievance_severity_by_legacy"},
     ),
     # recruitment slice
     Pairing(
@@ -206,6 +211,7 @@ E2_PAIRINGS: Final[tuple[Pairing, ...]] = (
         "hr_training_programs",
         "public.training_program",
         renames={"code": "program_code", "name": "program_name"},
+        fk_rewrites={"status": "training_program_status_by_legacy"},
     ),
     Pairing(
         "hr_training_events",
@@ -279,7 +285,12 @@ FLEET_PAIRINGS: Final[tuple[Pairing, ...]] = (
 )
 
 PUBLIC_SECTOR_PAIRINGS: Final[tuple[Pairing, ...]] = (
-    Pairing("ps_funds", "public.fund", renames={"code": "fund_code", "name": "fund_name"}),
+    Pairing(
+        "ps_funds",
+        "public.fund",
+        renames={"code": "fund_code", "name": "fund_name"},
+        fk_rewrites={"status": "fund_status_by_legacy"},
+    ),
     Pairing(
         "ps_appropriations",
         "public.appropriation",

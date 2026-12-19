@@ -98,6 +98,8 @@ MAP_ASSUMPTION_TABLES: Final[Mapping[str, tuple[str, str]]] = {
     # Claims (design c0-status-words 3.3): expired claims landing cancelled; approved claims with nothing left to pay
     # (refused with the paid ones).
     "claim_status_basis": ("public.expense_claim", "mod_expenses.expense_claims"),
+    # Journal types (design c0-status-words 7.2): recurring journals landing as standard, revaluations as adjustment.
+    "journal_kind_by_legacy": ("public.journal_entry", "mod_accounting.journal_entries"),
 }
 MINT_ASSUMPTION_TABLES: Final[Mapping[str, tuple[str, str]]] = {
     "vehicle_assets": ("public.vehicle", "mod_assets.assets"),

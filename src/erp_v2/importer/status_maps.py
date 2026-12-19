@@ -382,6 +382,53 @@ ACTIVE_RETIRED_MAPPED: Final[Mapping[Any, str]] = {True: "active", False: "retir
 PAY_CATALOGUE_ACTIVE_MAPPED: Final[Mapping[Any, str]] = {True: "active", False: "retired", None: "retired"}
 
 # Maps whose NULL is not an error (see ASSET_EVENT_STATE_MAPPED).
+# --- journal types, bank words and plain lower-case maps (design c0-status-words 7.1, 7.2, PR 4) -----------------
+# v1 JournalType -> journal_entries.kind (ck: STANDARD, ADJUSTMENT, CLOSING, OPENING, REVERSAL). RECURRING lands as
+# STANDARD and REVALUATION as ADJUSTMENT (the amounts do not change; each is counted by name, see journal_kinds.py);
+# INTERCOMPANY and CONSOLIDATION have no v2 kind and stay refused.
+JOURNAL_KIND_MAPPED: Final[Mapping[str, str]] = {
+    "STANDARD": "STANDARD",
+    "ADJUSTMENT": "ADJUSTMENT",
+    "CLOSING": "CLOSING",
+    "OPENING": "OPENING",
+    "REVERSAL": "REVERSAL",
+    "RECURRING": "STANDARD",
+    "REVALUATION": "ADJUSTMENT",
+}
+JOURNAL_KIND_REFUSED: Final = ("INTERCOMPANY", "CONSOLIDATION")
+# v1 BankAccountStatus is lower case already; v2 has no `inactive` (ck_bank_accounts_status): refused by name.
+BANK_ACCOUNT_STATUS_MAPPED: Final[Mapping[str, str]] = {
+    "active": "active",
+    "suspended": "suspended",
+    "closed": "closed",
+}
+BANK_ACCOUNT_STATUS_REFUSED: Final = ("inactive",)
+# v1 BankStatementStatus is lower case already; v2 has no `processing` (ck_bank_statements_status): refused by name.
+BANK_STATEMENT_STATUS_MAPPED: Final[Mapping[str, str]] = {
+    "imported": "imported",
+    "reconciled": "reconciled",
+    "closed": "closed",
+}
+BANK_STATEMENT_STATUS_REFUSED: Final = ("processing",)
+# Upper case beside v2's lower case; nothing reads it (design 7.1: cosmetic).
+OUTCOME_ACTION_STATUS_MAPPED: Final[Mapping[str, str]] = {
+    "PENDING": "pending",
+    "COMPLETED": "completed",
+    "CANCELLED": "cancelled",
+}
+TRAINING_PROGRAM_STATUS_MAPPED: Final[Mapping[str, str]] = {
+    "DRAFT": "draft",
+    "ACTIVE": "active",
+    "ARCHIVED": "archived",
+}
+FUND_STATUS_MAPPED: Final[Mapping[str, str]] = {"ACTIVE": "active", "FROZEN": "frozen", "CLOSED": "closed"}
+GRIEVANCE_SEVERITY_MAPPED: Final[Mapping[str, str]] = {
+    "LOW": "low",
+    "MEDIUM": "medium",
+    "HIGH": "high",
+    "CRITICAL": "critical",
+}
+
 NULL_PASSES: Final = frozenset({"asset_event_state_by_legacy", "asset_condition_by_legacy"})
 
 # map name (as declared in a pairing's fk_rewrites) -> (refusal reason, mapped labels, ruled-out labels)
@@ -409,6 +456,21 @@ STATUS_MAP_SPECS: Final[Mapping[str, tuple[str, Mapping[Any, str], tuple[Any, ..
         EVALUATION_NOT_FINISHED_WORDS,
     ),
     "asset_disposal_method_by_legacy": ("asset_disposal_method_unmapped", DISPOSAL_METHOD_MAPPED, ()),
+    "journal_kind_by_legacy": ("journal_entry_kind_unmapped", JOURNAL_KIND_MAPPED, JOURNAL_KIND_REFUSED),
+    "bank_account_status_by_legacy": (
+        "bank_account_status_unmapped",
+        BANK_ACCOUNT_STATUS_MAPPED,
+        BANK_ACCOUNT_STATUS_REFUSED,
+    ),
+    "bank_statement_status_by_legacy": (
+        "bank_statement_status_unmapped",
+        BANK_STATEMENT_STATUS_MAPPED,
+        BANK_STATEMENT_STATUS_REFUSED,
+    ),
+    "outcome_action_status_by_legacy": ("outcome_action_status_unmapped", OUTCOME_ACTION_STATUS_MAPPED, ()),
+    "training_program_status_by_legacy": ("training_program_status_unmapped", TRAINING_PROGRAM_STATUS_MAPPED, ()),
+    "fund_status_by_legacy": ("fund_status_unmapped", FUND_STATUS_MAPPED, ()),
+    "grievance_severity_by_legacy": ("grievance_severity_unmapped", GRIEVANCE_SEVERITY_MAPPED, ()),
     "requisition_urgency_by_legacy": ("purchase_requisition_urgency_unmapped", REQUISITION_URGENCY_MAPPED, ()),
     "maintenance_status_by_legacy": ("maintenance_record_status_unmapped", MAINTENANCE_MAPPED, ()),
     "attendance_request_status_by_legacy": (

@@ -45,6 +45,7 @@ from erp_v2.importer import (
     claims,
     disposals,
     draft_first,
+    journal_kinds,
     legacy_quotes,
     payslip_lines,
     project_tasks,
@@ -210,6 +211,34 @@ def _evaluation_status_by_legacy(source: sa.Connection, dest: sa.Connection) -> 
 
 def _asset_disposal_method_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
     return status_maps.status_map("asset_disposal_method_by_legacy")
+
+
+def _journal_kind_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map(journal_kinds.MAP_NAME)  # the counted build is in COUNTED_MAP_BUILDERS
+
+
+def _bank_account_status_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map("bank_account_status_by_legacy")
+
+
+def _bank_statement_status_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map("bank_statement_status_by_legacy")
+
+
+def _outcome_action_status_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map("outcome_action_status_by_legacy")
+
+
+def _training_program_status_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map("training_program_status_by_legacy")
+
+
+def _fund_status_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map("fund_status_by_legacy")
+
+
+def _grievance_severity_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map("grievance_severity_by_legacy")
 
 
 def _requisition_urgency_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
@@ -1559,6 +1588,13 @@ MAP_BUILDERS: Final[Mapping[str, Any]] = {
     "rfq_method_by_legacy": _rfq_method_by_legacy,
     "evaluation_status_by_legacy": _evaluation_status_by_legacy,
     "asset_disposal_method_by_legacy": _asset_disposal_method_by_legacy,
+    "journal_kind_by_legacy": _journal_kind_by_legacy,
+    "bank_account_status_by_legacy": _bank_account_status_by_legacy,
+    "bank_statement_status_by_legacy": _bank_statement_status_by_legacy,
+    "outcome_action_status_by_legacy": _outcome_action_status_by_legacy,
+    "training_program_status_by_legacy": _training_program_status_by_legacy,
+    "fund_status_by_legacy": _fund_status_by_legacy,
+    "grievance_severity_by_legacy": _grievance_severity_by_legacy,
     "requisition_urgency_by_legacy": _requisition_urgency_by_legacy,
     "form_version_status_by_legacy": _form_version_status_by_legacy,
     "legacy_lowercase_status": _legacy_lowercase_status,
@@ -1611,6 +1647,7 @@ MAP_BUILDERS: Final[Mapping[str, Any]] = {
 COUNTED_MAP_BUILDERS: Final[Mapping[str, Any]] = {
     "asset_assignment_basis": lambda source, dest: asset_assignment_basis(source),
     claims.STATUS_MAP: lambda source, dest: claims.claim_status_basis(source),
+    journal_kinds.MAP_NAME: lambda source, dest: journal_kinds.basis(source),
     "asset_register_basis": lambda source, dest: asset_register_basis(source),
     "pay_component_kind": lambda source, dest: pay_component_kind_basis(source),
     "payslip_line": lambda source, dest: payslip_line_basis(source),

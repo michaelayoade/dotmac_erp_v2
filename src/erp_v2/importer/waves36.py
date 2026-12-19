@@ -119,6 +119,7 @@ WAVE3_PAIRINGS: Final[tuple[Pairing, ...]] = (
             "reverses_journal_id": "reversed_journal_id",
         },
         constants={"status": "DRAFT"},
+        fk_rewrites={"kind": "journal_kind_by_legacy"},
         computed={"source_document_id": "source_key"},
         deferred=("reverses_journal_id", "reversal_journal_id"),
         history_cutoff="journal",
@@ -210,7 +211,7 @@ WAVE3_PAIRINGS: Final[tuple[Pairing, ...]] = (
             "account_type_code": "account_type",
             "cash_account_ref": "gl_account_id",
         },
-        fk_rewrites={"institution_id": "bank_institution_by_account"},
+        fk_rewrites={"institution_id": "bank_institution_by_account", "status": "bank_account_status_by_legacy"},
         note="institution resolves per account (CBN code, else name; "
         "fintech institutions mint from legacy accounts first); "
         "mono_* sync state is adapter residue",
@@ -219,6 +220,7 @@ WAVE3_PAIRINGS: Final[tuple[Pairing, ...]] = (
         "mod_banking.bank_statements",
         "public.bank_statements",
         renames={"account_id": "bank_account_id", "imported_by_id": "imported_by"},
+        fk_rewrites={"status": "bank_statement_status_by_legacy"},
         null_fallbacks={"imported_by_id": "run:imported_by_id"},
     ),
     Pairing(
