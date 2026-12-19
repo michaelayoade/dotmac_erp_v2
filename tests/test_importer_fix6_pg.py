@@ -364,6 +364,9 @@ def test_tasks_land_with_hierarchy_assignees_and_named_refusals_on_the_real_sche
             )  # nobody: named, not expected
             assert rec.residue_hours == Decimal("1.00")  # 0.50 (solo) + 0.50 (root, 8.50)
             assert rec.findings == (), rec.findings
+            # importer small fixes 7 (N-2): the task whose person never landed is counted and named, not skipped
+            assert rec.assignee_person_not_landed == 1
+            assert rec.assignee_person_not_landed_tasks == (project_tasks.canonical(t["nobody"]),)
             # --- every landed word is readable by the owning module
             checked = check_landed_values(dest, cli._destination_tables(), tenant.hex)
             assert checked["unavailable"] == [] and checked["unreadable"] == [], checked

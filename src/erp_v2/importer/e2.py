@@ -217,6 +217,10 @@ E2_PAIRINGS: Final[tuple[Pairing, ...]] = (
         "hr_qualifications",
         "public.employee_qualification",
         renames={"name": "qualification_name", "document_file_id": "document_id"},
+        lookups={"is_verified": ("qualification_basis", "id", "is_verified")},
+        note="importer small fixes 7: a qualification HR deleted in v1 (is_active false; v2 has no such column) is a "
+        "named refusal, qualification_deleted_in_v1, through the qualification_basis map, which carries is_verified "
+        "unchanged; no text is read",
     ),
     Pairing(
         "hr_certifications",
@@ -249,7 +253,15 @@ FLEET_PAIRINGS: Final[tuple[Pairing, ...]] = (
     ),
     Pairing("fleet_fuel_logs", "public.fuel_log_entry", renames={"profile_id": "vehicle_id"}),
     Pairing("fleet_reservations", "public.vehicle_reservation", renames={"profile_id": "vehicle_id"}),
-    Pairing("fleet_incidents", "public.vehicle_incident", renames={"profile_id": "vehicle_id"}),
+    Pairing(
+        "fleet_incidents",
+        "public.vehicle_incident",
+        renames={"profile_id": "vehicle_id"},
+        lookups={"severity": ("vehicle_incident_basis", "id", "severity")},
+        note="importer small fixes 7: an incident deleted in v1 (is_active false; v2 has no such column) is a named "
+        "refusal, incident_deleted_in_v1, through the vehicle_incident_basis map, which carries severity unchanged; "
+        "no text is read",
+    ),
     Pairing(
         "fleet_maintenance_records",
         "public.maintenance_record",

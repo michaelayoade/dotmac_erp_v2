@@ -192,10 +192,12 @@ WAVE3_PAIRINGS: Final[tuple[Pairing, ...]] = (
     Pairing(
         "mod_banking.bank_institutions",
         "public.bank_directory",
-        renames={"code": "bank_code", "name": "bank_name"},
-        constants={"status": "active", "country_code": "NG"},
+        renames={"code": "bank_code", "name": "bank_name", "status": "is_active"},
+        fk_rewrites={"status": "active_retired_status_by_active_flag"},
+        constants={"country_code": "NG"},
         computed={"id": "uuid5_row"},
-        note="legacy directory is the Nigerian NIBSS bank list (nibss_code); country fixed NG",
+        note="legacy directory is the Nigerian NIBSS bank list (nibss_code); country fixed NG; status from v1 "
+        "is_active: active / retired, NULL refused by name (importer small fixes 7)",
     ),
     Pairing(
         "mod_banking.bank_accounts",
@@ -649,12 +651,16 @@ WAVE3_PAIRINGS: Final[tuple[Pairing, ...]] = (
         },
         lookups={"ended_on": ("asset_assignment_basis", "id", "ended_on")},
         deferred=("preceding_assignment_id",),
+        soft_parents={"custodian_id": "parties"},
         note="custodian rewritten through the employee->party map; importer fix 7: status (ISSUED active, RETURNED "
         "returned, TRANSFERRED transferred, LOST lost) and both conditions are closed maps (unknown, lower-case and "
         "NULL status words are named refusals; a NULL condition passes); ended_on is v1's returned_on through the "
         "asset_assignment_basis map, which refuses by name an asset with two active assignments and an active "
         "assignment that has an end date, and counts closed assignments with no end date (v1 sets none for a "
-        "transfer); the predecessor link (a transfer) is set after all assignments landed (deferred)",
+        "transfer); the predecessor link (a transfer) is set after all assignments landed (deferred). Importer small "
+        "fixes 7: a custodian who never landed as a party is a named refusal of that assignment row (soft parent: "
+        "custodian_id has no foreign key in v2 and is NOT NULL, so the row cannot land without one); the asset itself "
+        "is a separate row and still lands, without that holding",
     ),
     Pairing(
         "mod_assets.asset_disposals",
@@ -740,9 +746,13 @@ WAVE4_PAIRINGS: Final[tuple[Pairing, ...]] = (
     Pairing(
         "mod_customers.customer_accounts",
         "public.customer",
-        renames={"account_number": "customer_code", "display_name": "legal_name"},
+        renames={"account_number": "customer_code", "display_name": "legal_name", "status": "is_active"},
+        fk_rewrites={"status": "customer_status_by_active_flag"},
         sub_origin=SubOriginPolicy.INCLUDE,  # as-is ruling: the AR opening reuses these accounts
-        note="status from is_active/credit_hold at rehearsal; credit/tax/banking detail lands in customer_profiles",
+        note="importer small fixes 7: status from v1 is_active through the closed map customer_status_by_active_flag "
+        "(true ACTIVE, false SUSPENDED, never PROSPECT or CLOSED; the row is never refused for being inactive, the AR "
+        "opening needs the account); credit_hold is stored in v1 but never enforced and stays residue; "
+        "credit/tax/banking detail lands in customer_profiles",
     ),
     Pairing(
         "mod_customers.customer_profiles",
@@ -882,7 +892,15 @@ WAVE56_PAIRINGS: Final[tuple[Pairing, ...]] = (
         note="costing_method is a closed total map (importer/status_maps.py): the Starter service reads "
         "CostingMethod(item.costing_method) on every receipt, issue and transfer",
     ),
-    Pairing("mod_inventory.warehouses", "public.warehouse"),
+    Pairing(
+        "mod_inventory.warehouses",
+        "public.warehouse",
+        # importer small fixes 7 (review M-2): v1 refuses a receipt when is_receiving is false and an issue when
+        # is_shipping is false; v2 enforces the same two switches, so a closed warehouse must land closed
+        renames={"allows_receipts": "is_receiving", "allows_issues": "is_shipping"},
+        note="v1 is_receiving -> allows_receipts and is_shipping -> allows_issues (a warehouse closed to receipts or "
+        "issues stays closed)",
+    ),
     Pairing(
         "mod_inventory.lots",
         "public.inventory_lot",
@@ -1024,8 +1042,11 @@ WAVE56_PAIRINGS: Final[tuple[Pairing, ...]] = (
         "mod_tkt.ticket_comments",
         "public.ticket_comment",
         renames={"body": "content"},
+        lookups={"is_internal": ("ticket_comment_basis", "id", "is_internal")},
         note="tenant from the run extent (legacy comments carry no org column); "
-        "action/old/new deltas are audit residue",
+        "action/old/new deltas are audit residue; importer small fixes 7: a comment deleted in v1 (is_active false) "
+        "is a named refusal, comment_deleted_in_v1 (enrolment map ticket_comment_basis, which also carries the "
+        "visibility flag); no comment text is read by the map",
     ),
     # satellites with no row import
     *_generated(

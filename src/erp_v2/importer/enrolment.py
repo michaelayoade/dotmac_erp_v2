@@ -287,6 +287,91 @@ def _project_task_basis(source: sa.Connection, dest: sa.Connection) -> dict[Any,
     return project_task_basis(source)[0]
 
 
+REASON_COMMENT_DELETED: Final = "comment_deleted_in_v1"
+
+
+def ticket_comment_basis(source: sa.Connection) -> dict[Any, dict[str, Any]]:
+    """Per v1 ticket comment: whether it lands (and its visibility flag), or a named refusal (importer small fixes 7).
+
+    v1 deletes a ticket comment by setting ``is_active`` to false (the column is NOT NULL, default true; the row stays).
+    A comment deleted in v1 must not reappear in v2: it is refused by name, ``comment_deleted_in_v1``, and counted
+    through the census and the gate like every refusal. A NULL (impossible in v1) is read as not deleted. Only the two
+    flags are read: no comment text reaches this map, a reason or a count."""
+
+    mapping: dict[Any, dict[str, Any]] = {}
+    rows = source.execute(sa.text("SELECT comment_id, is_internal, is_active FROM ticket_comment")).mappings()
+    for row in rows:
+        if row["is_active"] is not None and not row["is_active"]:
+            entry: dict[str, Any] = {"_refusal": REASON_COMMENT_DELETED}
+        else:
+            entry = {"is_internal": bool(row["is_internal"])}
+        _put(mapping, "ticket_comment_basis", row["comment_id"], entry)
+    return mapping
+
+
+def _ticket_comment_basis(source: sa.Connection, dest: sa.Connection) -> dict[Any, dict[str, Any]]:
+    return ticket_comment_basis(source)
+
+
+def _customer_status_by_active_flag(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map("customer_status_by_active_flag")
+
+
+def _active_retired_status_by_active_flag(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map("active_retired_status_by_active_flag")
+
+
+def _pay_catalogue_status_by_active_flag(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map("pay_catalogue_status_by_active_flag")
+
+
+REASON_QUALIFICATION_DELETED: Final = "qualification_deleted_in_v1"
+REASON_INCIDENT_DELETED: Final = "incident_deleted_in_v1"
+
+
+def _soft_deleted_basis(
+    source: sa.Connection, *, map_name: str, table: str, key: str, carry: str, reason: str
+) -> dict[Any, dict[str, Any]]:
+    """Per v1 row of a table that deletes by setting ``is_active`` false: the row's ``carry`` value, or a named refusal.
+
+    ``carry`` is a column the v2 pairing reads through this map (a lookup) so that the refusal can act on the row; its
+    value passes through unchanged (a NULL stays NULL). A NULL ``is_active`` (impossible in v1: NOT NULL) is read as not
+    deleted. The names are fixed code literals, never input. No other column is read, so no text reaches the map."""
+
+    mapping: dict[Any, dict[str, Any]] = {}
+    rows = source.execute(sa.text(f"SELECT {key} AS k, {carry} AS c, is_active AS a FROM {table}")).mappings()  # noqa: S608
+    for row in rows:
+        entry = {"_refusal": reason} if row["a"] is not None and not row["a"] else {carry: row["c"]}
+        _put(mapping, map_name, row["k"], entry)
+    return mapping
+
+
+def _qualification_basis(source: sa.Connection, dest: sa.Connection) -> dict[Any, dict[str, Any]]:
+    """Qualifications HR deleted in v1 (``is_active`` false) are refused by name, ``qualification_deleted_in_v1``."""
+
+    return _soft_deleted_basis(
+        source,
+        map_name="qualification_basis",
+        table="employee_qualification",
+        key="qualification_id",
+        carry="is_verified",
+        reason=REASON_QUALIFICATION_DELETED,
+    )
+
+
+def _vehicle_incident_basis(source: sa.Connection, dest: sa.Connection) -> dict[Any, dict[str, Any]]:
+    """Vehicle incidents deleted in v1 (``is_active`` false) are refused by name, ``incident_deleted_in_v1``."""
+
+    return _soft_deleted_basis(
+        source,
+        map_name="vehicle_incident_basis",
+        table="vehicle_incident",
+        key="incident_id",
+        carry="severity",
+        reason=REASON_INCIDENT_DELETED,
+    )
+
+
 def _ticket_status_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
     return status_maps.status_map("ticket_status_by_legacy")
 
@@ -1395,6 +1480,12 @@ MAP_BUILDERS: Final[Mapping[str, Any]] = {
     "project_task_basis": _project_task_basis,
     "task_priority_by_legacy": _task_priority_by_legacy,
     "task_status_by_legacy": _task_status_by_legacy,
+    "ticket_comment_basis": _ticket_comment_basis,
+    "qualification_basis": _qualification_basis,
+    "vehicle_incident_basis": _vehicle_incident_basis,
+    "customer_status_by_active_flag": _customer_status_by_active_flag,
+    "active_retired_status_by_active_flag": _active_retired_status_by_active_flag,
+    "pay_catalogue_status_by_active_flag": _pay_catalogue_status_by_active_flag,
     "ticket_priority_by_legacy": _ticket_priority_by_legacy,
     "ticket_status_by_legacy": _ticket_status_by_legacy,
     "maintenance_status_by_legacy": _maintenance_status_by_legacy,
