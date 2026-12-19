@@ -123,9 +123,10 @@ def test_the_ruled_words() -> None:
     assert sm.status_map("form_submission_status_by_legacy")["VOIDED"] == {
         sm.REFUSAL_KEY: "form_submission_status_unmapped"
     }
-    assert sm.status_map("serial_status_by_legacy")["QUARANTINED"] == {
-        sm.REFUSAL_KEY: "inventory_serial_status_unmapped"
-    }
+    # an unlisted word (v2's `quarantined` has no v1 source) resolves through the catch-all entry, never a guess
+    serial = sm.status_map("serial_status_by_legacy")
+    assert "QUARANTINED" not in serial
+    assert serial[sm.UNMAPPED_KEY] == {sm.REFUSAL_KEY: "inventory_serial_status_unmapped"}
 
 
 def _pairing(destination: str):
@@ -536,3 +537,28 @@ def test_a_strict_manifest_reader_takes_the_five_keys_and_one_optional_closed_pu
     for document in (without, {**without, "purpose": "production"}, [], "x"):
         with pytest.raises(refusal, match="invalid_manifest"):
             read(json.dumps(document).encode())
+
+
+# --- M-2: the UTC step ------------------------------------------------------------------------------------------------
+
+
+class _FakeConnection:
+    def __init__(self, dialect_name: str) -> None:
+        self.dialect = type("D", (), {"name": dialect_name})()
+        self.calls: list[str] = []
+
+    def execute(self, statement) -> None:
+        self.calls.append(str(statement))
+
+    def commit(self) -> None:
+        self.calls.append("COMMIT")
+
+
+def test_the_utc_step_sets_the_zone_and_commits_on_postgresql_only() -> None:
+    from erp_v2.importer import cli
+
+    postgres, sqlite = _FakeConnection("postgresql"), _FakeConnection("sqlite")
+    cli._set_destination_utc(postgres)  # type: ignore[arg-type]
+    cli._set_destination_utc(sqlite)  # type: ignore[arg-type]
+    assert postgres.calls == ["SET TIME ZONE 'UTC'", "COMMIT"]  # committed, so a later rollback cannot undo it
+    assert sqlite.calls == []

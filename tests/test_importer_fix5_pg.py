@@ -76,7 +76,10 @@ def _seed_tenant(engine, tenant: UUID) -> None:
 def test_projects_tickets_items_land_in_utc_and_the_landed_check_sees_a_bad_word(engine) -> None:
     tenant, schema = uuid4(), f"fix5_{uuid4().hex[:12]}"
     _seed_tenant(engine, tenant)
-    org, proj, tkt_open, tkt_replied, item_ok, item_std = (uuid4() for _ in range(6))
+    # The tenant column of every destination row comes from the source row's organisation id, so the source rows must
+    # carry the tenant's own id (a random one has no tenants row and fails the tenant foreign key).
+    org = tenant
+    proj, tkt_open, tkt_replied, item_ok, item_std = (uuid4() for _ in range(5))
     with engine.begin() as c:
         c.exec_driver_sql(f"CREATE SCHEMA {schema}")
         c.exec_driver_sql(f"SET LOCAL search_path TO {schema}, public")

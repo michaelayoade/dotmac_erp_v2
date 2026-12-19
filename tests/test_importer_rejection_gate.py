@@ -667,6 +667,20 @@ def populated_payment_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     return run
 
 
+def test_execute_calls_the_utc_step_on_the_destination_connection(populated_payment_run, monkeypatch) -> None:
+    """Removing the call from `cmd_execute` must fail this test (review N-1): the SET TIME ZONE function is tested on
+    its own, so only a run through the real command proves the pin is applied."""
+
+    from erp_v2.importer import cli
+
+    seen: list[object] = []
+    monkeypatch.setattr(cli, "_set_destination_utc", lambda connection: seen.append(connection))
+    _code, receipt, _path = populated_payment_run()
+    assert receipt is not None
+    assert len(seen) == 1 and isinstance(seen[0], sa.Connection)
+    assert str(seen[0].engine.url.database).endswith("dest.db")  # the DESTINATION connection, not the source
+
+
 def test_cli_without_a_list_reports_the_census_and_a_candidate_and_is_not_accepted(populated_payment_run, tmp_path):
     code, receipt, path = populated_payment_run()
     assert code == 3 and receipt is not None
