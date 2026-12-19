@@ -78,9 +78,15 @@ _SUPERSEDED_KEYS: Final[Mapping[str, tuple[str, str]]] = {
 # `details`. Value: (source table, destination table) the counts are about.
 MAP_ASSUMPTION_TABLES: Final[Mapping[str, tuple[str, str]]] = {
     "asset_condition": ("public.asset", "mod_assets.assets"),
+    # Payslip lines (design c0-payslip-lines): components the importer re-typed as employer cost; payslips whose v1
+    # net was rounded, whose totals land without lines, or that have no line at all.
+    "pay_component_kind": ("public.salary_component", "mod_payroll.pay_components"),
+    "payslip_line": ("public.salary_slip", "mod_payroll.payroll_calculation_lines"),
 }
 MINT_ASSUMPTION_TABLES: Final[Mapping[str, tuple[str, str]]] = {
     "vehicle_assets": ("public.vehicle", "mod_assets.assets"),
+    # Ruling P2: closed, historical pay assignments made for payslips v1 never assigned (count of entries and people).
+    "pay_assignment_history": ("public.salary_slip", "mod_payroll.employee_pay_assignments"),
 }
 # Mint steps whose `details` are plain counts, not assumptions (explicit, so a new step with `details` that is on
 # neither list is listed at the gate instead of being skipped: review L-1).

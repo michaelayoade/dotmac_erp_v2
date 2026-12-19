@@ -31,8 +31,9 @@ consumes (e2/adapter/retire by rehearsal ruling).
 - residue (0): none
 
 ## public.salary_component -> mod_payroll.pay_components
-- executable: True; mapped: 10; missing: none
-- residue (9): abbr, depends_on_payment_days, display_order, do_not_include_in_total, exempted_from_income_tax, is_active, is_statutory, is_tax_applicable, statistical_component
+- executable: True; mapped: 9; missing: none
+- residue (10): abbr, component_type, depends_on_payment_days, display_order, do_not_include_in_total, exempted_from_income_tax, is_active, is_statutory, is_tax_applicable, statistical_component
+- `kind` is not copied from `component_type`: the `pay_component_kind` map decides it by component (importer-fix PR 4). The employer pension (`PENSION_EMPLOYER`, v1 type DEDUCTION) is an `employer_liability`; a type nobody ruled is a named refusal.
 
 ## public.salary_structure -> mod_payroll.pay_structures
 - executable: True; mapped: 7; missing: none
@@ -61,6 +62,7 @@ consumes (e2/adapter/retire by rehearsal ruling).
 ## public.salary_slip_earning -> mod_payroll.payroll_calculation_lines
 - executable: True; mapped: 6; missing: none
 - residue (6): abbr, additional_amount, default_amount, do_not_include_in_total, statistical_component, year_to_date
+- `calculation_method` is `input` on every line (amounts are copied, never computed). The `payslip_line` map refuses ALL lines of a payslip that is not POSTED or PAID, that sits in a run that is not POSTED, or whose counted lines do not equal its recorded gross and total deduction (the payslip totals still land). Only POSTED and FINALIZED v1 runs migrate. Employer-cost lines carry no account, destination or settlement reference.
 
 ## public.salary_slip_deduction -> mod_payroll.payroll_calculation_lines
 - executable: True; mapped: 6; missing: none

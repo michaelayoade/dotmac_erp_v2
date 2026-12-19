@@ -5,6 +5,11 @@ holder, as in the importer; no public/payroll schema equivalence is assumed.
 Only tenant/currency aggregates and run-level findings leave this diagnostic.
 Employee, slip, component-line identifiers, names and YTD values are never output.
 Unattached source children cannot be tenant-attributed and are outside its scope.
+
+Importer-fix PR 4 (design c0-payslip-lines 3.5): the component kind is the importer's own (``payslip_lines``), the
+v1 exclusion flag counts as preserved when the line lands as an employer cost, a year-to-date gap is reported only for
+a value that is not zero, and each run's slips are cross-checked against the debit total of its v1 journal. YTD is
+read only to be compared with zero: no YTD value is summed or output.
 """
 
 from __future__ import annotations
@@ -16,7 +21,8 @@ from uuid import UUID
 
 import sqlalchemy as sa
 
-from erp_v2.importer.enrolment import _pay_component_kind_by_legacy, _payroll_run_status_by_legacy
+from erp_v2.importer import payslip_lines
+from erp_v2.importer.enrolment import _payroll_run_status_by_legacy
 from erp_v2.importer.payables_reconciliation import _identity, _money, _reflect, _sum
 
 
@@ -78,6 +84,14 @@ def _scope(column, extent):
     return column.in_(values)
 
 
+def _journal_scope(column, identifiers):
+    """The journals a run header names, as the column stores them (native UUID, dashed text or CHAR(32) hex)."""
+
+    if isinstance(column.type, sa.Uuid):
+        return column.in_({value if isinstance(value, UUID) else UUID(str(value)) for value in identifiers})
+    return column.in_({form for value in identifiers for form in (str(value), str(value).replace("-", ""))})
+
+
 def _rows(connection, table, names, money, tenant_column, extent):
     return list(
         connection.execute(
@@ -128,6 +142,7 @@ def reconcile_payroll(
         for name in ("payroll_entry", "salary_slip", "salary_slip_earning", "salary_slip_deduction")
     )
     sc = _reflect(source, "salary_component", source_schema)
+    jl = _reflect(source, "journal_entry_line", source_schema)
     pc = _reflect(destination, "pay_components", "mod_payroll")
     th, tc, tl, obligations = (
         _reflect(destination, name, "mod_payroll")
@@ -148,6 +163,7 @@ def reconcile_payroll(
             "currency_code",
             "status",
             "employee_count",
+            "journal_entry_id",
             *header_money,
         ),
         header_money,
@@ -220,7 +236,6 @@ def reconcile_payroll(
         "tenant_id",
         "id",
     )
-    component_kinds = _pay_component_kind_by_legacy(source, destination)
     # A tenant-filtered parent subquery bounds source children before their join.
     scoped_slips = (
         sa.select(
@@ -234,13 +249,14 @@ def reconcile_payroll(
     source_lines = []
     source_flags = ("statistical_component", "do_not_include_in_total")
     for table, origin in ((se, "earning"), (sd, "deduction")):
-        # Reject approximate YTD storage, but do not retrieve cumulative values.
-        _columns(table, (), ("amount", "year_to_date"))
+        # Reject approximate YTD storage. The cumulative value is read only to learn whether it is zero.
         statement = sa.select(
             scoped_slips.c.organization_id,
             scoped_slips.c.payroll_entry_id,
             *_columns(
-                table, ("line_id", "slip_id", "component_id", "display_order", "amount", *source_flags), ("amount",)
+                table,
+                ("line_id", "slip_id", "component_id", "display_order", "amount", "year_to_date", *source_flags),
+                ("amount", "year_to_date"),
             ),
         ).select_from(scoped_slips.join(table, table.c.slip_id == scoped_slips.c.slip_id))
         source_lines.extend((origin, row) for row in source.execute(statement).mappings())
@@ -262,7 +278,11 @@ def reconcile_payroll(
     groups = defaultdict(lambda: defaultdict(list))
     group_counts = defaultdict(Counter)
     source_by_run = defaultdict(list)
-    status_map = _payroll_run_status_by_legacy(source, destination)
+    status_map = {
+        label: value
+        for label, value in _payroll_run_status_by_legacy(source, destination).items()
+        if isinstance(value, str)  # a refused label (not POSTED) has no expected module status
+    }
 
     def finding(kind, key, field=""):
         findings.append(Finding(kind, key[0], key[1], field))
@@ -374,6 +394,32 @@ def reconcile_payroll(
             if values and None not in values and total is not None and total != _sum(values):
                 finding("source_run_total_mismatch", key, header_field)
 
+    # Ledger cross-check (design 3.5): the gross of all of a run's v1 payslips equals the debit total of the run's v1
+    # journal. A run with no linked journal is reported as such (never as a match), and a journal that cannot be read
+    # or summed is a mismatch, never a pass.
+    linked = {h["journal_entry_id"] for h in headers if h["journal_entry_id"] is not None}
+    journal_debits = defaultdict(list)
+    if linked:
+        debit_statement = sa.select(jl.c.journal_entry_id, *_columns(jl, ("debit_amount",), ("debit_amount",))).where(
+            _journal_scope(jl.c.journal_entry_id, linked)
+        )
+        for line in source.execute(debit_statement).mappings():
+            try:
+                journal_debits[_identity(line["journal_entry_id"])].append(_money(line["debit_amount"]))
+            except ValueError:
+                journal_debits[_identity(line["journal_entry_id"])].append(None)
+    for key, header in source_map.items():
+        if header["journal_entry_id"] is None:
+            finding("run_without_linked_journal", key)
+            continue
+        try:
+            gross_total = _sum([_money(row["gross_pay"]) for row in source_by_run[key]])
+        except ValueError:
+            continue  # an unreadable slip amount is already a finding of its own
+        debits = journal_debits.get(_identity(header["journal_entry_id"]), [])
+        if None in debits or _sum(debits) != gross_total:
+            finding("run_journal_gross_mismatch", key)
+
     seen_source_lines = set()
     for origin, row in source_lines:
         key = run_key(row, "organization_id", "payroll_entry_id")
@@ -382,14 +428,21 @@ def reconcile_payroll(
             raise ValueError("duplicate_scoped_payroll_line_identity")
         seen_source_lines.add(lkey)
         counts[f"source_{origin}_lines"] += 1
-        # The target has no equivalent exclusion flags. Retain the gap rather
-        # than blindly summing legacy children into source slip totals.
-        for flag in source_flags:
-            if row[flag] is not False:
-                finding("source_line_flag_preservation_gap", key, flag)
-        # Every stored snapshot has nowhere to land, including zero/NULL YTD.
-        finding("ytd_preservation_gap", key, origin)
         target = line_map.get(lkey)
+        # v1's exclusion flag has no column of its own in v2: it is preserved when the line lands as an employer cost
+        # (an employer line is outside the staff deductions by its kind). Any other flagged line is a gap.
+        as_employer_cost = target is not None and target["component_kind"] == "employer_liability"
+        for source_flag in source_flags:
+            if row[source_flag] is False or (row[source_flag] is True and as_employer_cost):
+                continue
+            finding("source_line_flag_preservation_gap", key, source_flag)
+        # A stored year-to-date snapshot has nowhere to land: a gap only when not zero (NULL or unreadable counts).
+        try:
+            ytd_is_zero = _money(row["year_to_date"]) == 0
+        except ValueError:
+            ytd_is_zero = False
+        if not ytd_is_zero:
+            finding("ytd_preservation_gap", key, origin)
         value = amount(row, "amount", key, "source_line")
         if target is None:
             finding("missing_target_line", key, origin)
@@ -409,7 +462,9 @@ def reconcile_payroll(
         if target_component is None:
             finding("missing_target_component_evidence", key, origin)
         if source_component is not None:
-            expected_kind = component_kinds.get(str(source_component["component_type"]))
+            expected_kind = payslip_lines.component_kind(
+                source_component["component_code"], source_component["component_type"]
+            )
             if expected_kind is None:
                 finding("unmapped_source_component_kind", key, origin)
             for field, expected in (

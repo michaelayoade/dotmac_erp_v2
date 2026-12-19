@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from erp_v2.importer import payroll_reconciliation as module
 
 T1, T2, OUTSIDE = (UUID(int=n) for n in (1, 2, 3))
-RUN, SLIP, EARNING, DEDUCTION, COMPONENT = (UUID(int=n) for n in (11, 12, 13, 14, 15))
+RUN, SLIP, EARNING, DEDUCTION, COMPONENT, JOURNAL = (UUID(int=n) for n in (11, 12, 13, 14, 15, 17))
 
 
 @pytest.fixture
@@ -40,6 +40,7 @@ def databases():
                 ("currency_code", text),
                 ("status", text),
                 ("employee_count", sa.Integer),
+                ("journal_entry_id", uuid),
                 ("total_gross_pay", text),
                 ("total_deductions", text),
                 ("total_net_pay", text),
@@ -68,6 +69,7 @@ def databases():
             "payroll",
             source,
         )
+        table("journal_entry_line", [("journal_entry_id", uuid), ("debit_amount", text)], "payroll", source)
         table(
             "salary_component",
             [
@@ -168,7 +170,7 @@ def databases():
     target_engine.dispose()
 
 
-def seed(db, tenant=T1, *, paid="0", ytd="999999999999999999999999.123456789"):
+def seed(db, tenant=T1, *, paid="0", ytd="999999999999999999999999.123456789", journal=True):
     source, target, tables = db
     source.execute(
         tables["payroll_entry"]
@@ -182,6 +184,7 @@ def seed(db, tenant=T1, *, paid="0", ytd="999999999999999999999999.123456789"):
             currency_code="NGN",
             status="POSTED",
             employee_count=1,
+            journal_entry_id=JOURNAL if journal else None,
             total_gross_pay="10.0001",
             total_deductions="2.0001",
             total_net_pay="8",
@@ -207,6 +210,9 @@ def seed(db, tenant=T1, *, paid="0", ytd="999999999999999999999999.123456789"):
             tax_identification_number="PRIVATE_TAX",
         )
     )
+    if journal:  # the run's v1 journal: debits equal the gross of its payslips
+        source.execute(tables["journal_entry_line"].insert().values(journal_entry_id=JOURNAL, debit_amount="6.0001"))
+        source.execute(tables["journal_entry_line"].insert().values(journal_entry_id=JOURNAL, debit_amount="4"))
     target.execute(
         tables["payroll_runs"]
         .insert()
@@ -471,7 +477,6 @@ def test_select_only_no_private_columns_and_no_transaction_control(databases):
                     "employee_name",
                     "bank_account_number",
                     "tax_identification_number",
-                    "year_to_date",
                 )
             )
     finally:
@@ -608,3 +613,115 @@ def test_information_lines_are_excluded_and_employer_lines_sum_separately(databa
     result = report(databases)
     assert "extra_target_line" in kinds(result)
     assert "target_line_total_mismatch" not in kinds(result)
+
+
+# --- importer-fix PR 4 (design c0-payslip-lines 3.5) ---------------------------------------------------------------
+
+
+def _clean_pair(databases):
+    seed(databases, ytd="0.00")
+    return report(databases)
+
+
+def test_a_matching_pair_with_zero_ytd_and_a_matching_journal_raises_only_the_by_design_findings(databases):
+    result = _clean_pair(databases)
+    assert kinds(result) == {"historical_obligation_evidence_unknown", "missing_target_liability_evidence"}
+    assert dict(result.counts).get("ytd_preservation_gap", 0) == 0
+
+
+def test_a_ytd_gap_is_reported_only_for_a_value_that_is_not_zero(databases):
+    seed(databases, ytd="0")
+    source, _, tables = databases
+    assert "ytd_preservation_gap" not in kinds(report(databases))
+    source.execute(tables["salary_slip_earning"].update().values(year_to_date="0.01"))
+    result = report(databases)
+    assert dict(result.counts)["ytd_preservation_gap"] == 1  # the earning line only
+    source.execute(tables["salary_slip_deduction"].update().values(year_to_date=None))  # unknown is not zero
+    assert dict(report(databases).counts)["ytd_preservation_gap"] == 2
+    assert "0.01" not in repr(asdict(result))  # the value itself never leaves
+
+
+def _make_deduction_the_employer_pension(databases, *, as_kind):
+    source, target, tables = databases
+    source.execute(
+        tables["salary_component"]
+        .update()
+        .where(tables["salary_component"].c.component_id == UUID(int=16))
+        .values(component_code="PENSION_EMPLOYER")
+    )
+    target.execute(
+        tables["pay_components"]
+        .update()
+        .where(tables["pay_components"].c.id == UUID(int=16))
+        .values(component_code="PENSION_EMPLOYER", kind=as_kind)
+    )
+    target.execute(
+        tables["payroll_calculation_lines"]
+        .update()
+        .where(tables["payroll_calculation_lines"].c.id == DEDUCTION)
+        .values(component_code="PENSION_EMPLOYER", component_kind=as_kind)
+    )
+    source.execute(
+        tables["salary_slip_deduction"].update().values(statistical_component=True, do_not_include_in_total=True)
+    )
+
+
+def test_the_exclusion_flag_is_preserved_when_the_line_lands_as_an_employer_cost(databases):
+    seed(databases, ytd="0")
+    _make_deduction_the_employer_pension(databases, as_kind="employer_liability")
+    result = report(databases)
+    assert "source_line_flag_preservation_gap" not in kinds(result)
+    assert "line_field_mismatch" not in kinds(result) and "component_field_mismatch" not in kinds(result)
+
+
+def test_a_flagged_line_that_lands_as_a_staff_deduction_is_still_a_gap_and_the_wrong_kind_is_named(databases):
+    seed(databases, ytd="0")
+    _make_deduction_the_employer_pension(
+        databases, as_kind="deduction"
+    )  # the old behaviour: employer cost as a deduction
+    result = report(databases)
+    gaps = {f.field for f in result.findings if f.kind == "source_line_flag_preservation_gap"}
+    assert gaps == {"statistical_component", "do_not_include_in_total"}
+    assert {"line_field_mismatch", "component_field_mismatch"} <= kinds(result)  # the kind must be employer_liability
+
+
+def test_one_changed_amount_one_missing_line_and_one_wrong_kind_are_each_reported(databases):
+    seed(databases, ytd="0")
+    _, target, tables = databases
+    lines = tables["payroll_calculation_lines"]
+    target.execute(lines.update().where(lines.c.id == EARNING).values(amount="9"))
+    target.execute(lines.update().where(lines.c.id == DEDUCTION).values(component_kind="information"))
+    result = report(databases)
+    assert {"line_amount_mismatch", "line_field_mismatch"} <= kinds(result)
+    target.execute(lines.delete().where(lines.c.id == DEDUCTION))
+    assert "missing_target_line" in kinds(report(databases))
+
+
+def test_the_gross_of_a_run_is_checked_against_its_v1_journal(databases):
+    seed(databases, ytd="0")
+    source, _, tables = databases
+    assert "run_journal_gross_mismatch" not in kinds(report(databases))
+    source.execute(
+        tables["journal_entry_line"]
+        .update()
+        .where(tables["journal_entry_line"].c.debit_amount == "4")
+        .values(debit_amount="3")
+    )
+    assert "run_journal_gross_mismatch" in kinds(report(databases))
+    source.execute(tables["journal_entry_line"].delete())  # a linked journal with no lines is a mismatch, never a pass
+    assert "run_journal_gross_mismatch" in kinds(report(databases))
+
+
+def test_a_run_with_no_linked_journal_is_reported_as_such(databases):
+    seed(databases, ytd="0", journal=False)
+    result = report(databases)
+    assert "run_without_linked_journal" in kinds(result)
+    assert "run_journal_gross_mismatch" not in kinds(result)
+
+
+def test_a_source_run_that_v2_does_not_migrate_has_no_expected_status(databases):
+    seed(databases, ytd="0")
+    source, _, tables = databases
+    source.execute(tables["payroll_entry"].update().values(status="DRAFT"))
+    result = report(databases)
+    assert "unmapped_source_run_status" in kinds(result)

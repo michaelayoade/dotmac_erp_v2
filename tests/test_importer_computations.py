@@ -28,33 +28,44 @@ def _conn(ddl: tuple[str, ...]):
 
 _PAYROLL_SRC = (
     "CREATE TABLE public.salary_component (component_id TEXT, organization_id TEXT, abbr TEXT, "
-    "depends_on_payment_days INTEGER)",
-    "INSERT INTO public.salary_component VALUES ('c-basic','t1','BASIC',0)",
-    "INSERT INTO public.salary_component VALUES ('c-pension','t1','PENSION',0)",
-    "INSERT INTO public.salary_component VALUES ('c-employer','t1','EMP_PEN',0)",
+    "depends_on_payment_days INTEGER, component_code TEXT, component_type TEXT, is_statutory INTEGER)",
+    "INSERT INTO public.salary_component VALUES ('c-basic','t1','BASIC',0,'BASIC','EARNING',0)",
+    "INSERT INTO public.salary_component VALUES ('c-meal','t1','MEAL',0,'MEAL','EARNING',0)",
+    "INSERT INTO public.salary_component VALUES ('c-paye','t1','PAYE',0,'PAYE','DEDUCTION',1)",
+    "INSERT INTO public.salary_component VALUES ('c-employer','t1','EMP_PEN',0,'PENSION_EMPLOYER','DEDUCTION',0)",
     "CREATE TABLE public.salary_structure (structure_id TEXT, organization_id TEXT, created_at TEXT)",
     "INSERT INTO public.salary_structure VALUES ('st1','t1','2025-01-01')",
     "CREATE TABLE public.salary_structure_earning (earning_id TEXT, structure_id TEXT, component_id TEXT, "
     "amount REAL, amount_based_on_formula INTEGER, formula TEXT, condition TEXT, display_order INTEGER)",
     "INSERT INTO public.salary_structure_earning VALUES ('e1','st1','c-basic',1000,0,NULL,NULL,1)",
-    "INSERT INTO public.salary_structure_earning VALUES ('e2','st1','c-pension',NULL,1,'BASIC * 0.08',NULL,2)",
-    "INSERT INTO public.salary_structure_earning VALUES ('e3','st1','c-pension',NULL,1,'BASIC - 5',NULL,3)",
+    "INSERT INTO public.salary_structure_earning VALUES ('e2','st1','c-meal',NULL,1,'BASIC * 0.08',NULL,2)",
+    "INSERT INTO public.salary_structure_earning VALUES ('e3','st1','c-meal',NULL,1,'BASIC - 5',NULL,3)",
     "CREATE TABLE public.salary_structure_deduction (deduction_id TEXT, structure_id TEXT, component_id TEXT, "
     "amount REAL, amount_based_on_formula INTEGER, formula TEXT, condition TEXT, display_order INTEGER)",
-    "CREATE TABLE public.salary_slip (slip_id TEXT, employee_id TEXT, structure_id TEXT, start_date TEXT, "
-    "payment_days REAL, total_working_days REAL)",
-    "INSERT INTO public.salary_slip VALUES ('s1','emp1','st1','2026-01-05',20,22)",
-    "INSERT INTO public.salary_slip VALUES ('s2','empX','st1','2026-01-05',22,22)",
-    "CREATE TABLE public.salary_slip_earning (line_id TEXT, slip_id TEXT, component_id TEXT, amount REAL)",
-    "INSERT INTO public.salary_slip_earning VALUES ('l1','s1','c-basic',1000)",
-    "INSERT INTO public.salary_slip_earning VALUES ('l2','s1','c-employer',80)",
-    "CREATE TABLE public.salary_slip_deduction (line_id TEXT, slip_id TEXT, component_id TEXT, amount REAL)",
+    "INSERT INTO public.salary_structure_deduction VALUES ('d1','st1','c-paye',0,0,NULL,NULL,10)",
+    "CREATE TABLE public.payroll_entry (entry_id TEXT, status TEXT)",
+    "INSERT INTO public.payroll_entry VALUES ('r1','POSTED')",
+    "CREATE TABLE public.salary_slip (slip_id TEXT, organization_id TEXT, employee_id TEXT, structure_id TEXT, "
+    "payroll_entry_id TEXT, status TEXT, start_date TEXT, end_date TEXT, payment_days REAL, "
+    "total_working_days REAL, gross_pay REAL, total_deduction REAL, net_pay REAL)",
+    "INSERT INTO public.salary_slip VALUES ('s1','t1','emp1','st1','r1','POSTED','2026-01-01','2026-01-31',"
+    "20,22,1000,0,1000)",
+    "INSERT INTO public.salary_slip VALUES ('s2','t1','empX','st1','r1','POSTED','2026-01-01','2026-01-31',"
+    "22,22,500,0,500)",
+    "CREATE TABLE public.salary_slip_earning (line_id TEXT, slip_id TEXT, component_id TEXT, amount REAL, "
+    "display_order INTEGER, statistical_component INTEGER, do_not_include_in_total INTEGER)",
+    "INSERT INTO public.salary_slip_earning VALUES ('l1','s1','c-basic',1000,1,0,0)",
+    "INSERT INTO public.salary_slip_earning VALUES ('l3','s2','c-basic',500,1,0,0)",
+    "CREATE TABLE public.salary_slip_deduction (line_id TEXT, slip_id TEXT, component_id TEXT, amount REAL, "
+    "display_order INTEGER, statistical_component INTEGER, do_not_include_in_total INTEGER)",
+    "INSERT INTO public.salary_slip_deduction VALUES ('l2','s1','c-employer',80,10,1,1)",
 )
 
 _PAYROLL_DST = (
     "CREATE TABLE mod_payroll.pay_components (id TEXT, component_code TEXT, name TEXT, kind TEXT)",
     "INSERT INTO mod_payroll.pay_components VALUES ('c-basic','BASIC','Basic','earning')",
-    "INSERT INTO mod_payroll.pay_components VALUES ('c-employer','EMP_PEN','Employer pension','employer_liability')",
+    "INSERT INTO mod_payroll.pay_components VALUES ('c-employer','PENSION_EMPLOYER','Employer pension',"
+    "'employer_liability')",
     "CREATE TABLE mod_payroll.pay_structure_revisions (id TEXT, structure_id TEXT, version INTEGER)",
     "INSERT INTO mod_payroll.pay_structure_revisions VALUES ('rev1','st1',1)",
     "CREATE TABLE mod_payroll.employee_pay_assignments (id TEXT, employee_ref TEXT, revision_id TEXT, "
@@ -76,14 +87,26 @@ def test_payroll_computation_maps() -> None:
     assert conversions["e2"]["calculation_method"] == "percentage"
     assert conversions["e2"]["rate"] == Decimal("0.08")
     assert "e3" not in conversions  # unconvertible -> exception downstream
+    # F-3: the PAYE rule has no formula and would read as fixed at 0.00, but v1 computes PAYE in code: a named refusal
+    assert conversions["d1"] == {"_refusal": "pay_rule_statutory_not_convertible"}
 
-    assert maps.get("payroll_line_method") == {"l1": {"calculation_method": "fixed"}}
+    # every line lands as `input`, whatever the structure rule says (there is none for the employer pension)
+    assert maps.get("payslip_line") == {
+        "l1": {"calculation_method": "input"},
+        "l2": {"calculation_method": "input"},
+        "l3": {"calculation_method": "input"},
+    }
+    assert maps.assumptions()["payslip_line"] == {
+        "payslip_net_rounded": 0,
+        "payslip_totals_kept_lines_refused": 0,
+        "payslip_without_source_lines": 0,
+    }
 
     calculations = maps.get("payroll_calculation")
     assert set(calculations) == {"s1"}  # s2 has no assignment -> no entry
     assert calculations["s1"]["assignment_id"] == "as1"
     assert calculations["s1"]["proration_factor"] == Decimal(20) / Decimal(22)
-    assert calculations["s1"]["employer_liability_amount"] == Decimal(80)
+    assert calculations["s1"]["employer_liability_amount"] == Decimal(80)  # an employer line, not a deduction
 
     bases = run_mint_step("pay_rule_bases", src, dst, CTX)
     assert bases.created == 1
