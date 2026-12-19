@@ -242,6 +242,16 @@ def test_the_basis_lands_every_claim_draft_with_its_facts_and_names_every_refusa
     }
 
 
+def test_an_expired_claim_refused_for_its_amount_is_not_counted_as_landed() -> None:
+    engine = _source()
+    with engine.begin() as src:
+        src.execute(sa.text("UPDATE expense_claim SET total_claimed_amount = 0 WHERE claim_id = 'c-exp'"))
+    with engine.connect() as src:
+        mapping, counts = claims.claim_status_basis(src)
+    assert mapping["c-exp"]["_refusal"] == "claim_amount_outside_limits"
+    assert counts["claim_expired_as_cancelled"] == 0
+
+
 def test_what_hangs_on_a_claim_is_refused_as_not_landed() -> None:
     with _source().connect() as src:
         landed = claims.claim_landed(src)

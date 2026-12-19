@@ -1,4 +1,5 @@
-"""Journal types (design c0-status-words 7.2): v1 can write seven journal types, v2 holds five.
+"""Journal types (design c0-status-words 7.2): v1 has nine journal types; v2 holds the first five as they are
+(STANDARD, ADJUSTMENT, CLOSING, OPENING, REVERSAL).
 
 RECURRING lands as STANDARD and REVALUATION as ADJUSTMENT: the amounts do not change, and each is counted by name so
 the receipt and the gate show how many journals were re-typed. INTERCOMPANY and CONSOLIDATION have no v2 kind and are

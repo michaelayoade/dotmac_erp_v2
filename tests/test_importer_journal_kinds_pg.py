@@ -1,5 +1,5 @@
 # ruff: noqa: F811
-"""Review M10 on real PostgreSQL: a journal of each of v1's seven types goes through landing and posting.
+"""Review M10 on real PostgreSQL: a journal of each of v1's nine types goes through landing and posting.
 
 RECURRING lands STANDARD and REVALUATION lands ADJUSTMENT (both counted by name); INTERCOMPANY and CONSOLIDATION are
 refused by name, and so are their lines and ledger lines. Hosted CI only (ERP_TEST_POSTGRES_URL)."""
@@ -26,10 +26,23 @@ from test_migration_ledger_pg import world
 
 from erp_v2.importer import journal_kinds
 
-WORDS = ("STANDARD", "ADJUSTMENT", "RECURRING", "REVALUATION", "INTERCOMPANY", "CONSOLIDATION")
+WORDS = (
+    "STANDARD",
+    "ADJUSTMENT",
+    "CLOSING",
+    "OPENING",
+    "REVERSAL",
+    "RECURRING",
+    "REVALUATION",
+    "INTERCOMPANY",
+    "CONSOLIDATION",
+)
 EXPECTED_KIND = {
     "STANDARD": "STANDARD",
     "ADJUSTMENT": "ADJUSTMENT",
+    "CLOSING": "CLOSING",
+    "OPENING": "OPENING",
+    "REVERSAL": "REVERSAL",
     "RECURRING": "STANDARD",
     "REVALUATION": "ADJUSTMENT",
 }
@@ -56,20 +69,20 @@ def test_all_the_v1_journal_words_land_as_ruled_or_are_refused_by_name(engine, l
     seen = {t: (r.read, r.written, sorted({e.reason for e in r.exceptions})) for t, r in by_table.items()}
     # the lines and the ledger lines of a refused journal are refused too (each by its own named reason), never landed
     assert seen["mod_accounting.journal_lines"] == (
-        12,
-        8,
+        18,
+        14,
         ["foreign key parent absent in destination mod_accounting.journal_entries (fk_journal_lines_tenant_journal)"],
     )
     assert seen["mod_accounting.posted_ledger_lines"] == (
-        12,
-        8,
+        18,
+        14,
         ["no journal_number_by_entry lookup entry field 'journal_number' for journal_id value"],
     )
     assert refused == {
         "INTERCOMPANY": "transform_queue:journal_entry_kind_unmapped",
         "CONSOLIDATION": "transform_queue:journal_entry_kind_unmapped",
     }
-    assert headers.written == 4
+    assert headers.written == 7
     with Session(engine) as db:
         kinds = dict(
             db.execute(
@@ -78,13 +91,13 @@ def test_all_the_v1_journal_words_land_as_ruled_or_are_refused_by_name(engine, l
             ).all()
         )
     assert kinds == {f"JE-{word}": kind for word, kind in EXPECTED_KIND.items()}
-    # posted through the module's own trigger: the four that landed are POSTED, with their lines
+    # posted through the module's own trigger: the seven that landed are POSTED, with their lines
     with Session(engine) as db:
         posted = db.execute(
             sa.text("SELECT status, count(*) FROM mod_accounting.journal_entries WHERE tenant_id = :t GROUP BY status"),
             {"t": env.tenant_id},
         ).all()
-    assert [tuple(r) for r in posted] == [("POSTED", 4)]
+    assert [tuple(r) for r in posted] == [("POSTED", 7)]
     assert all(not outcome.exceptions for outcome in transitions)
     with engine.connect() as source:
         source.exec_driver_sql("SET search_path TO gl, public")

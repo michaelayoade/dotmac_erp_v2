@@ -235,7 +235,7 @@ def decisions(source: sa.Connection) -> dict[Any, tuple[ClaimDecision, Mapping[s
             if refusal is None and _key(row["claim_id"]) in bad_lines:
                 refusal = REASON_LINE_AMOUNT_LIMITS
             if refusal is not None:
-                decision = ClaimDecision(refusal=refusal, count=decision.count)
+                decision = ClaimDecision(refusal=refusal)  # refused, so it adds to no landed count
         out[_key(row["claim_id"])] = (decision, row)
     return out
 
