@@ -519,3 +519,48 @@ Dest6 (same snapshot, image `sha-41173a3`):
   (200 tenant host / 400 unknown), sessions 0.
 - HR ask is now only the four surviving department names;
   finance ask only payroll `2040` (evidence pack on hosts).
+
+## Per-table census and the allowed-rejections gate (importer fixes 2/4)
+
+Rulings: per-table counts in the receipt are required before a production F2 (register v3223, 2026-12-17); the
+approved list and its gate were approved with "Go: build the three PRs" (register v3250).
+
+`execute` receipts carry `table_census`, `rejection_gate`, `accepted` and `census_error`; every exception carries
+`landed` and `destination_table`. Counts, table names, stable reason codes and key digests only; never a row value.
+
+- **`table_census`.** One entry per (source table, destination table) pair that ran, one per spec that was skipped
+  (`non_executable`, `unsupplied_run_constants` or `parent_not_imported`, with its snapshot row count and
+  `reason_code` `spec_skipped:<reason>`), and one per snapshot table with no spec (`unpaired_tables`). CHECK 1 per
+  pair: `source_rows = imported + sum(excluded) + distinct refused rows` (`source_rows` is its own `count(*)` before
+  the first row is read; `excluded` = sub_origin, history_cutoff, straddle, unbalanced_unit). CHECK 2 per destination
+  table: `rows after = rows before + imported + minted` (counted by separate queries; mint steps report their own
+  per-table rows). `proven` is true only on an apply where every check holds, no count was unreadable and no
+  non-empty table is ambiguous. A dry run is never proven.
+- **Unpaired tables.** An empty table, and the technical tables in `census.TECHNICAL_TABLES` (`alembic_version`), need
+  nothing. Every other non-empty table that no spec reads is dispositioned `table_not_imported:named` (its legacy name
+  points at a module that has no pairing yet) or `table_not_imported:unnamed`, and becomes a count-only gate family: it
+  needs an entry with a ruling (`all_source_rows`, count = the table's rows), exactly like a refused family.
+  So `accepted` can be true only when every unread table with data has a ruling, and can be true once they have.
+  A declared source missing from the extract (`missing_sources`, code `source_missing`) and every mint step that was
+  refused, has blockers or deliberately excluded Sub-origin rows (`mint_steps`; codes `mint_refused`, `mint_blocked`,
+  `mint_excluded_sub_origin` plus `:<step>`) are gate families too.
+- **Allowed rejections.** `--allowed-rejections FILE --allowed-rejections-sha256 SHA` (both or neither; the go quotes
+  the sha). JSON `{version: 1, mode, snapshot_sha256, candidate_revision, history_cutoff, excluded: [...], families:
+  [...]}`. A family is `{source_table, destination_table, column ("*" = any), code, rule, count, keys_sha256,
+  ruling}`; the ruling must read `register v<number> ...`. Rule `exact`: distinct row count and sha256 of the sorted
+  keys must equal the entry. Rule `all_source_rows`: for a policy refusal, the count must equal every source row of the
+  table; for a count-only family (skipped spec, unread table, missing source, mint step) the count must equal the
+  entry (no digest). `excluded` lists, per pair, the non-zero excluded counts by kind, and `history_cutoff` the run's
+  cutoff: both must equal the run. Anything unlisted is allowed 0. The list is checked against the manifest and the
+  run mode BEFORE any write. It lives in the run packet, never in the repository.
+- **`accepted`** = census `proven` and gate `passed` and `ledger_complete` and no unreadable source and a complete
+  Sub-origin check. Without a list it is false. `complete` and `ledger_complete` keep their meaning.
+- **Exit codes.** With a list on an `--apply` run: **0** accepted, **4** gate failed (`rejection_gate.violations`),
+  **5** gate passed but not accepted (census unproven, ledger incomplete, Sub-origin incomplete, unreadable source,
+  census error). Otherwise exit 3 keeps its old meaning ("incomplete"), which a run with real refusals always has: the
+  packet must read the receipt's `accepted`, never infer it from the exit code.
+- **A census failure never loses the receipt.** Anything that fails after the commit is named in `census_error`, the
+  census is unproven and `accepted` is false.
+- Every run writes `<receipt>.allowed-rejections.candidate.json` (mode 600, rulings blank, so it cannot be used as is)
+  for review. Production sequence: final extract into a scratch database first, compare with the last approved list,
+  approve differences and the list's sha256, then the real apply must match exactly.

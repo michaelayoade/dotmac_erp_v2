@@ -70,6 +70,9 @@ class MintResult:
     refused: str | None = None
     excluded_sub_origin: int = 0  # Sub-tagged legacy rows deliberately not minted (M11 pending)
     details: dict[str, int] = field(default_factory=dict)  # named counts (never values)
+    # Census (PR 2): rows this step inserted, by destination table name exactly as `_insert` was given it. A refused or
+    # failed step rolled back its savepoint, so it carries none.
+    tables: dict[str, int] = field(default_factory=dict)
 
 
 def _norm(value: Any) -> Any:
@@ -84,9 +87,35 @@ def _slug(value: object) -> str:
     return re.sub(r"[^a-z0-9]+", "-", str(value or "").lower()).strip("-")[:80].rstrip("-")
 
 
+_TALLY_KEY: Final = "erp_v2_mint_inserted"
+
+# Every table a mint step inserts into (the literal first argument of each `_insert` call below; a test keeps this
+# list equal to the source). The census counts the destination before and after the run, so it needs them up front.
+MINT_TARGET_TABLES: Final[tuple[str, ...]] = (
+    "domain_setting_history",
+    "domain_settings",
+    "mod_banking.bank_institutions",
+    "mod_documents.document_libraries",
+    "mod_documents.document_type_versions",
+    "mod_payroll.pay_rule_bases",
+    "mod_payroll.pay_structure_revisions",
+    "mod_procurement.sourcing_event_lines",
+    "mod_sales.leads",
+    "mod_sales.pipeline_stages",
+    "mod_sales.pipelines",
+    "mod_tax.tax_authorities",
+    "mod_tax.tax_rule_bands",
+    "mod_tax.tax_rules",
+    "payee_bank_instructions",
+    "tenants",
+)
+
+
 def _insert(dest: sa.Connection, table: str, rows: Sequence[Mapping[str, Any]]) -> None:
     if not rows:
         return
+    tally = dest.info.setdefault(_TALLY_KEY, {})
+    tally[table] = tally.get(table, 0) + len(rows)
     columns = list(rows[0])
     sql = sa.text(
         f"INSERT INTO {table} ({', '.join(columns)}) VALUES ({', '.join(f':{c}' for c in columns)})"  # noqa: S608
@@ -1124,8 +1153,16 @@ def run_mint_step(name: str, source: sa.Connection, dest: sa.Connection, ctx: Mi
         # Savepoint-isolated: a DB error must not leave the caller's
         # transaction aborted for every later spec (found live at
         # Gate 4 - a caught mint error poisoned the whole apply run).
-        with dest.begin_nested():
-            return step(source, dest, ctx)
+        outer_tally = dest.info.pop(_TALLY_KEY, None)  # a step is tallied alone; the caller's tally is restored below
+        try:
+            with dest.begin_nested():
+                result = step(source, dest, ctx)
+            result.tables = dict(sorted(dest.info.get(_TALLY_KEY, {}).items()))
+            return result
+        finally:
+            dest.info.pop(_TALLY_KEY, None)
+            if outer_tally is not None:
+                dest.info[_TALLY_KEY] = outer_tally
     except MintRefusal as exc:
         return MintResult(name, refused=str(exc))
     except sa.exc.SQLAlchemyError as exc:
@@ -1141,6 +1178,7 @@ def mint_all(source: sa.Connection, dest: sa.Connection, ctx: MintContext) -> tu
 __all__ = [
     "MAP_MINTS",
     "MINT_STEPS",
+    "MINT_TARGET_TABLES",
     "MintContext",
     "MintRefusal",
     "MintResult",

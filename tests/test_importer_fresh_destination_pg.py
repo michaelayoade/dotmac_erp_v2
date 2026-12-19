@@ -309,6 +309,10 @@ def test_fresh_apply_lands_the_chart_then_the_fallback_line(engine, legacy_facto
     assert code in (0, 3), code
     data = json.loads(receipt.read_text())
     assert not data["exceptions"], [(e["source_table"], e["reason"]) for e in data["exceptions"]]
+    # Census (importer fixes 2/4) on the real destination: both arithmetic checks hold for every table this apply wrote.
+    failures = data["table_census"]["failures"]
+    assert failures["check1_unbalanced"] == [] and failures["check2_unbalanced"] == [], failures
+    assert data["census_error"] is None and data["table_census"]["mode"] == "apply"
     validation = data["transforms"]["fallback_validation"]
     assert validation == {"pre_write": "legacy_projection", "post_chart": "destination", "trial": None}
     assert _scalar(engine, "SELECT count(*) FROM mod_accounting.accounts WHERE id = :a", a=UUID(fallback).hex) == 1
