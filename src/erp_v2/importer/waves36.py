@@ -477,7 +477,7 @@ WAVE3_PAIRINGS: Final[tuple[Pairing, ...]] = (
     Pairing(
         "mod_procurement.purchase_requisitions",
         "public.purchase_requisition",
-        renames={"requested_on": "requisition_date"},
+        renames={"requested_on": "requisition_date", "created_by_ref": "created_by_user_id"},
         fk_rewrites={"urgency": "requisition_urgency_by_legacy"},
         lookups={"status": (draft_first.REQUISITIONS.basis_map, "id", "status")},
         note="legacy requisition has no organization column: tenant comes from the run extent; status/urgency are "
@@ -715,7 +715,6 @@ WAVE3_PAIRINGS: Final[tuple[Pairing, ...]] = (
         "public.asset_disposal",
         renames={
             "method": "disposal_type",
-            "requested_on": "disposal_date",
             "requested_by_id": "created_by_user_id",
             "reason": "disposal_reason",
             "approved_by_id": "approved_by_user_id",
@@ -727,6 +726,7 @@ WAVE3_PAIRINGS: Final[tuple[Pairing, ...]] = (
         lookups={
             "status": (disposals.MAP_NAME, "id", "status"),
             "disposed_on": (disposals.MAP_NAME, "id", "disposed_on"),
+            "requested_on": (disposals.MAP_NAME, "id", "requested_on"),
         },
         note="design c0-status-words 6: a v1 disposal exists before it is approved and only approval retires the "
         "asset, so approved -> completed with the date of disposal, not approved -> requested with NO date of disposal "

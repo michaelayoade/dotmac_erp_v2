@@ -15,6 +15,7 @@ every row (the old constant) would show an unapproved disposal as done while the
 from __future__ import annotations
 
 from collections import defaultdict
+from datetime import date, datetime
 from typing import Any, Final
 
 import sqlalchemy as sa
@@ -23,6 +24,22 @@ MAP_NAME: Final = "asset_disposal_basis"
 REASON_APPROVAL: Final = "disposal_approval_incomplete"
 REASON_REASON: Final = "disposal_reason_missing"
 REASON_DUPLICATE: Final = "disposal_open_request_duplicate"
+REASON_REQUEST_DATE: Final = "disposal_request_date_missing"
+
+
+def _day(value: Any) -> date | None:
+    """The calendar date of a v1 timestamp or date (text read as ISO 8601); None when there is none."""
+
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if isinstance(value, str):
+        try:
+            return datetime.fromisoformat(value).date() if len(value) > 10 else date.fromisoformat(value)
+        except ValueError:
+            return None
+    return None
 
 
 def _key(value: Any) -> Any:
@@ -34,8 +51,8 @@ def basis(source: sa.Connection) -> dict[Any, dict[str, Any]]:
 
     rows = source.execute(
         sa.text(
-            "SELECT disposal_id, asset_id, disposal_date, approved_by_user_id, approved_at, disposal_reason "
-            "FROM asset_disposal"
+            "SELECT disposal_id, asset_id, disposal_date, approved_by_user_id, approved_at, disposal_reason, "
+            "created_at FROM asset_disposal"
         )
     ).mappings()
     out: dict[Any, dict[str, Any]] = {}
@@ -48,10 +65,16 @@ def basis(source: sa.Connection) -> dict[Any, dict[str, Any]]:
             out[key] = {"_refusal": REASON_REASON}
         elif (approver is None) != (moment is None):
             out[key] = {"_refusal": REASON_APPROVAL}
+        elif _day(row["created_at"]) is None:
+            out[key] = {"_refusal": REASON_REQUEST_DATE}  # requested_on is NOT NULL and v1 recorded no request date
         elif approver is not None:
-            out[key] = {"status": "completed", "disposed_on": row["disposal_date"]}
+            out[key] = {
+                "status": "completed",
+                "disposed_on": row["disposal_date"],
+                "requested_on": _day(row["created_at"]),
+            }
         else:
-            out[key] = {"status": "requested", "disposed_on": None}
+            out[key] = {"status": "requested", "disposed_on": None, "requested_on": _day(row["created_at"])}
             open_by_asset[_key(row["asset_id"])].append(key)
     for keys in open_by_asset.values():
         if len(keys) > 1:

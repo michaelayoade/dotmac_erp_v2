@@ -105,8 +105,8 @@ MAINTENANCE = [
 # (v1 status, v1 urgency, landed status, landed urgency); None = refused
 REQUISITIONS_ROWS = [
     ("DRAFT", "NORMAL", "draft", "normal"),
-    ("SUBMITTED", "URGENT", "submitted", "urgent"),
-    ("BUDGET_VERIFIED", "NORMAL", "budget_verified", "normal"),
+    ("SUBMITTED", "URGENT", None, None),  # waiting for approval needs Starter's submit step: a named refusal
+    ("BUDGET_VERIFIED", "NORMAL", None, None),
     ("APPROVED", "EMERGENCY", "approved", "emergency"),
     ("REJECTED", "NORMAL", "rejected", "normal"),
     ("CANCELLED", "NORMAL", "cancelled", "normal"),
@@ -301,6 +301,8 @@ def test_requisitions_land_with_mapped_status_and_urgency(landed_world) -> None:
     assert landed_world["landed"]["requisitions"] == expected
     reasons = _reasons(landed_world["reports"][REQUISITIONS])
     assert reasons == {
+        str(_uid(300, 1)): "transform_queue:requisition_submit_step_unavailable",
+        str(_uid(300, 2)): "transform_queue:requisition_submit_step_unavailable",
         str(_uid(300, 6)): "transform_queue:purchase_requisition_status_unmapped",
         str(_uid(300, 7)): "transform_queue:purchase_requisition_urgency_unmapped",
     }
@@ -335,6 +337,7 @@ def test_the_census_balances_the_real_landings_against_independent_counts(landed
     assert section["failures"]["check1_unbalanced"] == [] and section["proven"] is True
     by_destination = {e["destination_table"]: e for e in section["entries"]}
     assert by_destination[REQUISITIONS]["refused"] == {
+        "transform_queue:requisition_submit_step_unavailable": 2,
         "transform_queue:purchase_requisition_status_unmapped": 1,
         "transform_queue:purchase_requisition_urgency_unmapped": 1,
     }

@@ -123,6 +123,8 @@ def test_every_v1_label_is_mapped_or_a_named_refusal(name) -> None:
         entry = built[label]
         if label in mapped:
             assert entry == sm.STATUS_MAP_SPECS[name][1][label]
+        elif name == "requisition_status_by_legacy" and label in sm.REQUISITION_SUBMIT_STEP_WORDS:
+            assert entry == {sm.REFUSAL_KEY: sm.REQUISITION_SUBMIT_STEP}  # its own name (review M5)
         else:
             assert entry == {sm.REFUSAL_KEY: reason}
     # NULL and any unlisted label are refused by name, never passed through
@@ -140,7 +142,8 @@ def test_ruled_out_labels() -> None:
     assert _labels("applicant_status_by_legacy")[1] == {"SELECTED", "OFFER_ACCEPTED"}
     assert _labels("interview_status_by_legacy")[1] == {"IN_PROGRESS"}
     assert _labels("offer_status_by_legacy")[1] == {"PENDING_APPROVAL", "APPROVED"}
-    assert _labels("requisition_status_by_legacy")[1] == {"CONVERTED"}
+    # SUBMITTED and BUDGET_VERIFIED wait for approval: they need Starter's submit step (review M5)
+    assert _labels("requisition_status_by_legacy")[1] == {"CONVERTED", "SUBMITTED", "BUDGET_VERIFIED"}
     # e2_0042 widens ck_hr_cases_severity (ruling M1): MODERATE is mapped, never rewritten to minor or major
     assert _labels("case_severity_by_legacy")[1] == set()
     assert sm.CASE_SEVERITY_MAPPED["MODERATE"] == "moderate"

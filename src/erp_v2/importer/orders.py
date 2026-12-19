@@ -7,7 +7,13 @@ the word out from goods receipts, and there are none). Nothing here guesses a wo
 Until Starter procurement 0.1.0a2 lets an order name an outside source (design B-4: ck_purchase_orders_source_required
 needs a requisition or an evaluation, which no v1 order has), EVERY order is refused by name,
 ``order_outside_source_unavailable``, after the word and the lines have been judged. ``OUTSIDE_SOURCE_AVAILABLE`` is
-the one switch that release turns (importer PR 5); it is False here, and no unreleased Starter code is used.
+the switch that release turns (importer PR 5); it is False here, and no unreleased Starter code is used.
+
+The switch alone is NOT enough to land every word (review M6). An order that has passed submission (pending approval,
+approved, partly or fully received, closed) would be landed by one direct update, with no submit step, no fingerprint
+and no approval time, and procurement then refuses to approve or receive it. Those words stay refused by name,
+``order_submit_step_unavailable``, until the importer runs Starter's submit step (a second switch,
+``SUBMIT_STEP_AVAILABLE``, turned with that step). Only draft and cancelled orders can land with the source alone.
 """
 
 from __future__ import annotations
@@ -19,12 +25,16 @@ from typing import Any, Final
 import sqlalchemy as sa
 
 OUTSIDE_SOURCE_AVAILABLE: Final = False
+SUBMIT_STEP_AVAILABLE: Final = False
 
 REASON_SUPERSEDED: Final = "order_superseded_no_v2_state"
 REASON_UNKNOWN: Final = "order_status_unknown"
 REASON_RECEIPT_MISMATCH: Final = "order_receipt_mismatch"
 REASON_SOURCE: Final = "order_outside_source_unavailable"
 REASON_LINES_UNREADABLE: Final = "order_line_quantity_invalid"
+REASON_SUBMIT_STEP: Final = "order_submit_step_unavailable"
+# v2 words that need the submit step behind them (fingerprint, approval time)
+_NEEDS_SUBMIT_STEP: Final = frozenset({"pending_approval", "approved", "partially_received", "received", "closed"})
 
 _SAME_WORD: Final[Mapping[str, str]] = {
     "DRAFT": "draft",
@@ -47,11 +57,16 @@ def _quantity(value: Any) -> Decimal:
 
 
 def decide(
-    status: Any, lines: list[tuple[Any, Any]], *, outside_source: bool | None = None
+    status: Any,
+    lines: list[tuple[Any, Any]],
+    *,
+    outside_source: bool | None = None,
+    submit_step: bool | None = None,
 ) -> tuple[str | None, str | None]:
     """(v2 word, None) or (None, named refusal) for one order; ``lines`` is (quantity ordered, quantity received)."""
 
     available = OUTSIDE_SOURCE_AVAILABLE if outside_source is None else outside_source
+    stepped = SUBMIT_STEP_AVAILABLE if submit_step is None else submit_step
     if status in _SAME_WORD:
         final: str | None = _SAME_WORD[status]
     elif status == "SUPERSEDED":
@@ -71,7 +86,11 @@ def decide(
         final = _RECEIVED_WORDS[status]
     else:
         return None, REASON_UNKNOWN
-    return (final, None) if available else (None, REASON_SOURCE)
+    if not available:
+        return None, REASON_SOURCE
+    if final in _NEEDS_SUBMIT_STEP and not stepped:
+        return None, REASON_SUBMIT_STEP
+    return final, None
 
 
 def decisions(source: sa.Connection) -> dict[Any, tuple[str | None, str | None]]:
@@ -90,4 +109,4 @@ def _key(value: Any) -> Any:
     return value.hex if hasattr(value, "hex") and not isinstance(value, bytes | str) else value
 
 
-__all__ = ["OUTSIDE_SOURCE_AVAILABLE", "decide", "decisions"]
+__all__ = ["OUTSIDE_SOURCE_AVAILABLE", "SUBMIT_STEP_AVAILABLE", "decide", "decisions"]

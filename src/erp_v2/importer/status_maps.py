@@ -117,15 +117,17 @@ CASE_SEVERITY_REFUSED: Final[tuple[str, ...]] = ()
 # --- procurement, fleet, attendance (section 1.3) -----------------------------------------------------------------
 
 # v1 RequisitionStatus -> procurement_requisition_status. CONVERTED is refused: v2 `sourced` is not the same fact.
+# SUBMITTED and BUDGET_VERIFIED are refused by name until the importer runs Starter's submit step: a requisition landed
+# there has no content digest, so procurement then refuses its budget step, approval and rejection (review M5).
 REQUISITION_STATUS_MAPPED: Final[Mapping[str, str]] = {
     "DRAFT": "draft",
-    "SUBMITTED": "submitted",
-    "BUDGET_VERIFIED": "budget_verified",
     "APPROVED": "approved",
     "REJECTED": "rejected",
     "CANCELLED": "cancelled",
 }
-REQUISITION_STATUS_REFUSED: Final = ("CONVERTED",)
+REQUISITION_SUBMIT_STEP: Final = "requisition_submit_step_unavailable"
+REQUISITION_SUBMIT_STEP_WORDS: Final = ("SUBMITTED", "BUDGET_VERIFIED")
+REQUISITION_STATUS_REFUSED: Final = ("CONVERTED", *REQUISITION_SUBMIT_STEP_WORDS)
 
 # v1 RFQStatus -> sourcing_events.status (procurement_sourcing_status): the same words, lower case (design 5).
 RFQ_STATUS_MAPPED: Final[Mapping[str, str]] = {
@@ -523,6 +525,9 @@ def status_map(name: str) -> dict[Any, Any]:
 
     reason, mapped, refused = STATUS_MAP_SPECS[name]
     result = build_map(reason, mapped, refused, null_ok=name in NULL_PASSES)
+    if name == "requisition_status_by_legacy":
+        for word in REQUISITION_SUBMIT_STEP_WORDS:  # waiting for approval needs the submit step: its own name
+            result[word] = {REFUSAL_KEY: REQUISITION_SUBMIT_STEP}
     if name == "evaluation_status_by_legacy":
         for word in EVALUATION_NOT_FINISHED_WORDS:  # a v1 evaluation that is not finished has its own name
             result[word] = {REFUSAL_KEY: EVALUATION_NOT_FINISHED}

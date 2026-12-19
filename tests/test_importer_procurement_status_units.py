@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import date
+
 import pytest
 import sqlalchemy as sa
 
@@ -90,7 +92,14 @@ def _source() -> sa.Engine:
     src = sa.create_engine("sqlite://")
     with src.begin() as c:
         c.execute(sa.text("CREATE TABLE purchase_requisition (requisition_id TEXT, status TEXT)"))
-        for key, status in (("r-draft", "DRAFT"), ("r-appr", "APPROVED"), ("r-conv", "CONVERTED"), ("r-odd", "odd")):
+        for key, status in (
+            ("r-draft", "DRAFT"),
+            ("r-appr", "APPROVED"),
+            ("r-conv", "CONVERTED"),
+            ("r-odd", "odd"),
+            ("r-sub", "SUBMITTED"),
+            ("r-bud", "BUDGET_VERIFIED"),
+        ):
             c.execute(sa.text("INSERT INTO purchase_requisition VALUES (:k, :s)"), {"k": key, "s": status})
         c.execute(sa.text("CREATE TABLE purchase_order (po_id TEXT, status TEXT)"))
         c.execute(
@@ -108,6 +117,9 @@ def test_a_requisition_lands_draft_with_its_final_word_and_a_refusal_has_a_name(
     assert basis["r-appr"] == {"status": "draft", "final": "approved"}
     assert basis["r-conv"] == {REFUSAL: "purchase_requisition_status_unmapped"}
     assert basis["r-odd"] == {REFUSAL: "purchase_requisition_status_unmapped"}
+    # waiting for approval needs Starter's submit step (review M5): a name of its own, and its lines say not landed
+    assert basis["r-sub"] == basis["r-bud"] == {REFUSAL: "requisition_submit_step_unavailable"}
+    assert landed["r-sub"] == {REFUSAL: "requisition_not_landed"}
     assert landed["r-appr"] == "r-appr"
     assert landed["r-conv"] == {REFUSAL: "requisition_not_landed"}
     assert final == {"r-draft": "draft", "r-appr": "approved"}  # a refused document is never walked
@@ -135,7 +147,7 @@ def test_a_requisition_lands_draft_with_its_final_word_and_a_refusal_has_a_name(
     ],
 )
 def test_the_order_words_of_design_4_1(status, lines, expected) -> None:
-    assert orders.decide(status, lines, outside_source=True) == expected
+    assert orders.decide(status, lines, outside_source=True, submit_step=True) == expected
 
 
 def test_every_order_is_refused_by_name_until_the_outside_source_exists() -> None:
@@ -156,8 +168,25 @@ def test_every_order_is_refused_by_name_until_the_outside_source_exists() -> Non
     assert landed == {"o1": {REFUSAL: "order_not_landed"}, "o2": {REFUSAL: "order_not_landed"}}
 
 
-def test_with_the_source_released_an_order_lands_draft_and_walks(monkeypatch) -> None:
+def test_the_source_switch_alone_never_lands_an_order_that_passed_submission(monkeypatch) -> None:
+    """Review M6: the outside source alone must not land an order that passed submission by one direct update."""
+
     monkeypatch.setattr(orders, "OUTSIDE_SOURCE_AVAILABLE", True)
+    assert orders.SUBMIT_STEP_AVAILABLE is False
+    for status in ("PENDING_APPROVAL", "APPROVED", "CLOSED"):
+        assert orders.decide(status, []) == (None, "order_submit_step_unavailable"), status
+    assert orders.decide("RECEIVED", [("5", "5")]) == (None, "order_submit_step_unavailable")
+    assert orders.decide("PARTIALLY_RECEIVED", [("5", "2")]) == (None, "order_submit_step_unavailable")
+    assert orders.decide("DRAFT", []) == ("draft", None)
+    assert orders.decide("CANCELLED", []) == ("cancelled", None)
+    # a word v2 cannot hold, or lines that disagree, still keep their own names
+    assert orders.decide("RECEIVED", [("5", "1")]) == (None, "order_receipt_mismatch")
+    assert orders.decide("SUPERSEDED", []) == (None, "order_superseded_no_v2_state")
+
+
+def test_with_both_switches_an_order_lands_draft_and_walks(monkeypatch) -> None:
+    monkeypatch.setattr(orders, "OUTSIDE_SOURCE_AVAILABLE", True)
+    monkeypatch.setattr(orders, "SUBMIT_STEP_AVAILABLE", True)
     with _source().connect() as src:
         src.execute(sa.text("INSERT INTO purchase_order VALUES ('o1', 'APPROVED'), ('o2', 'CLOSED')"))
         assert draft_first.final_statuses(src, draft_first.ORDERS) == {"o1": "approved", "o2": "closed"}
@@ -170,15 +199,20 @@ def _disposal_source(rows) -> sa.Engine:
         c.execute(
             sa.text(
                 "CREATE TABLE asset_disposal (disposal_id TEXT, asset_id TEXT, disposal_date TEXT, "
-                "approved_by_user_id TEXT, approved_at TEXT, disposal_reason TEXT)"
+                "approved_by_user_id TEXT, approved_at TEXT, disposal_reason TEXT, created_at TEXT)"
             )
         )
         for row in rows:
             c.execute(
-                sa.text("INSERT INTO asset_disposal VALUES (:a, :b, :c, :d, :e, :f)"),
-                dict(zip("abcdef", row, strict=True)),
+                sa.text("INSERT INTO asset_disposal VALUES (:a, :b, :c, :d, :e, :f, :g)"),
+                dict(zip("abcdefg", (*row, "2026-02-27T10:00:00") if len(row) == 6 else row, strict=True)),
             )
     return src
+
+
+def test_a_disposal_with_no_request_date_is_refused_by_name() -> None:
+    with _disposal_source([("d1", "a1", "2026-03-04", None, None, "worn out", None)]).connect() as src:
+        assert disposals.basis(src) == {"d1": {REFUSAL: "disposal_request_date_missing"}}
 
 
 def test_a_disposal_is_completed_only_when_v1_approved_it() -> None:
@@ -196,8 +230,10 @@ def test_a_disposal_is_completed_only_when_v1_approved_it() -> None:
     ]
     with _disposal_source(rows).connect() as src:
         basis = disposals.basis(src)
-    assert basis["d-done"] == {"status": "completed", "disposed_on": "2026-03-04"}
-    assert basis["d-req"] == {"status": "requested", "disposed_on": None}  # no date of disposal
+    # the request was made on created_at (review M7), not on the day of disposal
+    feb = date(2026, 2, 27)
+    assert basis["d-done"] == {"status": "completed", "disposed_on": "2026-03-04", "requested_on": feb}
+    assert basis["d-req"] == {"status": "requested", "disposed_on": None, "requested_on": feb}  # no date of disposal
     assert basis["d-half"] == {REFUSAL: "disposal_approval_incomplete"}
     assert basis["d-half2"] == {REFUSAL: "disposal_approval_incomplete"}
     assert basis["d-blank"] == {REFUSAL: "disposal_reason_missing"}
@@ -205,7 +241,7 @@ def test_a_disposal_is_completed_only_when_v1_approved_it() -> None:
     # two open requests for one asset: both refused (choosing one would be a guess)
     assert basis["d-dup1"] == basis["d-dup2"] == {REFUSAL: "disposal_open_request_duplicate"}
     # a completed disposal does not make a request a duplicate
-    assert basis["d-one-open-one-done"] == {"status": "requested", "disposed_on": None}
+    assert basis["d-one-open-one-done"] == {"status": "requested", "disposed_on": None, "requested_on": feb}
     assert basis["d-done-too"]["status"] == "completed"
 
 
@@ -263,12 +299,17 @@ def test_the_pairings_read_the_basis_maps_and_every_map_has_a_builder() -> None:
     assert by["mod_procurement.bid_evaluations"].fk_rewrites["status"] == "evaluation_status_by_legacy"
     # the creator of an order is v1's own creator, not the import account
     assert by["mod_procurement.purchase_orders"].column_map["created_by_ref"] == "created_by_user_id"
+    # a requisition's creator is v1's creator too, not the import account (review M8)
+    assert by["mod_procurement.purchase_requisitions"].column_map["created_by_ref"] == "created_by_user_id"
+    assert "created_by_ref" not in by["mod_procurement.purchase_requisitions"].run_supplied
     disposal = by["mod_assets.asset_disposals"]
     assert disposal.constants == {} and "disposed_on" not in disposal.column_map
     assert disposal.lookups == {
         "status": ("asset_disposal_basis", "id", "status"),
         "disposed_on": ("asset_disposal_basis", "id", "disposed_on"),
+        "requested_on": ("asset_disposal_basis", "id", "requested_on"),
     }
+    assert "requested_on" not in disposal.column_map
     assert disposal.fk_rewrites == {"method": "asset_disposal_method_by_legacy"}
     assert not unbuilt_maps(tuple(by.values()))
     assert {f.basis_map for f in draft_first.FAMILIES.values()} <= MAP_BUILDERS.keys()

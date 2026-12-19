@@ -57,7 +57,7 @@ SOURCES = {
     "asset_disposal": (
         "disposal_id uuid, asset_id uuid, disposal_date date, disposal_type text, disposal_reason text, "
         "buyer_reference text, authorization_reference text, journal_entry_id uuid, "
-        "created_by_user_id uuid, approved_by_user_id uuid, approved_at timestamptz"
+        "created_by_user_id uuid, approved_by_user_id uuid, approved_at timestamptz, created_at timestamptz"
     ),
 }
 RUN = {"created_by_ref": "importer", "invited_by_ref": "importer"}
@@ -125,8 +125,11 @@ def _drop(engine, schema, dest):
 def test_requisitions_land_draft_with_their_lines_then_move_to_their_words(engine) -> None:
     schema = f"proc_{uuid4().hex[:12]}"
     tenant = _setup(engine, schema)
-    ids = {n: uuid4() for n in ("draft", "approved", "cancelled", "converted", "odd")}
+    ids = {n: uuid4() for n in ("draft", "approved", "cancelled", "converted", "odd", "submitted", "budget")}
+    creator = uuid4()
     status = {
+        "submitted": "SUBMITTED",
+        "budget": "BUDGET_VERIFIED",
         "draft": "DRAFT",
         "approved": "APPROVED",
         "cancelled": "CANCELLED",
@@ -140,7 +143,7 @@ def test_requisitions_land_draft_with_their_lines_then_move_to_their_words(engin
                     f"INSERT INTO {schema}.purchase_requisition VALUES (:i, :n, '2026-02-03', :r, :s, 'NORMAL', NULL, "
                     "100, 'NGN', :r)"
                 ),
-                {"i": key, "n": f"REQ-{n}", "r": uuid4(), "s": status[n]},
+                {"i": key, "n": f"REQ-{n}", "r": creator, "s": status[n]},
             )
             for line in (1, 2):
                 c.execute(
@@ -156,10 +159,18 @@ def test_requisitions_land_draft_with_their_lines_then_move_to_their_words(engin
         assert {by_key[e.source_key]: e.reason for e in reports[REQ].exceptions} == {
             "converted": "transform_queue:purchase_requisition_status_unmapped",
             "odd": "transform_queue:purchase_requisition_status_unmapped",
+            # waiting for approval needs Starter's submit step (review M5)
+            "submitted": "transform_queue:requisition_submit_step_unavailable",
+            "budget": "transform_queue:requisition_submit_step_unavailable",
         }
         assert reports[REQ_LINES].written == 6  # the lines of the three requisitions that landed
         assert {e.reason for e in reports[REQ_LINES].exceptions} == {"transform_queue:requisition_not_landed"}
-        assert reports[REQ_LINES].refused == 4
+        assert reports[REQ_LINES].refused == 8
+        # the creator is v1's creator, not the import account (review M8)
+        creators = set(
+            dest.execute(sa.text(f"SELECT created_by_ref FROM {REQ} WHERE tenant_id = :t"), {"t": tenant}).scalars()
+        )
+        assert creators == {str(creator)}
         assert outcome.exceptions == []
         states = dict(
             dest.execute(
@@ -280,7 +291,7 @@ def test_a_disposal_is_completed_only_when_v1_approved_it(engine) -> None:
             c.execute(
                 sa.text(
                     f"INSERT INTO {schema}.asset_disposal "
-                    "VALUES (:i, :a, '2026-03-04', :k, :r, NULL, NULL, NULL, :u, :b, :m)"
+                    "VALUES (:i, :a, '2026-03-04', :k, :r, NULL, NULL, NULL, :u, :b, :m, '2026-02-27 10:00+00')"
                 ),
                 {
                     "i": key,
@@ -311,14 +322,53 @@ def test_a_disposal_is_completed_only_when_v1_approved_it(engine) -> None:
             r[0]: r[1:]
             for r in dest.execute(
                 sa.text(
-                    f"SELECT d.reason, d.status, d.method, d.disposed_on FROM {DISPOSALS} d WHERE d.tenant_id = :t"
+                    f"SELECT d.reason, d.status, d.method, d.disposed_on, d.requested_on FROM {DISPOSALS} d "
+                    "WHERE d.tenant_id = :t"
                 ),
                 {"t": tenant},
             )
         }
         assert rows == {
-            "worn out": ("completed", "scrap", date(2026, 3, 4)),
-            "stolen": ("requested", "insurance", None),
+            "worn out": ("completed", "scrap", date(2026, 3, 4), date(2026, 2, 27)),
+            "stolen": ("requested", "insurance", None, date(2026, 2, 27)),
         }
+    finally:
+        _drop(engine, schema, dest)
+
+
+def test_a_requisition_update_the_database_skips_is_named_walk_incomplete(engine) -> None:
+    schema = f"proc_{uuid4().hex[:12]}"
+    tenant = _setup(engine, schema)
+    ids = {n: uuid4() for n in ("skip", "fine")}
+    with engine.begin() as c:
+        for n, key in ids.items():
+            c.execute(
+                sa.text(
+                    f"INSERT INTO {schema}.purchase_requisition VALUES (:i, :n, '2026-02-03', :r, 'APPROVED', "
+                    "'NORMAL', NULL, 100, 'NGN', :r)"
+                ),
+                {"i": key, "n": f"REQ-{n}", "r": uuid4()},
+            )
+    specs = _specs(schema, {REQ})
+    dest, _reports, _ = _run(engine, schema, tenant, specs, (REQ,), ())
+    try:
+        dest.exec_driver_sql(
+            "CREATE FUNCTION pg_temp.skip_one() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+            "IF OLD.requisition_number = 'REQ-skip' THEN RETURN NULL; END IF; RETURN NEW; END $$"
+        )
+        dest.exec_driver_sql(
+            f"CREATE TRIGGER a_skip_one BEFORE UPDATE ON {REQ} FOR EACH ROW EXECUTE FUNCTION pg_temp.skip_one()"
+        )
+        with engine.connect() as src:
+            src.exec_driver_sql(f"SET LOCAL search_path TO {schema}, public")
+            (outcome,) = run_transitions(src, dest, (specs[REQ],))
+        assert [(e.source_key, e.reason) for e in outcome.exceptions] == [(str(ids["skip"]), "walk_incomplete")]
+        assert outcome.walk_incomplete == 1
+        words = dict(
+            dest.execute(
+                sa.text(f"SELECT requisition_number, status FROM {REQ} WHERE tenant_id = :t"), {"t": tenant}
+            ).all()
+        )
+        assert words == {"REQ-skip": "draft", "REQ-fine": "approved"}
     finally:
         _drop(engine, schema, dest)
