@@ -616,29 +616,51 @@ WAVE3_PAIRINGS: Final[tuple[Pairing, ...]] = (
             "code": "asset_number",
             "state": "status",
             "acquired_on": "acquisition_date",
-            "tag": "barcode",
         },
         fk_rewrites={"state": "asset_state_by_legacy"},
         lookups={
             "kind": ("asset_kind", "id", "kind"),
             "condition": ("asset_condition", "id", "condition"),
+            "serial_number": ("asset_register_basis", "id", "serial_number"),
+            "tag": ("asset_register_basis", "id", "tag"),
         },
         note="kind from the legacy category_code; state through the closed asset_state_by_legacy map; condition "
         "from the latest assignment condition evidence (enum-exact values only). v1 records no condition: without "
         "evidence it is ASSUMED (ruling M2: 'good', and 'damaged' for FAULTY) and the receipt counts the assumption "
-        "(census assumptions, a gate family). Valuation columns are finance-owned (asset books), not "
-        "asset-registry data",
+        "(census assumptions, a gate family). Asset register WITHOUT values (importer fix 7): serial number and tag "
+        "(v1 barcode) come from the asset_register_basis map (a blank lands as absent; one that two landing assets "
+        "share is withheld from both and counted; a blank code or name is a named refusal). Cost, depreciation, "
+        "book value and every other valuation column are finance-owned (asset books, from Finance's signed list): "
+        "they are not landed, are counted per asset as waiting for that list, and no book, event or journal is "
+        "created. An asset without a book can never be depreciated (the run reads books only)",
     ),
     Pairing(
         "mod_assets.asset_assignments",
         "public.asset_assignment",
-        renames={"custodian_id": "employee_id", "starts_on": "issued_on"},
-        fk_rewrites={"custodian_id": "employee_party"},
+        renames={
+            "custodian_id": "employee_id",
+            "starts_on": "issued_on",
+            "expected_return_on": "expected_return_date",
+            "preceding_assignment_id": "transfer_from_assignment_id",
+        },
+        fk_rewrites={
+            "custodian_id": "employee_party",
+            "status": "asset_assignment_status_by_legacy",
+            "condition_on_issue": "asset_condition_by_legacy",
+            "condition_on_return": "asset_condition_by_legacy",
+        },
+        lookups={"ended_on": ("asset_assignment_basis", "id", "ended_on")},
+        deferred=("preceding_assignment_id",),
         soft_parents={"custodian_id": "parties"},
-        note="custodian rewritten through the employee->party map; importer small fixes 7: a custodian who never "
-        "landed as a party is a named refusal of that assignment row (soft parent: custodian_id has no foreign key "
-        "in v2 and is NOT NULL, so the row cannot land without one); the asset itself is a separate row and still "
-        "lands, without that holding",
+        note="custodian rewritten through the employee->party map; importer fix 7: status (ISSUED active, RETURNED "
+        "returned, TRANSFERRED transferred, LOST lost) and both conditions are closed maps (unknown, lower-case and "
+        "NULL status words are named refusals; a NULL condition passes); ended_on is v1's returned_on through the "
+        "asset_assignment_basis map, which refuses by name an asset with two active assignments and an active "
+        "assignment that has an end date, and counts closed assignments with no end date (v1 sets none for a "
+        "transfer); the predecessor link (a transfer) is set after all assignments landed (deferred). Importer small "
+        "fixes 7: a custodian who never landed as a party is a named refusal of that assignment row (soft parent: "
+        "custodian_id has no foreign key in v2 and is NOT NULL, so the row cannot land without one); the asset itself "
+        "is a separate row and still lands, without that holding",
     ),
     Pairing(
         "mod_assets.asset_disposals",
@@ -686,16 +708,14 @@ WAVE3_PAIRINGS: Final[tuple[Pairing, ...]] = (
     Pairing(
         "mod_finance.depreciation_runs",
         "public.depreciation_run",
-        renames={
-            "run_ref": "run_number",
-            "period_ref": "fiscal_period_id",
-            "calculated_at": "calculation_completed_at",
-        },
-        lookups={
-            "through_date": ("fiscal_period", "period_ref", "end_date"),
-            "currency_code": ("tenant_currency", "tenant_id", "currency_code"),
-        },
-        note="currency from the legacy organisation functional currency via the tenant_currency enrolment map",
+        source_row_refusal=SourceRowRefusal(
+            source_key="run_id",
+            reason="depreciation_run_not_migrated",
+        ),
+        note="v1 depreciation runs are evidence in the source snapshot, never destination rows: v2 computes runs "
+        "from enrolled asset books, the lines of a v1 run do not land, and the agreed figures replace them "
+        "(c0-asset-stock-design 3.5). Every source row is a named refusal, whatever its status. No status map "
+        "belongs here: a landed run would show an asset count and a total with no lines behind it.",
     ),
     Pairing(
         "mod_finance.depreciation_lines",

@@ -188,7 +188,7 @@ def _assignment(n: int, employee: str, **overrides):
         asset_id=_id(0xA0 + n),
         employee_id=employee,
         issued_on="2026-01-01",
-        status="active",
+        status="ISSUED",
         created_at="2026-01-02 09:00:00",
         updated_at="2026-01-02 09:00:00",
     )

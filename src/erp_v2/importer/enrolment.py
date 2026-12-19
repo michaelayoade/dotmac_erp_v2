@@ -40,7 +40,7 @@ from typing import Any, Final
 
 import sqlalchemy as sa
 
-from erp_v2.importer import legacy_quotes, payslip_lines, project_tasks, status_maps
+from erp_v2.importer import asset_register, legacy_quotes, payslip_lines, project_tasks, status_maps
 from erp_v2.importer.minting import (
     MAP_MINTS,
     VEHICLE_ASSET_SOURCE_PREFIX,
@@ -216,6 +216,39 @@ def _asset_event_state_by_legacy(source: sa.Connection, dest: sa.Connection) -> 
 
 def _asset_event_type_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
     return status_maps.status_map("asset_event_type_by_legacy")
+
+
+def _asset_assignment_status_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map("asset_assignment_status_by_legacy")
+
+
+def _asset_condition_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
+    return status_maps.status_map("asset_condition_by_legacy")
+
+
+def asset_register_basis(source: sa.Connection) -> tuple[dict[Any, dict[str, Any]], dict[str, int]]:
+    """Per v1 asset: the serial number and tag it lands with, or a named refusal (asset register, no values).
+
+    A blank code or name is refused by name; a serial or tag that two landing assets share is withheld from both and
+    counted; the v1 value columns are counted as waiting for Finance's signed list (``asset_register.py``). Counts of
+    assets only, never a figure, a serial or a name."""
+
+    return asset_register.asset_basis(source)
+
+
+def asset_assignment_basis(source: sa.Connection) -> tuple[dict[Any, dict[str, Any]], dict[str, int]]:
+    """Per v1 asset assignment: the end date it lands with, or a named refusal (two active assignments for one asset,
+    an active assignment with an end date). Closed assignments with no end date are counted."""
+
+    return asset_register.assignment_basis(source)
+
+
+def _asset_register_basis(source: sa.Connection, dest: sa.Connection) -> dict[Any, dict[str, Any]]:
+    return asset_register_basis(source)[0]
+
+
+def _asset_assignment_basis(source: sa.Connection, dest: sa.Connection) -> dict[Any, dict[str, Any]]:
+    return asset_assignment_basis(source)[0]
 
 
 def _project_status_by_legacy(source: sa.Connection, dest: sa.Connection) -> dict[Any, Any]:
@@ -698,11 +731,6 @@ def _journal_number_by_entry(source: sa.Connection, dest: sa.Connection) -> dict
         sa.text("SELECT id AS key, number AS journal_number FROM mod_accounting.journal_entries")
     ).mappings()
     return _lookup(rows, "journal_number_by_entry", ("journal_number",))
-
-
-def _fiscal_period(source: sa.Connection, dest: sa.Connection) -> dict[Any, dict[str, Any]]:
-    rows = dest.execute(sa.text("SELECT id AS key, end_date AS end_date FROM mod_accounting.fiscal_periods")).mappings()
-    return _lookup(rows, "fiscal_period", ("end_date",))
 
 
 def _inventory_item(source: sa.Connection, dest: sa.Connection) -> dict[Any, dict[str, Any]]:
@@ -1266,13 +1294,6 @@ def _quote_tax_rate(source: sa.Connection, dest: sa.Connection) -> dict[Any, dic
     return mapping
 
 
-def _tenant_currency(source: sa.Connection, dest: sa.Connection) -> dict[Any, dict[str, Any]]:
-    rows = source.execute(
-        sa.text("SELECT organization_id AS key, functional_currency_code AS currency_code FROM organization")
-    ).mappings()
-    return _lookup(rows, "tenant_currency", ("currency_code",))
-
-
 # Ruling M2: v1 never recorded a condition, so an asset without evidence is registered as Starter's own default
 # (`AssetCreate.condition` is GOOD), and the 16 that v1 marks faulty as damaged. The counts go to the receipt.
 ASSET_CONDITION_ASSUMED_GOOD: Final = "asset_condition_assumed_good"
@@ -1429,6 +1450,10 @@ MAP_BUILDERS: Final[Mapping[str, Any]] = {
     "agreement_family": _agreement_family,
     "approval_request_policy": _approval_request_policy,
     "asset_condition": _asset_condition,
+    "asset_assignment_basis": _asset_assignment_basis,
+    "asset_assignment_status_by_legacy": _asset_assignment_status_by_legacy,
+    "asset_condition_by_legacy": _asset_condition_by_legacy,
+    "asset_register_basis": _asset_register_basis,
     "asset_event_state_by_legacy": _asset_event_state_by_legacy,
     "asset_event_type_by_legacy": _asset_event_type_by_legacy,
     "asset_state_by_legacy": _asset_state_by_legacy,
@@ -1482,7 +1507,6 @@ MAP_BUILDERS: Final[Mapping[str, Any]] = {
     "expense_evaluation_batch": _expense_evaluation_batch,
     "journal_line": _journal_line,
     "journal_number_by_entry": _journal_number_by_entry,
-    "fiscal_period": _fiscal_period,
     "inventory_item": _inventory_item,
     "lot_status": _lot_status,
     "pay_component": _pay_component,
@@ -1506,7 +1530,6 @@ MAP_BUILDERS: Final[Mapping[str, Any]] = {
     "supplier_invoice_transforms": _transform_map_needs_run_inputs,
     "supplier_payment_schedule": _supplier_payment_schedule,
     "tax_authority_by_level": _tax_authority_by_level,
-    "tenant_currency": _tenant_currency,
     "user_label": _user_label,
     "user_party": _user_party,
     "vehicle_asset": _vehicle_asset,
@@ -1518,6 +1541,8 @@ MAP_BUILDERS: Final[Mapping[str, Any]] = {
 # the census and the gate (``census.MAP_ASSUMPTION_TABLES`` names the tables each is about). ``asset_condition`` has its
 # own branch in ``EnrolmentMaps.get``.
 COUNTED_MAP_BUILDERS: Final[Mapping[str, Any]] = {
+    "asset_assignment_basis": lambda source, dest: asset_assignment_basis(source),
+    "asset_register_basis": lambda source, dest: asset_register_basis(source),
     "pay_component_kind": lambda source, dest: pay_component_kind_basis(source),
     "payslip_line": lambda source, dest: payslip_line_basis(source),
     "project_task_basis": lambda source, dest: project_task_basis(source),
@@ -1737,6 +1762,8 @@ __all__ = [
     "EnrolmentMaps",
     "MapConflict",
     "account_posting_receipt",
+    "asset_assignment_basis",
+    "asset_register_basis",
     "destination_dependencies",
     "pay_component_kind_basis",
     "payslip_line_basis",

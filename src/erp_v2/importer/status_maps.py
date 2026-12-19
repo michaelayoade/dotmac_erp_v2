@@ -170,6 +170,26 @@ ASSET_STATE_MAPPED: Final[Mapping[str, str]] = {
 # any other label (for example a maintenance status carried by a maintenance event) is a named refusal.
 ASSET_EVENT_STATE_MAPPED: Final[Mapping[str, str]] = ASSET_STATE_MAPPED
 
+# v1 hr.AssignmentStatus -> mod_assets.asset_assignments.status (ck_asset_assignments_status). ISSUED is the one current
+# holder (v1 refuses a second ISSUED row for an asset in its service); the other three are closed assignments. The
+# v1 words are the enum NAMES (upper case): a lower-case or unknown word is a named refusal.
+ASSET_ASSIGNMENT_STATUS_MAPPED: Final[Mapping[str, str]] = {
+    "ISSUED": "active",
+    "RETURNED": "returned",
+    "TRANSFERRED": "transferred",
+    "LOST": "lost",
+}
+
+# v1 hr.AssetCondition -> the Starter dotmac-assets AssetCondition (ck_asset_assignments_issue_condition and
+# ck_asset_assignments_return_condition). Both columns are optional, so NULL passes through.
+ASSET_CONDITION_MAPPED: Final[Mapping[str, str]] = {
+    "NEW": "new",
+    "GOOD": "good",
+    "FAIR": "fair",
+    "POOR": "poor",
+    "DAMAGED": "damaged",
+}
+
 # v1 AssetLifecycleEvent.event_type -> the Starter dotmac-assets event names (service.py). OWNERSHIP_CHANGED has no
 # exact v2 name and keeps its v1 label; the free-form maintenance label (<entity>_<from>_TO_<to>) is not listed, so it
 # is refused by name.
@@ -323,7 +343,7 @@ ACTIVE_RETIRED_MAPPED: Final[Mapping[Any, str]] = {True: "active", False: "retir
 PAY_CATALOGUE_ACTIVE_MAPPED: Final[Mapping[Any, str]] = {True: "active", False: "retired", None: "retired"}
 
 # Maps whose NULL is not an error (see ASSET_EVENT_STATE_MAPPED).
-NULL_PASSES: Final = frozenset({"asset_event_state_by_legacy"})
+NULL_PASSES: Final = frozenset({"asset_event_state_by_legacy", "asset_condition_by_legacy"})
 
 # map name (as declared in a pairing's fk_rewrites) -> (refusal reason, mapped labels, ruled-out labels)
 STATUS_MAP_SPECS: Final[Mapping[str, tuple[str, Mapping[Any, str], tuple[Any, ...]]]] = {
@@ -351,6 +371,12 @@ STATUS_MAP_SPECS: Final[Mapping[str, tuple[str, Mapping[Any, str], tuple[Any, ..
     "asset_state_by_legacy": ("asset_state_unmapped", ASSET_STATE_MAPPED, ()),
     "asset_event_state_by_legacy": ("asset_lifecycle_event_state_unmapped", ASSET_EVENT_STATE_MAPPED, ()),
     "asset_event_type_by_legacy": ("asset_lifecycle_event_type_unmapped", ASSET_EVENT_TYPE_MAPPED, ()),
+    "asset_assignment_status_by_legacy": (
+        "asset_assignment_status_unmapped",
+        ASSET_ASSIGNMENT_STATUS_MAPPED,
+        (),
+    ),
+    "asset_condition_by_legacy": ("asset_assignment_condition_unmapped", ASSET_CONDITION_MAPPED, ()),
     "project_status_by_legacy": ("project_status_unmapped", PROJECT_STATUS_MAPPED, ()),
     "project_priority_by_legacy": ("project_priority_unmapped", PROJECT_PRIORITY_MAPPED, ()),
     "task_status_by_legacy": ("project_task_status_unmapped", TASK_STATUS_MAPPED, ()),
