@@ -22,12 +22,37 @@ from erp_v2.importer.waves36 import ALL_WAVE_PAIRINGS, build_specs
 
 # Every label of the v1 enums, as read from dotmac_erp at 7f45538b (app/models/finance/core_org/project.py,
 # app/models/support/ticket.py, app/models/inventory/item.py).
+FORM_FIELD_TYPES = {
+    "TEXT",
+    "LONG_TEXT",
+    "NUMBER",
+    "DATE",
+    "EMAIL",
+    "PHONE",
+    "URL",
+    "SINGLE_CHOICE",
+    "MULTI_CHOICE",
+    "DROPDOWN",
+    "CHECKBOX",
+    "YES_NO",
+    "FILE",
+    "IMAGE",
+    "PDF",
+    "CONSENT",
+    "RATING",
+}
 V1_LABELS = {
     "project_status_by_legacy": {"PLANNING", "ACTIVE", "ON_HOLD", "COMPLETED", "CANCELLED"},
     "project_priority_by_legacy": {"LOW", "MEDIUM", "HIGH", "CRITICAL"},
     "ticket_status_by_legacy": {"OPEN", "REPLIED", "ON_HOLD", "RESOLVED", "CLOSED"},
     "ticket_priority_by_legacy": {"LOW", "MEDIUM", "HIGH", "URGENT"},
     "item_costing_method_by_legacy": {"FIFO", "WEIGHTED_AVERAGE", "SPECIFIC_IDENTIFICATION", "STANDARD_COST"},
+    "valuation_costing_method_by_legacy": {"FIFO", "WEIGHTED_AVERAGE", "SPECIFIC_IDENTIFICATION", "STANDARD_COST"},
+    # v1 serial status is free text; the words v1 code writes (services/inventory/serial.py)
+    "serial_status_by_legacy": {"AVAILABLE", "ISSUED"},
+    "form_field_type_by_legacy": FORM_FIELD_TYPES,
+    "form_answer_field_type_by_legacy": FORM_FIELD_TYPES,
+    "form_submission_status_by_legacy": {"SUBMITTED", "VOIDED"},
 }
 
 
@@ -36,13 +61,20 @@ def _enum_values(enum: Any) -> set[str]:
 
 
 def _locked_vocabularies() -> dict[str, set[str]]:
-    from dotmac_inventory.contracts import CostingMethod
+    from dotmac_forms.contracts import FieldType
+    from dotmac_inventory.contracts import CostingMethod, SerialStatus
     from dotmac_projects.contracts import Priority as ProjectPriority
     from dotmac_projects.contracts import ProjectStatus
     from dotmac_ticketing.lifecycle import Priority as TicketPriority
     from dotmac_ticketing.lifecycle import Status as TicketStatus
 
     return {
+        "valuation_costing_method_by_legacy": _enum_values(CostingMethod),
+        "serial_status_by_legacy": _enum_values(SerialStatus),
+        "form_field_type_by_legacy": _enum_values(FieldType),
+        "form_answer_field_type_by_legacy": _enum_values(FieldType),
+        # dotmac-forms 0.2.0a1 declares no submission-status enum: the service writes the literal `submitted` only
+        "form_submission_status_by_legacy": {"submitted"},
         "project_status_by_legacy": _enum_values(ProjectStatus),
         "project_priority_by_legacy": _enum_values(ProjectPriority),
         "ticket_status_by_legacy": _enum_values(TicketStatus),
@@ -75,11 +107,25 @@ def test_every_mapped_value_is_read_by_the_locked_starter_module(name: str) -> N
 def test_the_ruled_words() -> None:
     assert sm.PROJECT_STATUS_MAPPED["PLANNING"] == "planned" and sm.PROJECT_STATUS_MAPPED["CANCELLED"] == "canceled"
     assert sm.PROJECT_STATUS_MAPPED["ACTIVE"] == "active" and sm.PROJECT_STATUS_MAPPED["ON_HOLD"] == "on_hold"
-    # v1 REPLIED means "we replied" (plan, inferred): waiting on the customer, never `open`
-    assert sm.TICKET_STATUS_MAPPED["REPLIED"] == "waiting_on_customer"
+    # Michael's ruling 2026-12-19: v1 REPLIED (staff "we replied" AND Sub "in progress") lands as `open`, never as
+    # `waiting_on_customer`, which would pause the service clock on tickets that are being worked
+    assert sm.TICKET_STATUS_MAPPED["REPLIED"] == "open"
+    assert "waiting_on_customer" not in sm.TICKET_STATUS_MAPPED.values()
     assert sm.TICKET_STATUS_MAPPED["CLOSED"] == "closed" and sm.TICKET_STATUS_MAPPED["ON_HOLD"] == "on_hold"
     assert sm.ITEM_COSTING_METHOD_MAPPED["WEIGHTED_AVERAGE"] == "weighted_average"
     assert sm.PROJECT_PRIORITY_MAPPED["CRITICAL"] == "critical"
+    assert sm.SERIAL_STATUS_MAPPED == {"AVAILABLE": "available", "ISSUED": "issued"}
+    assert sm.FORM_SUBMISSION_STATUS_MAPPED == {"SUBMITTED": "submitted"} and sm.FORM_SUBMISSION_STATUS_REFUSED == (
+        "VOIDED",
+    )
+    assert len(sm.FORM_FIELD_TYPE_MAPPED) == 17 and sm.FORM_FIELD_TYPE_MAPPED["YES_NO"] == "yes_no"
+    # a v1 word with no v2 equivalent stays a named refusal, never a guess
+    assert sm.status_map("form_submission_status_by_legacy")["VOIDED"] == {
+        sm.REFUSAL_KEY: "form_submission_status_unmapped"
+    }
+    assert sm.status_map("serial_status_by_legacy")["QUARANTINED"] == {
+        sm.REFUSAL_KEY: "inventory_serial_status_unmapped"
+    }
 
 
 def _pairing(destination: str):
@@ -97,6 +143,13 @@ def test_the_pairings_declare_the_maps_and_the_project_dates() -> None:
     }
     for name in V1_LABELS:
         assert name in MAP_BUILDERS
+    assert _pairing("mod_inventory.serials").fk_rewrites == {"status": "serial_status_by_legacy"}
+    assert _pairing("mod_inventory.valuation_snapshots").fk_rewrites == {
+        "costing_method": "valuation_costing_method_by_legacy"
+    }
+    assert _pairing("mod_forms.form_fields").fk_rewrites == {"field_type": "form_field_type_by_legacy"}
+    assert _pairing("mod_forms.form_answers").fk_rewrites == {"field_type_snapshot": "form_answer_field_type_by_legacy"}
+    assert _pairing("mod_forms.form_submissions").fk_rewrites == {"status": "form_submission_status_by_legacy"}
 
 
 def test_the_real_starter_tables_take_the_maps_and_the_dates() -> None:
@@ -194,7 +247,7 @@ def test_the_executor_lands_ticket_words_and_refuses_the_rest_by_name() -> None:
         "ticket_status_by_legacy",
         {"a": "OPEN", "b": "REPLIED", "c": "BOGUS", "d": None, "e": "open", "f": "MERGED", "g": "CLOSED"},
     )
-    assert landed == {"a": "open", "b": "waiting_on_customer", "g": "closed"}
+    assert landed == {"a": "open", "b": "open", "g": "closed"}
     reasons = {e.source_key: e.reason for e in report.exceptions}
     assert reasons == dict.fromkeys("cdef", "transform_queue:ticket_status_unmapped")
     assert all("BOGUS" not in e.reason for e in report.exceptions)  # the word never reaches the receipt
@@ -258,10 +311,14 @@ def test_the_landed_check_is_tenant_scoped_and_fails_closed_when_it_cannot_run()
     with engine.connect() as c:
         absent = landed_vocabulary.check_landed_values(c, {"projects": _table(sa.MetaData())}, None, (_vocab(),))
     assert absent["unreadable"] == [] and absent["checked"][0]["rows"] == 0
-    # a table that destination metadata does not carry cannot have been landed: listed, not failed
+    # a table the destination metadata does not carry is NOT skipped (M-4): the check cannot be taken, so it is named
+    # as unavailable and the census cannot prove
     with engine.connect() as c:
         unknown = landed_vocabulary.check_landed_values(c, {}, None, (_vocab(),))
-    assert unknown["not_in_metadata"] == ["projects"] and unknown["unavailable"] == []
+    assert unknown["unavailable"] == ["projects.status"] and unknown["unreadable"] == []
+    section = _census_with(unknown)
+    assert section["proven"] is False
+    assert section["failures"]["landed_values_check_unavailable"] == ["projects.status"]
 
 
 def test_the_vocabulary_is_read_from_the_locked_modules() -> None:
@@ -274,19 +331,88 @@ def test_the_vocabulary_is_read_from_the_locked_modules() -> None:
     assert declared[("mod_inventory.items", "costing_method")] == locked["item_costing_method_by_legacy"]
     # the v1 upper-case words are never in a locked vocabulary, so a raw copy is always caught
     assert not any(label in allowed for allowed in declared.values() for label in ("ACTIVE", "OPEN", "FIFO"))
-    # every vocabulary column exists on the real Starter table
-    from dotmac_inventory.models import Item
-    from dotmac_projects.models import Project, ProjectTask
-    from dotmac_ticketing.models import TenantTicket
+    assert declared[("mod_inventory.serials", "status")] == locked["serial_status_by_legacy"]
+    assert declared[("mod_forms.form_fields", "field_type")] == locked["form_field_type_by_legacy"]
+    assert declared[("mod_forms.form_answers", "field_type_snapshot")] == locked["form_answer_field_type_by_legacy"]
+    assert (
+        declared[("mod_inventory.valuation_snapshots", "costing_method")]
+        == locked["valuation_costing_method_by_legacy"]
+    )
+    assert declared[("mod_forms.form_submissions", "status")] == locked["form_submission_status_by_legacy"]
+    # the zero-row columns the review asked to watch (review section 5 B) are on the list too
+    for key in (
+        ("mod_inventory.stock_reservations", "status"),
+        ("mod_inventory.lots", "status"),
+        ("mod_projects.project_template_task_dependencies", "dependency_type"),
+        ("mod_projects.project_template_tasks", "status"),
+        ("mod_projects.project_template_tasks", "priority"),
+        ("mod_projects.project_tasks", "status"),
+        ("mod_approvals.approval_requests", "state"),
+        ("mod_approvals.approval_decisions", "action"),
+        ("mod_agreements.agreements", "status"),
+    ):
+        assert key in declared, key
+    # every vocabulary table and column exists in the REAL composed destination metadata (a renamed table or column
+    # cannot silently leave the check)
+    from erp_v2.importer import cli
 
-    tables = {
-        "mod_projects.projects": Project.__table__,
-        "mod_projects.project_tasks": ProjectTask.__table__,
-        "mod_tkt.tickets": TenantTicket.__table__,
-        "mod_inventory.items": Item.__table__,
-    }
+    tables = cli._destination_tables()
     for table, column in declared:
+        assert table in tables, table
         assert column in tables[table].c, (table, column)
+
+
+def test_the_landed_check_counts_standard_cost_items_without_a_cost_and_the_census_makes_it_an_assumption() -> None:
+    engine = sa.create_engine("sqlite://")
+    metadata = sa.MetaData()
+    items = sa.Table(
+        "items",
+        metadata,
+        sa.Column("id", sa.String),
+        sa.Column("tenant_id", sa.String),
+        sa.Column("costing_method", sa.String),
+        sa.Column("standard_cost", sa.Numeric),
+    )
+    vocab = (
+        landed_vocabulary.VocabularyColumn(
+            "mod_inventory.items", "costing_method", "dotmac-inventory", frozenset({"fifo", "standard_cost"})
+        ),
+    )
+    with engine.begin() as c:
+        c.execute(sa.text("CREATE TABLE items (id TEXT, tenant_id TEXT, costing_method TEXT, standard_cost NUMERIC)"))
+        c.execute(
+            sa.text(
+                "INSERT INTO items VALUES ('1','t1','standard_cost',NULL), ('2','t1','standard_cost',4), "
+                "('3','t1','fifo',NULL), ('4','t2','standard_cost',NULL)"
+            )
+        )
+    with engine.connect() as c:
+        counted = landed_vocabulary.count_standard_cost_missing(c, {"mod_inventory.items": items}, "t1")
+        assert counted == 1  # the NULL-cost standard item of this tenant only; fifo with NULL is fine
+        assert landed_vocabulary.count_standard_cost_missing(c, {}, "t1") is None  # cannot count: unavailable
+        result = landed_vocabulary.check_landed_values(c, {"mod_inventory.items": items}, "t1", vocab)
+    assert result["item_standard_cost_missing"] == 1 and result["unreadable"] == [] and result["unavailable"] == []
+    # without the items table on the list the count is not taken (a caller's own vocabulary is checked as given)
+    with engine.connect() as c:
+        other = landed_vocabulary.check_landed_values(c, {}, None, ())
+    assert other["item_standard_cost_missing"] == 0
+    # the census turns it into a gate assumption against the snapshot's own table name
+    (assumption,) = census.landed_assumptions(result, {"public.item": 740})
+    assert assumption == {
+        "code": "item_standard_cost_missing",
+        "source_table": "public.item",
+        "destination_table": "mod_inventory.items",
+        "count": 1,
+    }
+    assert census.landed_assumptions({"item_standard_cost_missing": 0}) == [] and census.landed_assumptions(None) == []
+    from erp_v2.importer import rejection_gate as gate
+
+    section = _census_with(result)
+    section["assumptions"] = [assumption]
+    families = gate.collect_families([], section)
+    assert {(k[0], k[3]): f.count for k, f in families.items()} == {
+        ("public.item", "assumption:item_standard_cost_missing"): 1
+    }
 
 
 def _census_with(landed: dict[str, Any] | None, **kwargs):
@@ -368,3 +494,45 @@ def test_the_manifest_purpose_is_optional_but_closed(tmp_path: Path) -> None:
     for bad in ("prod", "", "Production", 1, ["production"]):
         with pytest.raises(snapshot.ManifestError):
             snapshot.SnapshotManifest.load(_manifest_file(tmp_path, purpose=bad))
+
+
+# --- H-1: the strict manifest readers of the later cutover steps accept exactly one optional `purpose` ----------------
+
+_FIVE = {
+    "snapshot_sha256": "a" * 64,
+    "source_database": "fixture_source",
+    "destination_database": "fixture_destination",
+    "candidate_revision": "b" * 40,
+    "tenant_extent": ["11111111-1111-1111-1111-111111111111"],
+}
+
+
+def _readers():
+    from erp_v2 import tax_seed
+    from erp_v2.importer import identity_cli
+
+    # identity_cli._manifest is the reader of identity, the AR opening, the AP commands and the claims opening
+    return {
+        "identity_cli": (identity_cli._manifest, identity_cli.OperatorRefusal),
+        "tax_seed": (tax_seed._manifest, tax_seed.OperatorRefusal),
+    }
+
+
+@pytest.mark.parametrize("reader", ["identity_cli", "tax_seed"])
+def test_a_strict_manifest_reader_takes_the_five_keys_and_one_optional_closed_purpose(reader: str) -> None:
+    read, refusal = _readers()[reader]
+    assert read(json.dumps(_FIVE).encode()).purpose is None  # the five old keys still load
+    for purpose in ("rehearsal", "production"):
+        loaded = read(json.dumps({**_FIVE, "purpose": purpose}).encode())
+        assert loaded.purpose == purpose and loaded.tenant_extent == tuple(_FIVE["tenant_extent"])
+    for bad in ("prod", "", "Production", None, 1, ["production"]):  # a declared purpose must be a valid one
+        with pytest.raises(refusal, match="invalid_manifest"):
+            read(json.dumps({**_FIVE, "purpose": bad}).encode())
+    # any other key stays refused, with or without a purpose; a missing key is still refused
+    for extra in ({"extra": 1}, {"purpose": "production", "extra": 1}, {"Purpose": "production"}):
+        with pytest.raises(refusal, match="invalid_manifest"):
+            read(json.dumps({**_FIVE, **extra}).encode())
+    without = {k: v for k, v in _FIVE.items() if k != "candidate_revision"}
+    for document in (without, {**without, "purpose": "production"}, [], "x"):
+        with pytest.raises(refusal, match="invalid_manifest"):
+            read(json.dumps(document).encode())

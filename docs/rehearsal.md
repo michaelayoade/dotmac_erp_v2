@@ -571,16 +571,38 @@ approved list and its gate were approved with "Go: build the three PRs" (registe
 - **Scope and purpose (format version 2).** Every list entry carries `scope`: `rehearsal` (the ruling holds only for a
   rehearsal) or `production` (a permanent ruling). The list carries `purpose` (`rehearsal` or `production`); a
   `production` list cannot hold a `rehearsal` entry. The run declares its own purpose in the snapshot manifest
-  (`"purpose": "rehearsal" | "production"`). With a list, a manifest that declares none is refused before any write
-  (fail closed: a run that does not say it is a rehearsal is treated as unable to use a list). The list's purpose must
-  equal the run's, and a production run refuses any `rehearsal` entry. The candidate list written for review carries the
-  run's purpose and a blank `scope` per entry, so it cannot be used as is. The version 1 format is refused.
+  (`"purpose": "rehearsal" | "production"`). With a list, a manifest that declares none is refused before any write, on
+  a dry run and on an apply (fail closed). The list's purpose must equal the run's, and a production run refuses any
+  `rehearsal` entry. The candidate list written for review carries the run's purpose and a blank `scope` per entry, so
+  it cannot be used as is. The version 1 format is refused.
+- **The importer cannot know which server is production.** The receipt shows the declared purpose at the top level
+  (`purpose`, next to `accepted`; also `manifest.purpose` and `rejection_gate.purpose`). A production run whose manifest
+  says `rehearsal` is accepted for a rehearsal. **The packet must check** that the manifest purpose and the receipt's
+  `purpose` equal the purpose in the go, and a production packet must accept only `production`.
+- **Later cutover steps.** The strict manifest readers (identity, AR opening, AP history, AP recognition, settled AP,
+  claims opening: `identity_cli._manifest`; the tax seed: `tax_seed._manifest`) accept the five keys plus exactly one
+  optional `purpose` (`rehearsal` or `production`); any other key, and any other purpose, is still `invalid_manifest`.
+  One manifest can therefore serve the whole cutover.
 - **Landed-value check.** After the specs and mints, the destination columns whose value the owning Starter module reads
-  as a closed vocabulary (`landed_vocabulary.landed_vocabulary()`: project status and priority, project task status and
-  priority, ticket status and priority, item costing method; taken from the installed, locked module enums) are checked.
-  A row holding any other word makes `table_census.proven` false (`failures.landed_values_unreadable`; counts only, never
-  the word, in `table_census.landed_values`). It is not a gate family, so no ruling can accept it; a check that could not
-  run (`landed_values_check_unavailable`, `landed_values_check_not_run`) is unproven too.
-- **New closed maps** (`status_maps.py`): `project_status_by_legacy`, `project_priority_by_legacy`,
-  `ticket_status_by_legacy`, `ticket_priority_by_legacy`, `item_costing_method_by_legacy`. Project `start_date` and
-  `end_date` land as `starts_at` and `due_at`.
+  as a closed vocabulary (`landed_vocabulary.landed_vocabulary()`) are checked against the installed, locked module
+  enums: project, project-task and template-task status and priority, template dependency type, ticket status and
+  priority, item and valuation costing method, serial, lot and reservation status, form field type, form answer field
+  type snapshot, form submission status, approval request state and decision action, agreement status. A row holding
+  any other word makes `table_census.proven` false (`failures.landed_values_unreadable`; counts only, never the word,
+  in `table_census.landed_values`). It is not a gate family, so no ruling can accept it. A check that could not run
+  (`landed_values_check_unavailable`, including a vocabulary table that the destination metadata does not carry, or
+  `landed_values_check_not_run`) is unproven too: the check is never skipped.
+- **STANDARD_COST items without a cost.** Items still land (a refusal would drop their lots, serials and balances), but
+  Starter refuses to receive or issue them. They are counted as the gate assumption `assumption:item_standard_cost_missing`
+  (source `public.item`, destination `mod_inventory.items`), which needs a ruling. Finance fixes the cost or the method
+  in v1 before the final extract; production needs 0.
+- **Closed maps** (`status_maps.py`): project status and priority, ticket status and priority, item costing method,
+  valuation costing method, serial status, form field type (and the answer's snapshot), form submission status.
+  `REPLIED` lands as `open` (Michael, 2026-12-19: v1 uses it for "we replied" and for Sub's "in progress"; the importer
+  cannot tell them apart and `waiting_on_customer` would pause the service clock). `VOIDED` form submissions and any
+  serial status other than AVAILABLE/ISSUED are named refusals.
+- **Dates.** Project `start_date` and `end_date` land as `starts_at` and `due_at`: date only, stored as 00:00 UTC.
+  `execute` runs `SET TIME ZONE 'UTC'` on the destination connection (PostgreSQL) straight after it opens and commits
+  it, so the value does not depend on the server default. Compare these as dates, never as instants.
+- **Excluded counts carry no scope.** The list's `excluded` block is bound by exact count, so it cannot drift, but the scope
+  rule does not cover it: the reviewer reads it for a production list.

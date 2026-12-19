@@ -22,6 +22,7 @@ legacy census and released module models. Same reading rules as mapping-wave2.md
 
 ## public.inventory_serial -> mod_inventory.serials
 - executable: True; mapped: 9; missing: none
+- status goes through the closed map `serial_status_by_legacy` (importer fix 5)
 - residue (3): is_active, location_id, notes
 
 ## public.inventory_transaction -> mod_inventory.stock_movements
@@ -38,6 +39,7 @@ legacy census and released module models. Same reading rules as mapping-wave2.md
 
 ## public.inventory_valuation -> mod_inventory.valuation_snapshots
 - executable: True; mapped: 16; missing: none
+- costing_method goes through the closed map `valuation_costing_method_by_legacy` (importer fix 5)
 - residue (7): estimated_costs_to_complete, estimated_selling_costs, estimated_selling_price, fiscal_period_id, functional_currency_amount, uom, write_down_journal_entry_id
 
 ## public.project -> mod_projects.projects
@@ -88,6 +90,7 @@ legacy census and released module models. Same reading rules as mapping-wave2.md
 
 ## public.form_field -> mod_forms.form_fields
 - executable: True; mapped: 11; missing: none
+- field_type goes through the closed map `form_field_type_by_legacy` (importer fix 5)
 - residue (5): is_filterable, placeholder, show_in_list, system_mapping, visibility_json
 
 ## public.form_field_option -> mod_forms.form_field_options
@@ -96,10 +99,12 @@ legacy census and released module models. Same reading rules as mapping-wave2.md
 
 ## public.form_submission -> mod_forms.form_submissions
 - executable: True; mapped: 6; missing: none
+- status goes through the closed map `form_submission_status_by_legacy` (VOIDED is a named refusal)
 - residue (2): subject_type, submitted_by_email
 
 ## public.form_answer -> mod_forms.form_answers
 - executable: True; mapped: 8; missing: none
+- field_type_snapshot goes through the closed map `form_answer_field_type_by_legacy` (importer fix 5)
 - residue (3): created_at, file_name, file_url
 
 ## public.workflow_execution -> mod_workflow.workflow_executions

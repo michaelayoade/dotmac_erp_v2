@@ -15,8 +15,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
-# What the run is for. Optional in the file (plan and billing commands never read it), but an execute run that
-# supplies an allowed-rejections list refuses unless the manifest declares one of these: a production run must say so.
+# What the run is for. Optional in the file. The execute step refuses an allowed-rejections list unless the manifest
+# declares one of these (a production run must say so); the strict readers of the later cutover steps (identity_cli,
+# tax_seed) accept it as their one optional sixth key, so one manifest serves the whole cutover.
 RUN_PURPOSES = ("rehearsal", "production")
 
 

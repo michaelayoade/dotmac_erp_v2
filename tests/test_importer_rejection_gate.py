@@ -747,10 +747,14 @@ def test_cli_refuses_a_list_when_the_run_declares_no_purpose_or_production_with_
     assert receipt["rejection_gate"]["purpose"] == "rehearsal"
     candidate = json.loads(path.with_name(path.name + ".allowed-rejections.candidate.json").read_text())
     assert candidate["purpose"] == "rehearsal" and {f["scope"] for f in candidate["families"]} == {""}
+    # Rulings filled in, scopes still blank: the PARSER refuses, and it is the scope that it refuses (the ruling is
+    # checked first, so a blank candidate would fail for the ruling and prove nothing about the scope).
+    unscoped = json.loads(json.dumps(candidate))
+    for family in unscoped["families"]:
+        family["ruling"] = "register v3250 policy refusal"
+    raw = json.dumps(unscoped).encode()
     with pytest.raises(gate.AllowListError, match="scope"):
-        gate.parse_allow_list(
-            json.dumps(candidate).encode(), expected_sha256=hashlib.sha256(json.dumps(candidate).encode()).hexdigest()
-        )
+        gate.parse_allow_list(raw, expected_sha256=hashlib.sha256(raw).hexdigest())
     for family in candidate["families"]:
         family["ruling"] = "register v3250 policy refusal"
         family["scope"] = "rehearsal"
@@ -811,7 +815,12 @@ def clean_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     from erp_v2.importer.spec import DestinationColumn, build_spec
 
     src_url, dst_path = f"sqlite:///{tmp_path / 'src.db'}", tmp_path / "dst.db"
-    knobs: dict[str, Any] = {"resolution": {}, "sub_incomplete": [], "mints": ()}
+    knobs: dict[str, Any] = {
+        "resolution": {},
+        "sub_incomplete": [],
+        "mints": (),
+        "landed_allowed": {"One", "Two"},  # the words the stand-in "module" can read in widgets_out.name
+    }
     with sa.create_engine(src_url).begin() as c:
         c.execute(sa.text("CREATE TABLE widgets (widget_id TEXT, name TEXT)"))
         c.execute(sa.text("INSERT INTO widgets VALUES ('w1', 'One'), ('w2', 'Two')"))
@@ -837,6 +846,15 @@ def clean_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     )
     monkeypatch.setattr(cli, "build_specs", lambda present, cols, dest: ((spec,), ()))
     monkeypatch.setattr(cli, "_destination_tables", lambda: tables)
+    # The landed-value check (importer fix 5) over the stand-in table: the real vocabulary names Starter tables that a
+    # SQLite harness does not have (and a table missing from the metadata is now an unavailable check, never a skip).
+    from erp_v2.importer import landed_vocabulary as lv
+
+    monkeypatch.setattr(
+        lv,
+        "landed_vocabulary",
+        lambda: (lv.VocabularyColumn("widgets_out", "name", "stand-in", frozenset(knobs["landed_allowed"])),),
+    )
     monkeypatch.setattr(cli, "run_transitions", lambda *args, **kwargs: ())
     monkeypatch.setattr(cli, "_sub_origin_receipt", lambda *args: {"incomplete": knobs["sub_incomplete"]})
     monkeypatch.setattr(cli, "ledger_complete", lambda checks: True)
@@ -902,6 +920,35 @@ def test_a_clean_apply_with_a_complete_list_is_proven_and_accepted_with_exit_0(c
     assert [u["disposition"] for u in technical] == ["technical"]  # explicit disposition, needs no ruling
     assert receipt["rejection_gate"]["passed"] is True and receipt["census_error"] is None
     assert receipt["accepted"] is True and code == 0
+    # the check really ran over the landed rows, and `accepted` says what the run declared itself to be (M-3)
+    assert census["landed_values"] == [
+        {"destination_table": "widgets_out", "column": "name", "rows": 2, "unreadable_rows": 0, "unreadable_words": 0}
+    ]
+    assert receipt["purpose"] == "production" and receipt["manifest"]["purpose"] == "production"
+
+
+def test_an_unreadable_landed_word_through_the_real_command_is_never_proven_or_accepted(
+    clean_run, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clean_run.knobs["landed_allowed"] = {"One"}  # the destination now holds `Two`, which the "module" cannot read
+    code, receipt = clean_run()
+    census = receipt["table_census"]
+    assert census["proven"] is False and receipt["accepted"] is False
+    assert census["failures"]["landed_values_unreadable"] == ["widgets_out.name"]
+    assert receipt["rejection_gate"]["passed"] is True  # nothing to rule on: it cannot be ruled away
+    assert code == 5  # the gate passed, the run is not accepted
+    assert census["landed_values"][0]["unreadable_rows"] == 1 and census["landed_values"][0]["unreadable_words"] == 1
+    assert "Two" not in json.dumps(census)  # counts only, never the word
+    # an unknown destination table in the vocabulary: the check cannot be taken, so the run is not proven either
+    clean_run.knobs["landed_allowed"] = {"One", "Two"}
+    from erp_v2.importer import landed_vocabulary as lv
+
+    monkeypatch.setattr(
+        lv, "landed_vocabulary", lambda: (lv.VocabularyColumn("not_a_table", "name", "stand-in", frozenset({"x"})),)
+    )
+    code, receipt = clean_run()
+    assert receipt["table_census"]["failures"]["landed_values_check_unavailable"] == ["not_a_table.name"]
+    assert receipt["table_census"]["proven"] is False and receipt["accepted"] is False and code == 5
 
 
 def test_without_a_list_the_same_run_is_proven_but_not_accepted(clean_run) -> None:

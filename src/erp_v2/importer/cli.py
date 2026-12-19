@@ -1084,6 +1084,20 @@ def _cutoff_text(args: argparse.Namespace) -> str | None:
         raise CliRefusal("--history-cutoff must be an ISO date; nothing written") from None
 
 
+def _set_destination_utc(connection: sa.Connection) -> None:
+    """PostgreSQL only: pin the destination session to UTC and commit, so a later rollback cannot undo it.
+
+    A v1 `date` landing in a `timestamptz` column (project `starts_at`/`due_at`) is converted with the SESSION time
+    zone; this makes it 00:00 UTC whatever the server default is (importer fix 5, review M-2). Date-only values: compare
+    them as dates, never as instants. Not passed as connection `options`, which could replace options already in the
+    connection string."""
+
+    if connection.dialect.name != "postgresql":
+        return
+    connection.execute(sa.text("SET TIME ZONE 'UTC'"))
+    connection.commit()
+
+
 def _load_allowed_rejections(args: argparse.Namespace, manifest: SnapshotManifest) -> gate.AllowList | None:
     """Load and bind the reviewed allowed-rejections list BEFORE any write; None when none was supplied."""
 
@@ -1221,6 +1235,7 @@ def cmd_execute(args: argparse.Namespace) -> int:
     # rollback on dry-run.
     with source_engine.connect() as source_conn, dest_engine.connect() as dest_conn:
         _set_search_path(source_conn, source_schemas)
+        _set_destination_utc(dest_conn)
         # Census: count every snapshot table on its own before the first row is read.
         snapshot = table_census.snapshot_counts(source_conn)
         # Review M-1: the superseded party tables are rebuilt from public.people; party rows with no person are counted.
@@ -1402,9 +1417,10 @@ def cmd_execute(args: argparse.Namespace) -> int:
             unresolved_mint_tables=[*unresolved_static_mints, *unresolved_dynamic_mints],
             missing_sources=resolution.get("missing", ()),
             mint_steps=table_census.mint_step_summary((*result.mints, *post_mints)),
-            assumptions=table_census.collect_assumptions(
-                enrolment.assumptions(), (*result.mints, *post_mints), snapshot
-            ),
+            assumptions=[
+                *table_census.collect_assumptions(enrolment.assumptions(), (*result.mints, *post_mints), snapshot),
+                *table_census.landed_assumptions(landed_values, snapshot),
+            ],
             superseded_orphans=superseded_orphans,
             landed_values=landed_values,
         )
@@ -1488,6 +1504,9 @@ def cmd_execute(args: argparse.Namespace) -> int:
         "complete": complete,
         "ledger_complete": ledger_ok,
         "accepted": accepted,
+        # What the run declared it was for (manifest). `accepted` does not say it was accepted for the RIGHT purpose:
+        # the importer cannot know which server is production, so the packet must check this against the go (M-3).
+        "purpose": manifest.purpose,
         "census_error": census_error,
         "table_census": census_section,
         "rejection_gate": gate_section,

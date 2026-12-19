@@ -633,6 +633,25 @@ def collect_assumptions(
     return out
 
 
+def landed_assumptions(
+    landed_values: Mapping[str, Any] | None, snapshot: Mapping[str, Any] | None = None
+) -> list[dict[str, Any]]:
+    """Assumptions found by the landed-value check (non-zero only): stock items costed `standard_cost` with no cost.
+    They land as v1 holds them, and each becomes a gate family `assumption:<code>` that needs a ruling."""
+
+    count = int((landed_values or {}).get("item_standard_cost_missing") or 0)
+    if not count:
+        return []
+    return [
+        {
+            "code": "item_standard_cost_missing",
+            "source_table": _resolved("public.item", snapshot),
+            "destination_table": "mod_inventory.items",
+            "count": count,
+        }
+    ]
+
+
 def superseded_orphans(connection: sa.Connection, snapshot: Mapping[str, int | None]) -> dict[str, int | None]:
     """For each non-empty superseded table: party rows with no person in the same schema's ``people`` (read-only).
 
@@ -693,6 +712,7 @@ __all__ = [
     "classify_skipped",
     "collect_assumptions",
     "destination_counts",
+    "landed_assumptions",
     "mint_step_summary",
     "mint_tables",
     "named_table_dispositions",

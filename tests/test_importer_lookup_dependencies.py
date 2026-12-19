@@ -79,7 +79,8 @@ def test_real_pairings_import_items_before_first_cached_unit_lookup(item_ref):
         assert tuple(spec.destination_table for spec in ordered) == (ITEMS, LINES)
         maps = EnrolmentMaps(src, dst)
         receipt = run_import(src, dst, ordered, enrolment=maps)
-        assert receipt.enrolment_maps == {"inventory_item": 1}
+        # the items pairing also declares the closed costing map (importer fix 5); it builds without rows to read
+        assert receipt.enrolment_maps == {"inventory_item": 1, "item_costing_method_by_legacy": 6}
         assert maps.get("inventory_item") == {"item-1": {"base_uom": "kg"}}
         assert receipt.reports[0].written == 1
         if item_ref == "item-1":
