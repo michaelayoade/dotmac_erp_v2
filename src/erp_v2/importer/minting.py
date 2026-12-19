@@ -32,11 +32,12 @@ import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
+from decimal import Decimal
 from typing import Any, Final
 
 import sqlalchemy as sa
 
-from erp_v2.importer import payslip_lines
+from erp_v2.importer import payslip_lines, stock_history
 
 _NS = uuid.NAMESPACE_URL
 
@@ -100,6 +101,7 @@ MINT_TARGET_TABLES: Final[tuple[str, ...]] = (
     "mod_banking.bank_institutions",
     "mod_documents.document_libraries",
     "mod_documents.document_type_versions",
+    "mod_inventory.stock_movements",
     "mod_payroll.employee_pay_assignments",
     "mod_payroll.pay_rule_bases",
     "mod_payroll.pay_structure_revisions",
@@ -1378,6 +1380,88 @@ def mint_pay_assignment_history(source: sa.Connection, dest: sa.Connection, ctx:
     return result
 
 
+# --- stock: the named opening and cutover lines of a stock history (design c0-asset-stock-design 2.2) ---------
+
+
+def mint_stock_history_lines(source: sa.Connection, dest: sa.Connection, ctx: MintContext) -> MintResult:
+    """The named lines of the stock histories (rule 4: one opening line; rule 5: one line at the cutover).
+
+    The plan is read from the source again here (``stock_history.build_plan``, the same function the movement map
+    uses), so the lines and the landed movements are judged identically. A line is an ``adjustment`` movement with the
+    source reference ``legacy-stock-line:<reason>:<item>:<warehouse>`` and a deterministic id (re-runs are
+    byte-identical; a reference already present is counted ``existing``). It carries the whole history in that
+    reference, the reason in its first part and the quantity in the movement. Nothing is posted.
+
+    A history whose item or warehouse did not land gets no line (counted ``stock_line_history_parent_not_landed``: its
+    movements are named refusals too). A history whose v1 on-hand is negative is refused as a whole and has none. The
+    counts reach the receipt's assumptions, so the gate must list them."""
+
+    if ctx.tenant_id is None:
+        raise MintRefusal("stock_history_lines minting requires MintContext.tenant_id (stock is per tenant)")
+    result = MintResult(stock_history.STEP)
+    tenant = _norm(ctx.tenant_id)
+    plan = stock_history.build_plan(source)
+    items = {
+        str(_norm(r[0])).replace("-", "").lower() for r in dest.execute(sa.text("SELECT id FROM mod_inventory.items"))
+    }
+    warehouses = {
+        str(_norm(r[0])).replace("-", "").lower()
+        for r in dest.execute(sa.text("SELECT id FROM mod_inventory.warehouses"))
+    }
+    existing = {
+        str(r[0])
+        for r in dest.execute(
+            sa.text("SELECT source_ref FROM mod_inventory.stock_movements WHERE source_ref LIKE :p"),
+            {"p": f"{stock_history.LINE_SOURCE_PREFIX}%"},
+        )
+    }
+    candidates = stock_history.line_rows(
+        plan,
+        tenant=tenant,
+        mint_id=lambda ref: _mint_id(stock_history.STEP, tenant, ref),
+        actor=ctx.actor_id,
+    )
+    cost_missing = parent_missing = without_lot = 0
+    moves_lots = {(h.item, h.warehouse) for h in plan.histories if h.has_lots}
+    rows: list[dict[str, Any]] = []
+    made: dict[str, int] = {stock_history.REASON_OPENING: 0, stock_history.REASON_CUTOVER: 0}
+    lines = {(h.item, h.warehouse, line.reason): line for h in plan.histories for line in h.lines}
+    for row in candidates:
+        if row["source_ref"] in existing:
+            result.existing += 1
+            continue
+        item, warehouse = row["item_id"], row["warehouse_id"]
+        reason = row["source_ref"].removeprefix(stock_history.LINE_SOURCE_PREFIX).partition(":")[0]
+        if item not in items or warehouse not in warehouses:
+            parent_missing += 1
+            continue
+        if not row["currency_code"]:
+            result.blockers.append("a stock history has no currency for its named line")
+            continue
+        cost_missing += lines[(item, warehouse, reason)].cost_missing
+        without_lot += (item, warehouse) in moves_lots
+        made[reason] += 1
+        rows.append(row)
+    if dest.dialect.name == "sqlite":  # sqlite3 cannot bind Decimal (the executor does the same) nor a datetime cleanly
+        rows = [
+            {
+                k: float(v) if isinstance(v, Decimal) else v.isoformat() if isinstance(v, datetime) else v
+                for k, v in r.items()
+            }
+            for r in rows
+        ]
+    _insert(dest, "mod_inventory.stock_movements", rows)
+    result.created = len(rows)
+    result.details = {
+        stock_history.DETAIL_OPENING: made[stock_history.REASON_OPENING],
+        stock_history.DETAIL_CUTOVER: made[stock_history.REASON_CUTOVER],
+        stock_history.DETAIL_LINE_COST_MISSING: cost_missing,
+        stock_history.DETAIL_PARENT_NOT_LANDED: parent_missing,
+        stock_history.DETAIL_LINE_WITHOUT_LOT: without_lot,
+    }
+    return result
+
+
 MINT_STEPS: Final[tuple[tuple[str, Any], ...]] = (
     ("kernel_tenants", mint_kernel_tenants),
     ("functional_currency_settings", mint_functional_currency_settings),
@@ -1392,6 +1476,7 @@ MINT_STEPS: Final[tuple[tuple[str, Any], ...]] = (
     ("payee_bank_instructions", mint_payee_bank_instructions),
     (VEHICLE_ASSET_STEP, mint_vehicle_assets),
     (payslip_lines.HISTORY_ASSIGNMENT_STEP, mint_pay_assignment_history),
+    (stock_history.STEP, mint_stock_history_lines),
 )
 
 # Enrolment map name -> mint step that must run before the map builds.

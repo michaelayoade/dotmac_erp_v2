@@ -92,11 +92,16 @@ MAP_ASSUMPTION_TABLES: Final[Mapping[str, tuple[str, str]]] = {
     # Project tasks (plan 3.2): tasks whose fractional hours land as whole hours (the fraction is residue), end dates
     # that are not a completion time, completed tasks that have no end date.
     "project_task_basis": ("public.task", "mod_projects.project_tasks"),
+    # Stock history (design c0-asset-stock-design 2.2): counts landing as a computed change, supplier returns that lower
+    # stock, costs estimated or capped, value released at zero quantity, receipts v1 never costed.
+    "stock_movement_basis": ("public.inventory_transaction", "mod_inventory.stock_movements"),
 }
 MINT_ASSUMPTION_TABLES: Final[Mapping[str, tuple[str, str]]] = {
     "vehicle_assets": ("public.vehicle", "mod_assets.assets"),
     # Ruling P2: closed, historical pay assignments made for payslips v1 never assigned (count of entries and people).
     "pay_assignment_history": ("public.salary_slip", "mod_payroll.employee_pay_assignments"),
+    # Stock history: the named opening and cutover lines (counts of lines made, never values).
+    "stock_history_lines": ("public.inventory_transaction", "mod_inventory.stock_movements"),
 }
 # Mint steps whose `details` are plain counts, not assumptions (explicit, so a new step with `details` that is on
 # neither list is listed at the gate instead of being skipped: review L-1).
@@ -415,6 +420,9 @@ def build_table_census(
     assumptions: Sequence[Mapping[str, Any]] = (),
     superseded_orphans: Mapping[str, int | None] | None = None,
     landed_values: Mapping[str, Any] | None = None,
+    stock_history_blocks: int = 0,
+    stock_history_unsettled: int = 0,
+    stock_balances_not_rebuilt: int = 0,
 ) -> dict[str, Any]:
     """The receipt's ``table_census`` section.
 
@@ -518,6 +526,9 @@ def build_table_census(
         and not landed_unreadable
         and not landed_unavailable
         and not landed_not_run
+        and not stock_history_blocks
+        and not stock_history_unsettled
+        and not stock_balances_not_rebuilt
         and destination_before is not None
         and destination_after is not None
     )
@@ -555,6 +566,13 @@ def build_table_census(
             "landed_values_unreadable": landed_unreadable,
             "landed_values_check_unavailable": landed_unavailable,
             "landed_values_check_not_run": landed_not_run,
+            # Stock histories whose v1 on-hand is itself negative (design 2.2 rule 6): listed by name, and never
+            # provable while any exists. Like the landed-value check it is not a gate family: no ruling accepts it.
+            "stock_history_negative_on_hand": int(stock_history_blocks),
+            # Histories whose v1 figure is a known error with no store count in v1 after it: counted for the gate in
+            # every run (a rehearsal can rule them); passed here only for a PRODUCTION run, which they hold.
+            "stock_history_needs_store_count": int(stock_history_unsettled),
+            "stock_balances_not_rebuilt": int(stock_balances_not_rebuilt),
             "dry_run_never_proven": not apply,
         },
     }

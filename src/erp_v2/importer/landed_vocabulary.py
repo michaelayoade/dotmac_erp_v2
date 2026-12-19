@@ -45,7 +45,7 @@ def landed_vocabulary() -> tuple[VocabularyColumn, ...]:
     from dotmac_assets.contracts import AssetCondition, AssetState, AssignmentStatus
     from dotmac_commercial_agreements.models import AgreementStatus
     from dotmac_forms.contracts import FieldType
-    from dotmac_inventory.contracts import CostingMethod, LotStatus, ReservationStatus, SerialStatus
+    from dotmac_inventory.contracts import CostingMethod, LotStatus, MovementKind, ReservationStatus, SerialStatus
     from dotmac_projects.contracts import DependencyType, ProjectStatus, TaskStatus
     from dotmac_projects.contracts import Priority as ProjectPriority
     from dotmac_ticketing.lifecycle import Priority as TicketPriority
@@ -85,6 +85,8 @@ def landed_vocabulary() -> tuple[VocabularyColumn, ...]:
         VocabularyColumn("mod_inventory.serials", "status", inventory, values(SerialStatus)),
         VocabularyColumn("mod_inventory.lots", "status", inventory, values(LotStatus)),
         VocabularyColumn("mod_inventory.stock_reservations", "status", inventory, values(ReservationStatus)),
+        # The movement kind has no database check: the module's balance and valuation code reads it (importer fix 7).
+        VocabularyColumn("mod_inventory.stock_movements", "kind", inventory, values(MovementKind)),
         VocabularyColumn("mod_forms.form_fields", "field_type", forms, values(FieldType)),
         VocabularyColumn("mod_forms.form_answers", "field_type_snapshot", forms, values(FieldType)),
         # dotmac-forms declares no enum for a submission's status: its service writes the literal `submitted` only.

@@ -36,7 +36,7 @@ from types import SimpleNamespace
 import sqlalchemy as sa
 from sqlalchemy.pool import NullPool
 
-from erp_v2.importer import asset_register, legacy_quotes
+from erp_v2.importer import asset_register, legacy_quotes, stock_history
 from erp_v2.importer import census as table_census
 from erp_v2.importer import rejection_gate as gate
 from erp_v2.importer.destination_guard import (
@@ -809,7 +809,7 @@ def _mint_context(args: argparse.Namespace, run_constants: dict[str, object]) ->
 # these two tuples plus the MAP_MINTS values (lazy, before the consuming spec) cover
 # them all, and tests/test_importer_cli.py asserts it.
 EXECUTE_PRE_MINTS = ("kernel_tenants", "functional_currency_settings")  # tenants first; FK parent
-EXECUTE_POST_MINTS = ("pay_rule_bases", "tax_rules", "payee_bank_instructions")
+EXECUTE_POST_MINTS = ("pay_rule_bases", "tax_rules", "payee_bank_instructions", "stock_history_lines")
 
 
 def _void_governance(manifest) -> VoidGovernance | None:
@@ -1044,6 +1044,60 @@ def _history_cutoff_side_file(reports, receipt_path: Path) -> str | None:
     path = receipt_path.with_name(receipt_path.name + ".history_cutoff.json")
     write_side_file(path, body)
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+STOCK_HISTORY_FILE_SUFFIX = ".stock-histories.json"
+
+
+def _stock_unsettled(plan: stock_history.StockPlan | None, purpose: str) -> int:
+    """Histories needing a store count hold every run that is not a rehearsal (review: a rehearsal may rule them)."""
+
+    return plan.unsettled_histories if plan is not None and purpose != "rehearsal" else 0
+
+
+def _stock_balances_not_rebuilt(plan: stock_history.StockPlan | None, purpose: str) -> int:
+    """1 for every run that is not a rehearsal and carries stock movements: the importer writes movements only and
+    the balances projection cannot be rebuilt yet (the rebuild command is a follow-up PR), so v2's stock page would be
+    empty and every issue would fail. The follow-up PR removes this failure together with the working command."""
+
+    return 1 if plan is not None and purpose != "rehearsal" and plan.source_movements > 0 else 0
+
+
+def _stock_section_blocks(section: Mapping[str, object]) -> bool:
+    """The stock section alone keeps the run incomplete AND unaccepted: the side file could not be written, or named
+    lines the plan calls for were not made (``--mint`` absent, or the step refused or blocked)."""
+
+    return "side_file_error" in section or bool(section.get("named_lines_not_made"))
+
+
+def _stock_lines_made(post_mints: Sequence[MintResult]) -> bool:
+    """The named-lines step ran and was neither refused nor blocked (review C6). ``--mint`` alone proves nothing."""
+
+    step = next((m for m in post_mints if m.step == "stock_history_lines"), None)
+    return step is not None and step.refused is None and not step.blockers
+
+
+def _stock_history_receipt(
+    enrolment: EnrolmentMaps, source_conn: sa.Connection, receipt_path: Path, *, lines_made: bool
+) -> dict[str, object]:
+    """Importer fix 7: the stock histories' counts for the receipt, and the AFFECTED histories (item and warehouse
+    codes, what each needs, every listed movement id) in a mode-600 side file for the store to count. The codes never
+    reach the receipt body or a log. ``{"ran": False}`` when the run did not build the stock movement map."""
+
+    plan = enrolment.stock_plan()
+    if plan is None:
+        return {"ran": False}
+    section: dict[str, object] = {"ran": True, **stock_history.summary(plan)}
+    # Without --mint the movements land as if the opening and cutover lines existed: the run is then incomplete.
+    planned = sum(len(h.lines) for h in plan.histories)
+    section["named_lines_not_made"] = 0 if lines_made else planned
+    side = receipt_path.with_name(receipt_path.name + STOCK_HISTORY_FILE_SUFFIX)
+    try:
+        section["side_file"] = side.name
+        section["side_file_sha256"] = write_private_json(side, stock_history.histories_detail(plan, source_conn))
+    except OSError as exc:
+        section["side_file_error"] = type(exc).__name__
+    return section
 
 
 def _guard_destination(
@@ -1322,6 +1376,10 @@ def cmd_execute(args: argparse.Namespace) -> int:
             # row they reference is imported (same caller transaction;
             # dry-run rollback below covers them).
             post_mints = tuple(enrolment.mint(step) for step in EXECUTE_POST_MINTS)
+        # Importer fix 7: the affected stock histories (read from the source while it is still open).
+        stock_section = _stock_history_receipt(
+            enrolment, source_conn, Path(args.receipt), lines_made=_stock_lines_made(post_mints)
+        )
         # Census CHECK 2: the destination counted again after every spec and mint, before the lifecycle transitions
         # (which update statuses of rows already counted).
         try:
@@ -1391,6 +1449,7 @@ def cmd_execute(args: argparse.Namespace) -> int:
         and not transforms_incomplete
         and not asset_reconciliation_failed
         and cutoff_side_error is None
+        and not _stock_section_blocks(stock_section)
         and not resolution.get("refusal_sources_incomplete")
         and not destination_guard.not_empty
     )
@@ -1444,6 +1503,9 @@ def cmd_execute(args: argparse.Namespace) -> int:
             ],
             superseded_orphans=superseded_orphans,
             landed_values=landed_values,
+            stock_history_blocks=(enrolment.stock_plan().blocking_histories if enrolment.stock_plan() else 0),
+            stock_history_unsettled=_stock_unsettled(enrolment.stock_plan(), manifest.purpose),
+            stock_balances_not_rebuilt=_stock_balances_not_rebuilt(enrolment.stock_plan(), manifest.purpose),
         )
         gate_families = gate.collect_families(attributed, census_section)
         gate_section = gate.evaluate(
@@ -1509,6 +1571,7 @@ def cmd_execute(args: argparse.Namespace) -> int:
         and not source_unreadable
         and not sub_origin["incomplete"]
         and not asset_reconciliation_failed
+        and not _stock_section_blocks(stock_section)
     )
     exceptions_sha = exceptions_sha256(
         (*result.exceptions, *transition_exceptions),
@@ -1539,6 +1602,7 @@ def cmd_execute(args: argparse.Namespace) -> int:
         "sub_origin": sub_origin,
         "asset_register_reconciliation": asset_reconciliation,
         "legacy_quotes": legacy_quotes.receipt_section(result.reports, dry_run=not args.apply),
+        "stock_history": stock_section,
         "destination_guard": destination_guard.as_dict(),
         # Top level, an ISO date or null: B-9r requires it and refuses a mismatch with the opening as-of date.
         "history_cutoff": cutoff_section.get("history_cutoff"),

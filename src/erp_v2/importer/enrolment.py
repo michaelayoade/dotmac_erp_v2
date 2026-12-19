@@ -40,7 +40,7 @@ from typing import Any, Final
 
 import sqlalchemy as sa
 
-from erp_v2.importer import asset_register, legacy_quotes, payslip_lines, project_tasks, status_maps
+from erp_v2.importer import asset_register, legacy_quotes, payslip_lines, project_tasks, status_maps, stock_history
 from erp_v2.importer.minting import (
     MAP_MINTS,
     VEHICLE_ASSET_SOURCE_PREFIX,
@@ -285,6 +285,23 @@ def project_task_basis(source: sa.Connection) -> tuple[dict[Any, dict[str, Any]]
 
 def _project_task_basis(source: sa.Connection, dest: sa.Connection) -> dict[Any, dict[str, Any]]:
     return project_task_basis(source)[0]
+
+
+def stock_movement_basis(source: sa.Connection) -> tuple[dict[Any, dict[str, Any]], dict[str, int]]:
+    """Per v1 stock movement: the change, cost, value and running figures it lands with, or a named refusal (importer
+    fix 7, design c0-asset-stock-design 2.2).
+
+    The histories are judged as a whole (``stock_history.build_plan``): every movement lands unless v1's on-hand for its
+    history is negative, a count or a movement changes nothing, or a field is unusable. The counted conditions
+    (counts landing as a computed change, supplier returns that lower stock, costs estimated or capped) are counts of
+    movements, never values."""
+
+    mapping, counts, _plan = stock_history.basis(source)
+    return {key: dict(entry) for key, entry in mapping.items()}, counts
+
+
+def _stock_movement_basis(source: sa.Connection, dest: sa.Connection) -> dict[Any, dict[str, Any]]:
+    return stock_movement_basis(source)[0]
 
 
 REASON_COMMENT_DELETED: Final = "comment_deleted_in_v1"
@@ -1478,6 +1495,7 @@ MAP_BUILDERS: Final[Mapping[str, Any]] = {
     "project_priority_by_legacy": _project_priority_by_legacy,
     "project_status_by_legacy": _project_status_by_legacy,
     "project_task_basis": _project_task_basis,
+    "stock_movement_basis": _stock_movement_basis,
     "task_priority_by_legacy": _task_priority_by_legacy,
     "task_status_by_legacy": _task_status_by_legacy,
     "ticket_comment_basis": _ticket_comment_basis,
@@ -1546,6 +1564,7 @@ COUNTED_MAP_BUILDERS: Final[Mapping[str, Any]] = {
     "pay_component_kind": lambda source, dest: pay_component_kind_basis(source),
     "payslip_line": lambda source, dest: payslip_line_basis(source),
     "project_task_basis": lambda source, dest: project_task_basis(source),
+    "stock_movement_basis": lambda source, dest: stock_movement_basis(source),
 }
 
 
@@ -1626,6 +1645,7 @@ class EnrolmentMaps:
         self._cache: dict[str, dict[Any, Any]] = {}
         self._mints: dict[str, MintResult] = {}
         self._assumptions: dict[str, dict[str, int]] = {}  # map name -> counted assumptions (receipt, census, gate)
+        self._stock_plan: stock_history.StockPlan | None = None
         self._tax_account_classes: dict[str, Any] | None = None
 
     def tax_account_classes(self) -> dict[str, Any] | None:
@@ -1714,6 +1734,9 @@ class EnrolmentMaps:
             elif name == "asset_condition":
                 # Ruling M2: the condition is assumed where v1 has no evidence; the counts are the receipt's record.
                 self._cache[name], self._assumptions[name] = asset_condition_basis(self._source)
+            elif name == stock_history.MAP_NAME:
+                # The plan is kept for the receipt (the affected histories) and the census (negative on-hand blocks).
+                self._cache[name], self._assumptions[name], self._stock_plan = stock_history.basis(self._source)
             elif name in COUNTED_MAP_BUILDERS:
                 self._cache[name], self._assumptions[name] = COUNTED_MAP_BUILDERS[name](self._source, self._dest)
             else:
@@ -1744,6 +1767,11 @@ class EnrolmentMaps:
 
         return {name: len(mapping) for name, mapping in sorted(self._cache.items())}
 
+    def stock_plan(self) -> stock_history.StockPlan | None:
+        """The stock histories' plan once the movement map has been built (receipt and census evidence), else None."""
+
+        return self._stock_plan
+
     def assumptions(self) -> dict[str, dict[str, int]]:
         """Counted assumptions of the maps built so far (never values); the census and the gate list each one."""
 
@@ -1770,5 +1798,6 @@ __all__ = [
     "project_task_basis",
     "read_account_posting",
     "required_maps",
+    "stock_movement_basis",
     "unbuilt_maps",
 ]
