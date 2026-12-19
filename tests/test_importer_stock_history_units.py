@@ -1223,18 +1223,22 @@ def test_d6_a_count_of_one_lot_is_an_ordinary_change_and_never_resets_the_item()
 # --- review round 4 (Addendum 3): one hold rule --------------------------------------------------------------------
 
 
-def test_e1_starting_stock_used_up_first_is_held_not_settled_on_a_wrong_figure() -> None:
+def test_e1_starting_stock_used_up_first_is_held_and_lands_at_the_figure_its_movements_support() -> None:
     # issue 10 (10 -> 0), receipt 5 (0 -> 5), receipt 8 (5 -> 13): the real stock is 13 (the shelf started with 10),
-    # v1 shows -10 + 5 + 8 = 3. The old rule settled on 3; the recorded steps never join 0 -> 3, so it is held.
+    # v1 shows -10 + 5 + 8 = 3. The old rule settled on 3; the recorded steps never join 0 -> 3, so it is held, and
+    # the steps begin at 10 (review F1), so v2 lands at 13 and the store's list shows 13 next to v1's 3.
     plan = plan_of(
-        mv(1, "ISSUE", 10, 10, 0, day=1),
-        mv(2, "RECEIPT", 5, 0, 5, day=2),
-        mv(3, "RECEIPT", 8, 5, 13, day=3),
+        mv(1, "ISSUE", 10, 10, 0, day=1, name="SLE-1"),
+        mv(2, "RECEIPT", 5, 0, 5, day=2, name="SLE-2"),
+        mv(3, "RECEIPT", 8, 5, 13, day=3, name="SLE-3"),
     )
     history = _only(plan)
     assert history.v1_on_hand == D(3) and history.needs_store_count and history.settled_by is None
-    assert history.hold_reason == stock_history.HOLD_STEPS_BROKEN and history.v2_end >= 0
-    assert landed_total(plan) == history.v2_end
+    assert history.hold_reason == stock_history.HOLD_STEPS_BROKEN
+    assert history.v2_end == D(13) == landed_total(plan) and history.cutover is None
+    assert history.movements_say == D(13) and history.starts_above_zero
+    detail = stock_history.histories_detail(plan)["affected"][0]
+    assert (D(detail["v1_shown"]), D(detail["movements_say"])) == (3, 13)
 
 
 def test_e1_an_erpnext_count_with_the_earlier_name_is_held_when_the_dates_disagree() -> None:
@@ -1288,14 +1292,16 @@ def test_the_dry_run_shows_how_many_histories_are_held_and_why() -> None:
 
 
 def _history_rows(start: int, erpnext, own, names):
-    """The rows ERPNext and then v1 would have written while the real stock moved. None: the sequence is impossible.
+    """The rows ERPNext and then v1 would have written while the real stock moved (review F2).
 
     ERPNext records its own balance (the real stock, from ``start``). v1's figure ("shown") is the sum of v1's signed
-    quantities: it starts at 0, adds every supplier return, ignores an ERPNext count, and is what v1's own rows record
-    as the quantity of a count (v1's count writes the difference between the counted level and the figure it shows).
-    Every row records the real level as its before and after."""
+    quantities: it starts at 0, adds every supplier return and ignores an ERPNext count. v1's own rows record that
+    figure as their before and after, and v1 refuses an issue above it. Returns (rows, real stock, the time v1 posted
+    a count line or None); None when the sequence cannot happen."""
 
-    real, shown, rows, n = start, 0, [], 0
+    if start and not erpnext:
+        return None  # no row would show this stock: nothing in the data can reveal it
+    real, shown, rows, n, counted_at = start, 0, [], 0, None
     for kind, q in erpnext:
         n += 1
         name = names[n - 1]
@@ -1310,27 +1316,27 @@ def _history_rows(start: int, erpnext, own, names):
             rows.append(mv(n, word, q, real, real - q, day=n, name=name))
             real -= q
             shown += q if kind == "T" else -q
-        else:  # an ERPNext count of q: before = after = the counted level, stored quantity 0; v1's sum ignores it
+        else:
             rows.append(mv(n, "ADJUSTMENT", 0, q, q, day=n, name=name, unit=5, total=0))
             real = q
     for kind, q in own:
         n += 1
         if kind == "r":
-            rows.append(mv(n, "RECEIPT", q, real, real + q, day=n))
+            rows.append(mv(n, "RECEIPT", q, shown, shown + q, day=n))
             real += q
             shown += q
         elif kind == "i":
-            if q > real:
-                return None
-            rows.append(mv(n, "ISSUE", q, real, real - q, day=n))
+            if q > real or q > shown:
+                return None  # v1 refuses an issue above the figure it shows
+            rows.append(mv(n, "ISSUE", q, shown, shown - q, day=n))
             real -= q
             shown -= q
-        else:  # v1's own whole count: the real level before, the counted level after, the difference to its screen
-            if q == shown:
-                return None
-            rows.append(mv(n, "COUNT_ADJUSTMENT", q - shown, real, q, day=n, unit=None))
+        else:
+            if q != shown:
+                rows.append(mv(n, "COUNT_ADJUSTMENT", q - shown, shown, q, day=n, unit=None))
             real = shown = q
-    return rows, real
+            counted_at = _t(n)  # v1 posts the count line, also when it agrees and writes no movement
+    return (rows, real, counted_at) if rows else None
 
 
 def test_e1_enumeration_a_settled_history_always_ends_at_the_real_stock() -> None:
@@ -1353,8 +1359,12 @@ def test_e1_enumeration_a_settled_history_always_ends_at_the_real_stock() -> Non
                         built = _history_rows(start, erpnext, own, names)
                         if built is None:
                             continue
-                        rows, real = built
-                        plan = plan_of(*rows)
+                        rows, real, counted_at = built
+                        plan = plan_movements(
+                            rows,
+                            name_source="sync_entity",
+                            store_counts=None if counted_at is None else {(ITEM, WH): counted_at},
+                        )
                         history = _only(plan)
                         context = (start, erpnext, own, names)
                         if history.refusal is not None:
@@ -1385,3 +1395,14 @@ def test_the_stock_section_alone_can_keep_a_run_incomplete_and_unaccepted() -> N
     source = Path(cli.__file__).read_text()
     assert source.count("not _stock_section_blocks(stock_section)") == 2  # `complete` and `accepted`
     assert "and not asset_reconciliation_failed" in source  # the asset reconciliation keeps both of its own
+
+
+def test_f3_the_balances_failure_is_for_every_run_that_is_not_a_rehearsal() -> None:
+    from erp_v2.importer import cli
+
+    plan = plan_of(mv(1, "RECEIPT", 10, 0, 10, day=1))
+    assert cli._stock_balances_not_rebuilt(plan, "rehearsal") == 0
+    assert cli._stock_balances_not_rebuilt(plan, "production") == 1
+    assert cli._stock_balances_not_rebuilt(plan, "anything-else") == 1
+    assert cli._stock_balances_not_rebuilt(None, "production") == 0
+    assert cli._stock_balances_not_rebuilt(plan_of(), "production") == 0  # no stock movements in the run

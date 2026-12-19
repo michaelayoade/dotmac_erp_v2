@@ -613,6 +613,22 @@ def _joined(rows: Sequence[SourceMovement], begin: Decimal, end: Decimal) -> boo
     return not any(balance.values()) and reached == set(next_to)
 
 
+def _path_start(rows: Sequence[SourceMovement]) -> Decimal | None:
+    """Where the recorded steps begin, when they fix it; else None."""
+
+    balance: dict[Decimal, int] = defaultdict(int)
+    for m in rows:
+        balance[m.before] += 1
+        balance[m.after] -= 1
+    begins = [level for level, n in balance.items() if n > 0]
+    ends = [level for level, n in balance.items() if n < 0]
+    if len(begins) == 1 and len(ends) == 1 and _joined(rows, begins[0], ends[0]):
+        return begins[0]
+    if rows and not begins and _unbroken(rows, rows[0].before, rows[-1].after):
+        return rows[0].before
+    return None
+
+
 def _figure_is_proven(
     eligible: Sequence[SourceMovement], on_hand: Decimal, store_counted_at: datetime | None
 ) -> tuple[bool, str | None, str | None]:
@@ -681,6 +697,11 @@ def _plan_history(
         running += (m.after or ZERO) - (m.before or ZERO)
         lowest = min(lowest, running)
     start = (first.before or ZERO) if started and first is not None else ZERO
+    # When the recorded steps of the imported rows fix where they begin, that is the stock the history started with
+    # (review F1); only otherwise is the guess above kept.
+    path_start = _path_start([m for m in eligible if m.name is not None or m.voucher in ERPNEXT_VOUCHERS])
+    if path_start is not None:
+        start, started = path_start, path_start > 0
     opening_quantity = max(start, -lowest)
     # --- quantity replay with the opening in place
     level = opening_quantity
