@@ -87,6 +87,7 @@ def test_an_apply_whose_reconciliation_balances_is_accepted_and_the_section_is_i
     _fake(monkeypatch, BALANCED, calls)
     receipt = run_execute(apply=True)
     assert receipt["asset_register_reconciliation"] == BALANCED
+    assert receipt["complete"] is True  # the other tests' "complete is false" mean something only because of this
     assert receipt["accepted"] is True  # with the other results replaced by passing ones, nothing else blocks
     assert len(calls) == 1 and calls[0]["dry_run"] is False
 
@@ -97,6 +98,13 @@ def test_an_apply_whose_reconciliation_does_not_balance_is_neither_complete_nor_
     _fake(monkeypatch, UNBALANCED)
     receipt = run_execute(apply=True)  # the receipt is written all the same
     assert receipt["asset_register_reconciliation"] == UNBALANCED
+    assert receipt["complete"] is False and receipt["accepted"] is False
+
+
+def test_an_apply_whose_section_says_neither_true_nor_false_is_blocked(run_execute, monkeypatch) -> None:
+    skipped = {"ran": False, "balanced": None, "reason": "dry_run", "error": None, "findings": []}
+    _fake(monkeypatch, skipped)
+    receipt = run_execute(apply=True)  # on an apply only `balanced: true` passes
     assert receipt["complete"] is False and receipt["accepted"] is False
 
 

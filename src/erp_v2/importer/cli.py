@@ -1367,8 +1367,11 @@ def cmd_execute(args: argparse.Namespace) -> int:
     transforms_section, transforms_incomplete = _transforms_receipt(enrolment, Path(args.receipt))
     # A register that does not reconcile (a wrong holder, an extra row, a value row, totals that differ from the
     # receipt) keeps the run incomplete and unaccepted.
-    # (a dry run writes no assets: its section says it was skipped, `balanced: null`, and never blocks)
-    asset_reconciliation_failed = asset_reconciliation is not None and asset_reconciliation["balanced"] is False
+    # (a dry run writes no assets: its section says it was skipped, `balanced: null`, and never blocks; an apply
+    # blocks unless the section says `balanced: true`)
+    asset_reconciliation_failed = asset_reconciliation is not None and (
+        asset_reconciliation["balanced"] is False or (bool(args.apply) and asset_reconciliation["balanced"] is not True)
+    )
     # Written after the apply commit: a failure here must not lose the receipt; it marks the run incomplete instead.
     cutoff_side_error: str | None = None
     try:

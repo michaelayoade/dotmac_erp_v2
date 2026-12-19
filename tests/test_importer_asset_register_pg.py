@@ -314,11 +314,16 @@ def test_the_register_lands_without_a_value_and_nothing_can_depreciate_or_post(e
             # --- assignments: eight in v1, five land; two active for one asset and an unknown condition are refused
             report = reports[ASSIGNMENTS]
             assert (report.source_total, report.written, report.refused) == (8, 5, 3)
-            assert {by_number[UUID(e.source_key)]: e.reason for e in report.exceptions} == {
+            assert {by_number[UUID(e.source_key)]: e.reason for e in report.exceptions if not e.landed} == {
                 2: "transform_queue:asset_assignment_two_active_for_one_asset",
                 3: "transform_queue:asset_assignment_two_active_for_one_asset",
                 7: "transform_queue:asset_assignment_condition_unmapped",
             }
+            # row 8 lands, but its earlier assignment was refused: the lost link is named, so the gate shows it
+            defects = [e for e in report.exceptions if e.landed]
+            assert [by_number[UUID(e.source_key)] for e in defects] == [8]
+            assert "fk_asset_assignments_preceding" in defects[0].reason
+            assert report.landed_with_defect == 1
             rows = {
                 by_number[r["id"]]: r
                 for r in dest.execute(
