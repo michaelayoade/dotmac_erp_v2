@@ -52,7 +52,7 @@ EXPECTED_HEADS: tuple[str, ...] = (
     "0037_definer_search_path_pg_temp",  # kernel 0.1.0a112
     "ac_0004_account_maintenance",  # accounting 0.1.0a3
     "ao_0001_ai_operations",  # ai-operations 0.1.0a1
-    "ap_0003_withdrawals",  # approvals 0.1.0a9
+    "ap_0004_definer_pg_temp",  # approvals 0.1.0a10
     "as_0001_assets",  # assets 0.1.0a1
     "ay_0001_analytics",  # analytics 0.1.0a1
     "bi_0023_opening_parse_once",  # billing 0.1.0a18
@@ -62,7 +62,7 @@ EXPECTED_HEADS: tuple[str, ...] = (
     "cu_0001_customer_accounts",  # customers 0.1.0a2
     "do_0001_documents",  # documents 0.1.0a1
     "e2_0042_case_severity_moderate",  # assembly e2 head (e2_0034, e2_0040 reserved)
-    "dt_0001_durable_timers",  # durable-timers 0.1.0a1
+    "dt_0004_definer_pg_temp",  # durable-timers 0.1.0a5
     "ex_0002_claim_liabilities",  # expenses 0.1.0a2
     "fi_0002_selectable_planes",  # files 0.1.0a7
     "fm_0001_forms",  # forms 0.2.0a1

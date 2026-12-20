@@ -12,13 +12,16 @@ after the widening has been reviewed.
 from erp_v2 import access
 from erp_v2.assembly import assembly
 
-#: Reviewed 2026-12-17 at the versions LOCKED in uv.lock (kernel a112, billing a18, durable-timers a1; the a1 manifest
-#: declares no permissions). Sorted. Adopting durable-timers a3 adds jobs.read/run/manage (tenant-wide job control)
-#: and turns this red by design: that adoption must name the admin widening.
+#: Reviewed 2026-12-20 at the versions LOCKED in uv.lock (kernel a112, billing a18, durable-timers a5). Sorted.
+#: durable-timers a5 declares jobs.read/run/manage (tenant-wide job control, every module's jobs) with admin as the
+#: default role; the adoption PR names this widening. No route or runner uses them yet.
 ADMIN_HELD_PERMISSIONS = (
     "billing.opening_late_item.record",
     "billing.withholding.freeze",
     "billing.withholding.release",
+    "durable_timers.jobs.manage",
+    "durable_timers.jobs.read",
+    "durable_timers.jobs.run",
     "erp.finance.payables.write",
     "erp.payroll.manage",
     "erp.web.access",

@@ -366,6 +366,18 @@ this does not authorize adjusting balances or switching traffic.
   `_ABSORBED_HEADS`, like `pe_0001` and `bk_0001`). A database stamped at a111 is regenerated from genesis on the a112
   image (Michael's ruling, 2026-12-16). Never delete `alembic_version` rows to work around an "overlaps" refusal: that
   would skip the 0037 fix. No ERP migration, grant or setting changes.
+- Approvals 0.1.0a10 and durable-timers 0.1.0a5 (2026-12-20; wheel sha256 `43f5c2f5...6f835` and `435c3996...e7de1`) add
+  `ap_0004_definer_pg_temp` and `dt_0004_definer_pg_temp`, which pin `search_path = pg_catalog, pg_temp` on the seven
+  approvals and three timers functions (no owner, grant or body change; `dt_0004` must run as `app_admin`, a role
+  inheriting it, or a superuser, and `erp_owner` inherits `app_admin`). The heads move to `ap_0004` and `dt_0004`; timers
+  dt_0001 to dt_0003 are unchanged from a4. Kernel migration 0037 now also carries the `outbox_typed_claim.v1` binding
+  (`dt_0003` requires it). Proven as `erp_owner` built from `deploy/erp-v2-db/role-closure.sql`: a fresh database and a
+  database built at main `8a668a13` both reach the same 30 stamped heads, and every function in `mod_timers` and
+  `mod_approvals` has the pinned path. A database stamped at kernel a111 is refused by Alembic ("overlaps"); it is
+  regenerated from genesis, never upgraded. Admin gains `durable_timers.jobs.read`, `.run` and `.manage` (tenant-wide
+  job control); no route or runner uses them yet. FastAPI stays at the locked 0.140.13 (timers a5 allows `<0.141`).
+  Known and not changed here: tenant withdrawals fail with 42501 (`check_tenant_withdrawn_transition` requires
+  `app_admin`); it is fixed in a later Starter approvals release.
 - Importer fix 3 (disciplinary severity) adds the head `e2_0042_case_severity_moderate` (after `e2_0041`): it widens
   `ck_hr_cases_severity` to include `moderate` so v1 MODERATE cases import exactly. Additive; no grant, trigger or setting;
   the downgrade refuses while any case holds `moderate`.
