@@ -24,6 +24,7 @@ from dotmac_kernel.prerequisites import (
     IDEMPOTENCY_LEDGER_V1,
     MODULE_DATABASE_ROLES_V1,
     OUTBOX_RELAY_V1,
+    OUTBOX_TYPED_CLAIM_V1,
     PARTY_PERSON_CATALOG_V1,
     PLATFORM_AUDIT_LOG_V1,
     TENANT_AUDIT_LOG_V1,
@@ -61,6 +62,13 @@ ASSEMBLY_PREREQUISITE_BINDINGS: Final[tuple[PrerequisiteBinding, ...]] = (
     # billing/... require it).
     PrerequisiteBinding(
         prerequisite=OUTBOX_RELAY_V1.name,
+        provider_revision="0037_definer_search_path_pg_temp",
+        provider_owner="kernel",
+    ),
+    # Typed claim (durable-timers dt_0003 requires it): the 0036 grant, bound to 0037 so the a112
+    # pinned search_path is part of what is verified.
+    PrerequisiteBinding(
+        prerequisite=OUTBOX_TYPED_CLAIM_V1.name,
         provider_revision="0037_definer_search_path_pg_temp",
         provider_owner="kernel",
     ),

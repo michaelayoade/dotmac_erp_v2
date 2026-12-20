@@ -129,5 +129,5 @@ def test_every_file_that_takes_the_url_goes_through_the_gate():
         constants = [node.value for node in ast.walk(ast.parse(source)) if isinstance(node, ast.Constant)]
         named = constants.count("ERP_TEST_POSTGRES_URL")
         assert named == takes + again, f"{path.name}: the URL is read in a form this test does not know"
-    assert len(gated) == 10
+    assert len(gated) == 11
     assert rereads == REREADS
